@@ -13,6 +13,19 @@ from dataclasses import dataclass
 from typing import Any
 
 
+# Fixed protected-file baseline.  The absolute Vision boundary check compares
+# these values with the candidate and must fail visibly until an upstream
+# reviewer approves and advances the protected baseline.
+PR28_HEAD = "3afed619afc8c1e0e71231459acafa3c2aabe608"
+PR28_BLOBS = {
+    "apps/wechat_ai_customer_service/adapters/wechat_connector.py": "18473e424ca5f41d93e3dfee63df50d5bec31ed2",
+    "apps/wechat_ai_customer_service/adapters/wechat_win32_ocr/text_normalization.py": "1582b42286d0c3529907e551adbd0271bc00a8a0",
+    "apps/wechat_ai_customer_service/adapters/wechat_win32_ocr_sidecar.py": "4ffcdbd83ea290c9a07782e868dfdaa5706d2806",
+    "apps/wechat_ai_customer_service/tests/run_wechat_win32_ocr_compat_checks.py": "1d5af9c0a35cf71a75d4e2ba4cb523802359eedc",
+    "apps/wechat_ai_customer_service/tests/run_wechat_win32_ocr_sender_role_screenshot_replay.py": "a79ec7717cccc7c6df27aa75733e5d773cce4f0a",
+    "apps/wechat_ai_customer_service/tests/run_wechat_win32_ocr_window_action_planning_checks.py": "bef28c37cfba0991ddc2a09e4b2108291eb3cc3f",
+    "apps/wechat_ai_customer_service/wechat_message_envelope.py": "b2af6878294693490b7e56b5f04dbb5f87dc0ace",
+}
 UPSTREAM_OMNIAUTO_COMMIT = "855c21881641cdb2f9fe69d3f2e1caa05e37d04d"
 
 
@@ -41,8 +54,9 @@ def _install_sidecar_environment_containment(connector: Any) -> None:
         env_overrides: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         overrides = dict(env_overrides or {})
-        if "WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN" not in os.environ:
-            overrides.setdefault("WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN", "1")
+        # Window/layout defaults are intentionally not set here.  The Sidecar
+        # owns the single production policy and this adapter only passes
+        # explicit operator overrides through.
         return original(
             args,
             allow_failure=allow_failure,
@@ -104,6 +118,8 @@ def adapt_wechat_pr28_connector(connector: Any) -> Any:
 
 
 __all__ = [
+    "PR28_BLOBS",
+    "PR28_HEAD",
     "UPSTREAM_OMNIAUTO_COMMIT",
     "WeChatPr28RuntimeAdapter",
     "adapt_wechat_pr28_connector",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import os
 import sys
 import tempfile
@@ -64,6 +65,92 @@ def unified_voice_observation(anchor: dict | None, visible_button: dict | None =
 
 
 class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
+    EMPTY_VIEWPORT_DIGEST = hashlib.sha256(b"[]").hexdigest()
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._semantic_layouts: dict[int, dict] = {}
+        self._latest_semantic_layout: dict | None = None
+        self._layout_for_image_patch = patch.object(
+            sidecar,
+            "layout_snapshot_for_image",
+            side_effect=self._semantic_layout_for_image,
+        )
+        self._current_layout_patch = patch.object(
+            sidecar,
+            "current_layout_snapshot",
+            side_effect=lambda _hwnd: self._latest_semantic_layout,
+        )
+        self._layout_for_image_patch.start()
+        self._current_layout_patch.start()
+        self.addCleanup(self._layout_for_image_patch.stop)
+        self.addCleanup(self._current_layout_patch.stop)
+
+    def _semantic_layout_for_image(self, image: Image.Image) -> dict:
+        """Resolved production snapshot shape for non-layout semantic tests.
+
+        The 0.9.31 geometry tests exercise the real structural detector and
+        coordinate converter. These older voice tests deliberately provide
+        already-resolved semantic regions so they test voice behavior without
+        reintroducing a fixed production fallback.
+        """
+        key = id(image)
+        cached = self._semantic_layouts.get(key)
+        if cached is not None:
+            self._latest_semantic_layout = cached
+            return cached
+        width, height = [int(value or 0) for value in image.size]
+        structural_frame = Image.new("RGB", image.size, (120, 120, 120))
+        pixels = structural_frame.load()
+        nav_x = int(width * 0.078)
+        sidebar_x = int(round(width * 0.39)) + 1
+        header_y = int(height * 0.10)
+        input_y = int(height * 0.86)
+        for x in (nav_x, sidebar_x):
+            for y in range(height):
+                pixels[x - 1, y] = (20, 20, 20)
+                pixels[x + 1, y] = (230, 230, 230)
+        for y in (header_y, input_y):
+            for x in range(width):
+                pixels[x, y - 1] = (20, 20, 20)
+                pixels[x, y + 1] = (230, 230, 230)
+        structural = sidecar.win32_ocr_layout.build_structural_layout_regions(structural_frame)
+        self.assertTrue(structural.get("ok"), f"production layout builder rejected semantic frame: {structural}")
+        snapshot = sidecar.win32_ocr_layout.build_layout_snapshot(
+            hwnd=1,
+            frame_id=f"semantic-frame-{key}",
+            capture_mode=sidecar.win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+            image_size=image.size,
+            capture_screen_origin=[0, 0],
+            window_rect=[0, 0, width, height],
+            client_rect=[0, 0, width, height],
+            client_screen_origin=[0, 0],
+            dpi_scale=1.0,
+            regions=structural["regions"],
+            anchors=structural["anchors"],
+            confidence=structural["confidence"],
+            conflicts=structural["conflicts"],
+            executable=True,
+        )
+        self._semantic_layouts[key] = snapshot
+        self._latest_semantic_layout = snapshot
+        return snapshot
+
+    def test_context_menu_rejects_voice_target_from_stale_layout_snapshot(self) -> None:
+        action_frame = Image.new("RGB", (965, 852), (247, 247, 247))
+        current_layout = self._semantic_layout_for_image(action_frame)
+        anchor = {
+            "source": "visual_customer_voice_bubble_context_menu_anchor",
+            "click_bounds": [429, 449, 601, 483],
+            "item": {"center_y": 466, "sender_role": "customer"},
+            "layout_snapshot_id": "stale-layout-snapshot",
+        }
+        with patch.object(sidecar, "human_window_image_right_click_in_bounds") as right_click:
+            result = sidecar.open_voice_transcribe_context_menu(1, anchor, image_size=(965, 852))
+        self.assertEqual(current_layout["layout_snapshot_id"], self._latest_semantic_layout["layout_snapshot_id"])
+        self.assertEqual(result["error_code"], sidecar.win32_ocr_layout.ERROR_LAYOUT_STALE)
+        right_click.assert_not_called()
+
     def _execute_prepared_voice(
         self,
         *,
@@ -71,10 +158,35 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         bound_message: dict | None,
         click_ok: bool = True,
         target_confirmation: dict | None = None,
+        transcript_delay_reads: int = 1,
+        current_candidates: list[dict] | None = None,
+        prepared_payload: dict | None = None,
     ) -> tuple[dict, Mock, Mock, str]:
         action_id = f"action-{candidate['observation_id']}"
         reserved_id = f"worker-{candidate['observation_id']}"
-        fingerprint = f"fingerprint-{candidate['observation_id']}"
+        prepared = dict(prepared_payload or {})
+        fingerprint = str(
+            prepared.get("selected_target_fingerprint")
+            or f"fingerprint-{candidate['observation_id']}"
+        )
+        pre_frame_id = str(
+            prepared.get("pre_frame_id") or "frame-prepare"
+        )
+        selected_pre_observation_id = str(
+            prepared.get("selected_pre_observation_id")
+            or candidate["observation_id"]
+        )
+        selected_action_token = str(
+            prepared.get("selected_action_token") or "token-a"
+        )
+        viewport_digest = str(
+            prepared.get("message_viewport_change_digest")
+            or self.EMPTY_VIEWPORT_DIGEST
+        )
+        candidate_group_count = int(
+            prepared.get("candidate_group_count")
+            or len(current_candidates or [candidate])
+        )
         anchor = dict(candidate["action_target"])
         final_message = dict(bound_message or {})
         if final_message:
@@ -107,6 +219,16 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                 }
             )
         image = Image.new("RGB", (965, 852), (247, 247, 247))
+        evidence_read_limit = max(
+            1,
+            int(transcript_delay_reads) if final_message else 2,
+        )
+        post_frames = [
+            [final_message]
+            if final_message and read_index >= int(transcript_delay_reads)
+            else []
+            for read_index in range(1, evidence_read_limit + 1)
+        ]
         click = Mock(return_value={"ok": click_ok, "reason": "click_failed" if not click_ok else ""})
         menu = Mock(
             return_value={
@@ -115,7 +237,10 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             }
         )
         with tempfile.TemporaryDirectory() as tmp:
-            journal_path = Path(tmp) / f"{action_id}.json"
+            # The production ActionJournal path hashes the action id.  This
+            # helper only needs an isolated file and must not place an OCR id
+            # containing ':' directly in a Windows filename.
+            journal_path = Path(tmp) / "voice-action-journal.json"
             initialize_action_journal(
                 journal_path,
                 action_kind="voice",
@@ -129,24 +254,45 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                         "physical_anchor_keys": ["anchor-a"],
                     }
                 ],
-                pre_frame_id="frame-prepare",
+                pre_frame_id=pre_frame_id,
                 canonical_action_id=action_id,
                 reserved_worker_stable_id=reserved_id,
                 prepare_evidence={
-                    "pre_frame_id": "frame-prepare",
-                    "selected_pre_observation_id": candidate["observation_id"],
-                    "selected_action_token": "token-a",
+                    "pre_frame_id": pre_frame_id,
+                    "selected_pre_observation_id": selected_pre_observation_id,
+                    "selected_action_token": selected_action_token,
                     "selected_target_fingerprint": fingerprint,
-                    "candidate_group_count": 1,
+                    "message_viewport_change_digest": viewport_digest,
+                    "candidate_group_count": candidate_group_count,
+                    "frame_action_binding": {
+                        "schema_version": 1,
+                        "status": "prepared",
+                        "pre_frame_id": pre_frame_id,
+                        "selected_pre_observation_id": (
+                            selected_pre_observation_id
+                        ),
+                        "selected_action_token": selected_action_token,
+                        "selected_target_fingerprint": fingerprint,
+                        "message_viewport_change_digest": viewport_digest,
+                        "candidate_group_count": candidate_group_count,
+                        "selection_policy": (
+                            "latest_frame_bottommost_untranscribed_voice"
+                        ),
+                        "physical_identity_inherited_from_prepare": False,
+                        "sender_role": candidate.get(
+                            "sender_role", "customer"
+                        ),
+                        "message_type": "voice",
+                    },
                 },
             )
 
             builder_patch = nullcontext()
-            if not click_ok:
+            if not click_ok and not final_message:
                 builder_patch = patch.object(
                     sidecar,
                     "build_message_observations_v3",
-                    return_value=[
+                    side_effect=[[], [
                         {
                             "observation_id": "voice-failed-post",
                             "row_kind": "voice_bubble",
@@ -160,24 +306,29 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                                 "type": "voice",
                             },
                         }
-                    ],
+                    ]],
                 )
-
             with patch.object(
                 sidecar,
                 "capture_wechat",
                 side_effect=[
                     (image, "execute-before.png"),
-                    (image, "execute-after.png"),
+                    *[
+                        (image, f"execute-after-{index}.png")
+                        for index in range(1, evidence_read_limit + 1)
+                    ],
                 ],
             ), patch.object(sidecar, "run_ocr", return_value=[]), patch.object(
                 sidecar,
                 "parse_current_chat_frame_messages",
-                side_effect=[[], [final_message] if final_message else []],
+                side_effect=[[], *post_frames],
             ), patch.object(
                 sidecar,
                 "build_unified_voice_observations_v3",
-                side_effect=[[candidate], [candidate]],
+                side_effect=[
+                    list(current_candidates or [candidate]),
+                    list(current_candidates or [candidate]),
+                ],
             ), patch.object(
                 sidecar,
                 "_voice_observation_fingerprint",
@@ -196,6 +347,10 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                 "c2_target_activation_confirmed",
                 side_effect=lambda value: value.get("ok") is True,
             ), patch.object(
+                sidecar,
+                "get_window_geometry",
+                return_value={"width": 965, "height": 852},
+            ), patch.object(
                 sidecar, "open_voice_transcribe_context_menu", menu
             ), patch.object(
                 sidecar, "click_voice_transcribe_context_menu_target", click
@@ -203,6 +358,10 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                 sidecar, "human_window_image_click_in_bounds", click
             ), patch.object(
                 sidecar, "humanized_action_sleep", return_value=None
+            ), patch.object(
+                sidecar,
+                "VOICE_TRANSCRIPT_EVIDENCE_MAX_READS",
+                evidence_read_limit,
             ), builder_patch:
                 result = sidecar.execute_voice_action_payload(
                     1,
@@ -214,13 +373,222 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                     action_journal_path=str(journal_path),
                     canonical_voice_action_id=action_id,
                     reserved_worker_stable_id=reserved_id,
-                    pre_frame_id="frame-prepare",
-                    selected_pre_observation_id=candidate["observation_id"],
-                    selected_action_token="token-a",
+                    pre_frame_id=pre_frame_id,
+                    selected_pre_observation_id=(
+                        selected_pre_observation_id
+                    ),
+                    selected_action_token=selected_action_token,
                     selected_target_fingerprint=fingerprint,
+                    message_viewport_change_digest=viewport_digest,
                 )
             phase = action_journal_phase(journal_path)
         return result, click, menu, phase
+
+    def _prepare_voice_action(
+        self,
+        candidates: list[dict],
+    ) -> dict:
+        image = Image.new("RGB", (965, 852), (247, 247, 247))
+        with patch.object(
+            sidecar,
+            "capture_wechat",
+            return_value=(image, "voice-action-prepare.png"),
+        ), patch.object(
+            sidecar, "run_ocr", return_value=[]
+        ), patch.object(
+            sidecar,
+            "basic_chat_layout_evidence",
+            return_value={
+                "ok": True,
+                "layout_snapshot_id": "voice-prepare-layout",
+                "layout_snapshot": {
+                    "frame_id": "voice-prepare-layout"
+                },
+            },
+        ), patch.object(
+            sidecar,
+            "validate_active_send_target",
+            return_value={
+                "ok": True,
+                "conversation_type": "private",
+                "short_code_confirmed": True,
+            },
+        ), patch.object(
+            sidecar,
+            "c2_target_activation_confirmed",
+            return_value=True,
+        ), patch.object(
+            sidecar,
+            "parse_current_chat_frame_messages",
+            return_value=[],
+        ), patch.object(
+            sidecar,
+            "build_unified_voice_observations_v3",
+            return_value=list(candidates),
+        ), patch.object(
+            sidecar,
+            "build_message_observations_v3",
+            return_value=[],
+        ), patch.object(
+            sidecar,
+            "_voice_observation_fingerprint",
+            side_effect=lambda _image, observation: (
+                f"fingerprint-{observation['observation_id']}"
+            ),
+        ):
+            return sidecar.prepare_voice_action_payload(
+                1,
+                {},
+                target="CJR8S5K3",
+                confirm_target="CJR8S5K3",
+            )
+
+    def test_production_action_gate_processes_two_same_duration_rows_once_each(
+        self,
+    ) -> None:
+        def candidate(observation_id: str, top: int) -> dict:
+            anchor = {
+                "source": "parser_voice_message_context_menu_anchor",
+                "click_bounds": [488, top, 548, top + 30],
+                "item": {
+                    "text": '3"',
+                    "voice_duration_text": '3"',
+                    "left": 488,
+                    "top": top,
+                    "right": 548,
+                    "bottom": top + 30,
+                    "center_x": 518,
+                    "center_y": top + 15,
+                    "sender_role": "customer",
+                    "parser_bubble_rect": [
+                        488,
+                        top,
+                        548,
+                        top + 30,
+                    ],
+                },
+            }
+            result = unified_voice_observation(anchor)
+            assert result is not None
+            result.update(
+                {
+                    "observation_id": observation_id,
+                    "message_type": "voice",
+                    "screen_order": 0 if top < 300 else 1,
+                    "bubble_rect": [488, top, 548, top + 30],
+                    "voice_duration_text": '3"',
+                }
+            )
+            return result
+
+        upper = candidate("voice-upper-three-seconds", 220)
+        lower = candidate("voice-lower-three-seconds", 320)
+
+        first_prepare = self._prepare_voice_action([upper, lower])
+        self.assertEqual(
+            first_prepare["selected_pre_observation_id"],
+            lower["observation_id"],
+        )
+        first, first_click, first_menu, first_phase = (
+            self._execute_prepared_voice(
+                candidate=lower,
+                current_candidates=[upper, lower],
+                prepared_payload=first_prepare,
+                bound_message={
+                    "id": "voice-lower-transcript",
+                    "sender_role": "customer",
+                    "content": "第二条三秒语音",
+                    "voice_duration_text": '3"',
+                    "bubble_rect": [488, 320, 700, 365],
+                },
+            )
+        )
+
+        second_prepare = self._prepare_voice_action([upper])
+        self.assertEqual(
+            second_prepare["selected_pre_observation_id"],
+            upper["observation_id"],
+        )
+        second, second_click, second_menu, second_phase = (
+            self._execute_prepared_voice(
+                candidate=upper,
+                current_candidates=[upper],
+                prepared_payload=second_prepare,
+                bound_message={
+                    "id": "voice-upper-transcript",
+                    "sender_role": "customer",
+                    "content": "第一条三秒语音",
+                    "voice_duration_text": '3"',
+                    "bubble_rect": [488, 220, 700, 265],
+                },
+            )
+        )
+
+        self.assertEqual(first["state"], "voice_transcribe_completed")
+        self.assertEqual(second["state"], "voice_transcribe_completed")
+        self.assertEqual(first_phase, "confirmed")
+        self.assertEqual(second_phase, "confirmed")
+        self.assertEqual(first_click.call_count, 1)
+        self.assertEqual(second_click.call_count, 1)
+        self.assertEqual(first_menu.call_count, 1)
+        self.assertEqual(second_menu.call_count, 1)
+        self.assertNotEqual(
+            first["confirmed_action_mapping"][
+                "reserved_worker_stable_id"
+            ],
+            second["confirmed_action_mapping"][
+                "reserved_worker_stable_id"
+            ],
+        )
+
+    def test_frame_action_binding_does_not_require_native_message_id(
+        self,
+    ) -> None:
+        anchor = {
+            "source": "parser_voice_message_context_menu_anchor",
+            "click_bounds": [488, 500, 535, 526],
+            "item": {
+                "text": '5"',
+                "voice_duration_text": '5"',
+                "left": 488,
+                "top": 500,
+                "right": 535,
+                "bottom": 526,
+                "center_x": 511.5,
+                "center_y": 513,
+                "sender_role": "customer",
+                "message_id": "win32_ocr:same-weak-slot",
+                "parser_bubble_rect": [488, 500, 535, 526],
+            },
+        }
+        anchor = sidecar.mark_voice_context_anchor_keys(
+            anchor, (965, 852)
+        )
+        candidate = unified_voice_observation(anchor)
+        assert candidate is not None
+        candidate["observation_id"] = "win32_ocr:same-weak-slot"
+        candidate["source_adapter"] = "win32_ocr"
+        candidate["native_source_message_id"] = ""
+
+        result, click, menu, phase = self._execute_prepared_voice(
+            candidate=candidate,
+            bound_message={
+                "type": "text",
+                "sender": "customer",
+                "sender_role": "customer",
+                "content": "您好我想咨询车辆",
+                "bubble_rect": [488, 536, 700, 570],
+                "avatar_alignment": {"role": ""},
+            },
+        )
+
+        self.assertEqual(
+            result["state"], "voice_transcribe_completed", result
+        )
+        self.assertEqual(result["transcript_binding_status"], "confirmed")
+        self.assertEqual(phase, "confirmed")
+        self.assertEqual(click.call_count, 1)
+        self.assertEqual(menu.call_count, 1)
 
     def test_frame_action_binding_survives_real_observation_builder_only_in_memory(
         self,
@@ -292,6 +660,107 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             [item["observation_id"] for item in confirmed],
             ["voice-post"],
         )
+
+    def test_popup_verification_failure_recovers_from_confirmed_transcript(
+        self,
+    ) -> None:
+        anchor = {
+            "source": "parser_voice_message_context_menu_anchor",
+            "click_bounds": [488, 220, 536, 248],
+            "item": {
+                "text": '3"',
+                "voice_duration_text": '3"',
+                "left": 488,
+                "top": 220,
+                "right": 536,
+                "bottom": 248,
+                "center_x": 512,
+                "center_y": 234,
+                "sender_role": "customer",
+                "parser_bubble_rect": [488, 220, 536, 248],
+            },
+        }
+        candidate = unified_voice_observation(anchor)
+        assert candidate is not None
+        candidate["observation_id"] = "voice-popup-destroyed"
+
+        result, click, _menu, phase = self._execute_prepared_voice(
+            candidate=candidate,
+            bound_message={
+                "id": "voice-popup-destroyed-post",
+                "sender": "customer",
+                "sender_role": "customer",
+                "content": "10万左右的车有什么推荐的吗？",
+                "bubble_rect": [488, 220, 760, 302],
+            },
+            click_ok=False,
+        )
+
+        self.assertEqual(
+            result["state"],
+            "voice_transcribe_completed",
+            result,
+        )
+        self.assertEqual(result["messages"][0]["content"], "10万左右的车有什么推荐的吗？")
+        self.assertTrue(result["click_verification_recovered"])
+        self.assertEqual(
+            result["business_state"],
+            "confirmed_result_pending_continuity",
+        )
+        self.assertIs(result["business_result_confirmed"], False)
+        self.assertEqual(phase, "confirmed")
+        self.assertEqual(click.call_count, 1)
+
+    def test_popup_verification_failure_waits_for_delayed_transcript_without_reclick(
+        self,
+    ) -> None:
+        anchor = {
+            "source": "parser_voice_message_context_menu_anchor",
+            "click_bounds": [488, 220, 536, 248],
+            "item": {
+                "text": '3"',
+                "voice_duration_text": '3"',
+                "left": 488,
+                "top": 220,
+                "right": 536,
+                "bottom": 248,
+                "center_x": 512,
+                "center_y": 234,
+                "sender_role": "customer",
+                "parser_bubble_rect": [488, 220, 536, 248],
+            },
+        }
+        candidate = unified_voice_observation(anchor)
+        assert candidate is not None
+        candidate["observation_id"] = "voice-delayed-after-unknown"
+
+        result, click, _menu, phase = self._execute_prepared_voice(
+            candidate=candidate,
+            bound_message={
+                "id": "voice-delayed-after-unknown-post",
+                "sender": "customer",
+                "sender_role": "customer",
+                "content": "10万左右的车有什么推荐的吗？",
+                "bubble_rect": [488, 220, 760, 302],
+            },
+            click_ok=False,
+            transcript_delay_reads=3,
+        )
+
+        self.assertEqual(
+            result["state"],
+            "voice_transcribe_completed",
+            result,
+        )
+        self.assertEqual(
+            result["business_state"],
+            "confirmed_result_pending_continuity",
+        )
+        self.assertIs(result["business_result_confirmed"], False)
+        self.assertEqual(result["evidence_read_count"], 3)
+        self.assertTrue(result["click_verification_recovered"])
+        self.assertEqual(phase, "confirmed")
+        self.assertEqual(click.call_count, 1)
 
     def test_frame_action_binding_mismatch_or_missing_is_never_confirmed(
         self,
@@ -418,6 +887,306 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         self.assertEqual(observation["sender_role_source"], "unknown")
         self.assertIsNone(observation["parent_voice_anchor_key"])
 
+    def test_same_frame_ocr_voice_and_visual_hint_emit_one_action_target(
+        self,
+    ) -> None:
+        observations = sidecar.build_message_observations_v3(
+            [
+                {
+                    "id": "win32_ocr:b461252a399f8044",
+                    "source_adapter": "win32_ocr",
+                    "type": "voice",
+                    "sender_role": "customer",
+                    "content": "",
+                    "content_raw_ocr": '5"',
+                    "voice_duration": 5,
+                    "voice_duration_text": '5"',
+                    "voice_anchor_key": (
+                        "voice-structural:2adfd2091d7c3c488055"
+                    ),
+                    "voice_anchor_structural_key": (
+                        "voice-structural:2adfd2091d7c3c488055"
+                    ),
+                    "bubble_rect": {
+                        "left": 478,
+                        "top": 402,
+                        "right": 524,
+                        "bottom": 427,
+                    },
+                    "avatar_alignment": {"role": "customer"},
+                    "quality_flags": [
+                        "ocr_low_confidence",
+                        "untranscribed_voice_placeholder",
+                    ],
+                }
+            ],
+            {
+                "detected": True,
+                "sender_role": "customer",
+                "anchor_key": "frame-anchor",
+                "anchor_stable_key": (
+                    "voice-stable:afedc9adc90cd16f6a59"
+                ),
+                "anchor_structural_key": (
+                    "voice-structural:2adfd2091d7c3c488055"
+                ),
+                "bubble_rect": [478, 402, 524, 427],
+            },
+        )
+
+        self.assertEqual(len(observations), 1)
+        observation = observations[0]
+        self.assertEqual(
+            observation["observation_id"],
+            "win32_ocr:b461252a399f8044",
+        )
+        self.assertEqual(
+            observation["voice_anchor_stable_key"],
+            "voice-stable:afedc9adc90cd16f6a59",
+        )
+        self.assertEqual(
+            set(observation["anchor_aliases"]),
+            {
+                "frame-anchor",
+                "voice-stable:afedc9adc90cd16f6a59",
+                "voice-structural:2adfd2091d7c3c488055",
+            },
+        )
+        self.assertIn("visual_voice_hint", observation["quality_flags"])
+        self.assertFalse(observation.get("contract_errors"))
+        guard = sidecar.build_send_context_guard(
+            observations,
+            layout_evidence={
+                "ok": True,
+                "layout_snapshot_id": "same-frame-voice-merge",
+                "message_viewport_bounds": [360, 100, 980, 800],
+            },
+        )
+        self.assertTrue(guard["ok"])
+        self.assertEqual(guard["message_count"], 1)
+
+    def test_same_row_conflicting_voice_evidence_is_contract_error(
+        self,
+    ) -> None:
+        cases = (
+            (
+                {"sender_role": "self"},
+                "OBSERVATION_VOICE_SAME_ROW_ROLE_CONFLICT",
+            ),
+            (
+                {"sender_role": "customer", "voice_duration": 4},
+                "OBSERVATION_VOICE_SAME_ROW_DURATION_CONFLICT",
+            ),
+            (
+                {
+                    "sender_role": "customer",
+                    "parent_voice_anchor_key": "parent:visual",
+                },
+                "OBSERVATION_VOICE_SAME_ROW_PARENT_CONFLICT",
+            ),
+            (
+                {
+                    "sender_role": "customer",
+                    "voice_state": "transcribed",
+                },
+                "OBSERVATION_VOICE_SAME_ROW_STATE_CONFLICT",
+            ),
+        )
+        for hint_overrides, expected_error in cases:
+            with self.subTest(expected_error=expected_error):
+                observations = sidecar.build_message_observations_v3(
+                    [
+                        {
+                            "id": "win32_ocr:customer-voice",
+                            "type": "voice",
+                            "sender_role": "customer",
+                            "content": "",
+                            "voice_duration": 5,
+                            "voice_duration_text": '5"',
+                            "voice_anchor_key": (
+                                "voice-structural:customer"
+                            ),
+                            "parent_voice_anchor_key": "parent:ocr",
+                            "bubble_rect": [478, 402, 524, 427],
+                            "avatar_alignment": {"role": "customer"},
+                            "quality_flags": [
+                                "untranscribed_voice_placeholder"
+                            ],
+                        }
+                    ],
+                    {
+                        "detected": True,
+                        "anchor_stable_key": "voice-stable:visual",
+                        "bubble_rect": [478, 402, 524, 427],
+                        **hint_overrides,
+                    },
+                )
+
+                self.assertEqual(len(observations), 1)
+                self.assertIn(
+                    expected_error,
+                    observations[0].get("contract_errors") or [],
+                )
+
+    def test_same_row_different_rect_ranges_merge_without_overwriting_aliases(
+        self,
+    ) -> None:
+        observations = sidecar.build_message_observations_v3(
+            [
+                {
+                    "id": "win32_ocr:wide-row",
+                    "type": "voice",
+                    "sender_role": "customer",
+                    "content": "",
+                    "voice_duration": 3,
+                    "voice_duration_text": '3"',
+                    "voice_anchor_stable_key": "voice-stable:ocr",
+                    "voice_anchor_structural_key": (
+                        "voice-structural:ocr"
+                    ),
+                    "bubble_rect": [478, 402, 524, 427],
+                    "avatar_alignment": {"role": "customer"},
+                    "quality_flags": [
+                        "untranscribed_voice_placeholder"
+                    ],
+                }
+            ],
+            {
+                "detected": True,
+                "sender_role": "customer",
+                "voice_duration": 3,
+                "anchor_stable_key": "voice-stable:visual",
+                "anchor_structural_key": "voice-structural:visual",
+                "bubble_rect": [430, 397, 650, 432],
+            },
+        )
+
+        self.assertEqual(len(observations), 1)
+        observation = observations[0]
+        self.assertEqual(
+            observation["source_message"]["voice_anchor_stable_key"],
+            "voice-stable:ocr",
+        )
+        self.assertEqual(
+            observation["voice_anchor_key"],
+            "voice-structural:ocr",
+        )
+        self.assertEqual(
+            set(observation["anchor_aliases"]),
+            {
+                "voice-stable:ocr",
+                "voice-stable:visual",
+                "voice-structural:ocr",
+                "voice-structural:visual",
+            },
+        )
+
+    def test_same_anchor_on_different_message_rows_must_not_merge(
+        self,
+    ) -> None:
+        observations = sidecar.build_message_observations_v3(
+            [
+                {
+                    "id": "win32_ocr:upper-voice",
+                    "type": "voice",
+                    "sender_role": "customer",
+                    "content": "",
+                    "voice_duration": 5,
+                    "voice_duration_text": '5"',
+                    "voice_anchor_structural_key": (
+                        "voice-structural:same-name"
+                    ),
+                    "bubble_rect": [478, 200, 524, 225],
+                    "avatar_alignment": {"role": "customer"},
+                    "quality_flags": [
+                        "untranscribed_voice_placeholder"
+                    ],
+                }
+            ],
+            {
+                "detected": True,
+                "sender_role": "customer",
+                "anchor_stable_key": "voice-stable:lower-voice",
+                "anchor_structural_key": (
+                    "voice-structural:same-name"
+                ),
+                "bubble_rect": [478, 402, 524, 427],
+            },
+        )
+
+        self.assertEqual(len(observations), 2)
+        self.assertEqual(
+            observations[0].get("voice_anchor_stable_key"),
+            None,
+        )
+        self.assertEqual(
+            observations[1].get("voice_anchor_stable_key"),
+            "voice-stable:lower-voice",
+        )
+        self.assertEqual(
+            set(observations[0]["anchor_aliases"]),
+            {"voice-structural:same-name"},
+        )
+        self.assertEqual(
+            set(observations[1]["anchor_aliases"]),
+            {
+                "voice-stable:lower-voice",
+                "voice-structural:same-name",
+            },
+        )
+
+    def test_adjacent_voice_rows_never_merge_without_vertical_overlap(
+        self,
+    ) -> None:
+        for gap in (1, 8, 17):
+            with self.subTest(gap=gap):
+                observations = sidecar.build_message_observations_v3(
+                    [
+                        {
+                            "id": f"win32_ocr:upper-voice-{gap}",
+                            "type": "voice",
+                            "sender_role": "customer",
+                            "content": "",
+                            "voice_duration": 3,
+                            "voice_duration_text": '3"',
+                            "voice_anchor_structural_key": (
+                                "voice-structural:same-name"
+                            ),
+                            "bubble_rect": [478, 200, 524, 225],
+                            "avatar_alignment": {"role": "customer"},
+                            "quality_flags": [
+                                "untranscribed_voice_placeholder"
+                            ],
+                        }
+                    ],
+                    {
+                        "detected": True,
+                        "sender_role": "customer",
+                        "voice_duration": 3,
+                        "anchor_stable_key": (
+                            f"voice-stable:lower-voice-{gap}"
+                        ),
+                        "anchor_structural_key": (
+                            "voice-structural:same-name"
+                        ),
+                        "bubble_rect": [
+                            430,
+                            225 + gap,
+                            650,
+                            250 + gap,
+                        ],
+                    },
+                )
+
+                self.assertEqual(len(observations), 2)
+                self.assertIsNone(
+                    observations[0].get("voice_anchor_stable_key")
+                )
+                self.assertEqual(
+                    observations[1].get("voice_anchor_stable_key"),
+                    f"voice-stable:lower-voice-{gap}",
+                )
+
     def test_final_message_parse_attaches_parent_anchor_to_every_visible_transcript(self) -> None:
         image = Image.new("RGB", (981, 860), (247, 247, 247))
         items = [
@@ -429,7 +1198,7 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             ocr_item("诉你，可以批量生成的，很简单。", 484, 534, 740, 556),
         ]
 
-        def avatar_role(_image, bounds, _image_size):
+        def avatar_role(_image, bounds, _image_size, **_kwargs):
             top = int(bounds[1])
             if top in {172, 458}:
                 return {"role": "customer", "side": "left", "confidence": 0.99}
@@ -1746,8 +2515,9 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                 bound_message=upper_transcribed,
             )
 
-        self.assertEqual(failed["state"], "voice_transcribe_click_failed")
-        self.assertEqual(failed_phase, "failed")
+        self.assertEqual(failed["state"], "voice_transcribe_ambiguous")
+        self.assertEqual(failed["error_code"], "C2_VOICE_RESULT_AMBIGUOUS")
+        self.assertEqual(failed_phase, "quarantined")
         self.assertEqual(completed["state"], "voice_transcribe_completed")
         self.assertEqual(completed_phase, "confirmed")
         self.assertEqual(completed["messages"][0]["content"], "上面这条已经转好")
@@ -2058,7 +2828,14 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             ocr_item("你中午回家吃饭不？", 681, 545, 868, 589),
         ]
 
-        self.assertTrue(sidecar.voice_duration_has_transcribed_text_below(items[0], items, image.size))
+        self.assertTrue(
+            sidecar.voice_duration_has_transcribed_text_below(
+                items[0],
+                items,
+                image.size,
+                layout_snapshot=self._semantic_layout_for_image(image),
+            )
+        )
         anchor = sidecar.find_voice_context_menu_anchor_target(image, items, image.size)
 
         self.assertEqual(anchor["source"], "visual_customer_voice_bubble_context_menu_anchor")
@@ -2401,10 +3178,11 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         self.assertIsNotNone(anchor)
         self.assertEqual(anchor["source"], "visual_self_voice_bubble_context_menu_anchor")
         self.assertEqual(anchor["item"]["right"], 919.0)
-        self.assertLessEqual(anchor["click_bounds"][2], 861)
+        self.assertLessEqual(anchor["click_bounds"][2], 878)
+        self.assertLess(anchor["click_bounds"][2], 900)
         self.assertGreaterEqual(anchor["click_bounds"][1], 570)
         self.assertLessEqual(anchor["click_bounds"][3], 604)
-        self.assertTrue(all(point[0] <= 861 for point in anchor["candidate_points"]))
+        self.assertTrue(all(point[0] <= 878 for point in anchor["candidate_points"]))
         self.assertTrue(all(570 <= point[1] <= 604 for point in anchor["candidate_points"]))
 
     def test_voice_transcribe_menu_texts_detects_open_menu(self) -> None:
@@ -2434,7 +3212,7 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         sleep.assert_called_once_with(950, 1650)
 
     def test_shared_context_menu_observer_captures_once_and_filters_near_anchor(self) -> None:
-        image = Image.new("RGB", (1920, 1080), "white")
+        image = Image.new("RGB", (110, 120), "white")
         near = ocr_item("复制", 20, 20, 90, 52)
         companion = ocr_item("转发", 20, 64, 90, 96)
         far = ocr_item("聊天正文", 600, 50, 720, 82)
@@ -2450,7 +3228,16 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                     "menu_class_name": "WeChatMenuWnd",
                 },
             ),
-            patch.object(sidecar, "capture_visible_screen", return_value=(image, "menu.png")) as capture,
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+                return_value=(image, "menu.png"),
+            ) as capture,
+            patch.object(
+                sidecar,
+                "get_window_geometry",
+                return_value={"left": 410, "top": 380, "right": 520, "bottom": 500},
+            ),
             patch.object(
                 sidecar,
                 "save_screenshot_artifact",
@@ -2471,16 +3258,22 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             ["复制", "转发"],
         )
         self.assertEqual(result["screenshot_path"], "menu.png")
-        self.assertEqual(result["ocr_roi"], [410, 380, 520, 500])
+        self.assertEqual(result["ocr_roi"], [0, 0, 110, 120])
         self.assertEqual(
             [item["text"] for item in result["menu_structure_evidence"]],
             ["复制", "转发"],
         )
-        capture.assert_called_once_with(artifact_dir="evidence", label="shared_menu")
+        capture.assert_called_once_with(
+            2,
+            artifact_dir="evidence",
+            label="shared_menu",
+            popup_window=True,
+        )
         self.assertEqual(result["roi_screenshot_path"], "menu_roi.png")
         self.assertEqual(
-            result["menu_panel_bounds"], [410, 380, 520, 500]
+            result["menu_panel_bounds"], [0, 0, 110, 120]
         )
+        self.assertEqual(result["menu_panel_screen_bounds"], [410, 380, 520, 500])
         save_roi.assert_called_once()
         self.assertEqual(ocr.call_args.args[0].size, (110, 120))
         image.close()
@@ -2576,11 +3369,14 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         sleep.assert_any_call(1550, 2250)
 
     def test_context_menu_prefers_nearby_collapse_over_far_inline_transcribe(self) -> None:
-        image = Image.new("RGB", (1920, 1080), (247, 247, 247))
+        image = Image.new("RGB", (150, 100), (247, 247, 247))
+        action_frame = Image.new("RGB", (965, 852), (247, 247, 247))
+        action_layout = self._semantic_layout_for_image(action_frame)
         anchor = {
             "source": "visual_customer_voice_bubble_context_menu_anchor",
             "click_bounds": [429, 449, 601, 483],
             "item": {"center_y": 466, "sender_role": "customer"},
+            "layout_snapshot_id": action_layout["layout_snapshot_id"],
         }
         # OCR now receives only the confirmed popup crop, so the far inline
         # chat label is structurally unavailable to menu classification.
@@ -2598,10 +3394,22 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
                 },
             ),
             patch.object(sidecar, "human_window_image_right_click_in_bounds", return_value={"ok": True, "screen_y": 449}),
-            patch.object(sidecar, "capture_visible_screen", return_value=(image, "menu.png")),
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+                return_value=(image, "menu.png"),
+            ),
             patch.object(sidecar, "run_ocr", return_value=items),
             patch.object(sidecar, "humanized_action_sleep", return_value=None),
-            patch.object(sidecar, "get_window_geometry", return_value={"width": 965, "height": 852}),
+            patch.object(
+                sidecar,
+                "get_window_geometry",
+                side_effect=lambda target_hwnd: (
+                    {"left": 530, "top": 430, "right": 680, "bottom": 530, "width": 150, "height": 100}
+                    if target_hwnd == 2
+                    else {"left": 0, "top": 0, "right": 965, "bottom": 852, "width": 965, "height": 852}
+                ),
+            ),
         ):
             result = sidecar.open_voice_transcribe_context_menu(1, anchor, image_size=(965, 852))
 
@@ -2624,14 +3432,15 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
     def test_context_menu_click_uses_exact_ocr_text_center(self) -> None:
         item = ocr_item("语音转文字", 523, 508, 647, 535)
         target = sidecar.find_voice_transcribe_menu_item_target([item], (1920, 1080), anchor_screen_y=495)
+        target.update({"popup_hwnd": 2, "layout_snapshot_id": "popup-layout"})
         clicks: list[tuple[int, int]] = []
 
-        def click(x: int, y: int, **_kwargs):
+        def click(_hwnd: int, x: int, y: int, **_kwargs):
             clicks.append((x, y))
             return {"ok": True, "screen_x": x, "screen_y": y}
 
         with (
-            patch.object(sidecar, "human_screen_click_in_bounds", side_effect=click),
+            patch.object(sidecar, "human_window_image_click_in_bounds", side_effect=click),
             patch.object(sidecar, "verify_voice_transcribe_context_menu_closed", return_value={"ok": True, "reason": "menu_closed"}),
             patch.object(sidecar, "humanized_action_sleep", return_value=None),
         ):
@@ -2644,6 +3453,126 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(clicks, [(int(item["center_x"]), int(item["center_y"]))])
         self.assertEqual(result["click_jitter"]["reason"], "click_exact_ocr_menu_text_center")
+
+    def test_menu_close_verification_uses_owner_after_popup_is_destroyed(self) -> None:
+        image = Image.new("RGB", (965, 852), (247, 247, 247))
+        with (
+            patch.object(
+                sidecar,
+                "win32gui",
+                Mock(
+                    IsWindow=Mock(return_value=False),
+                    IsWindowVisible=Mock(return_value=False),
+                ),
+            ),
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+                return_value=(image, "owner-after-click.png"),
+            ) as capture,
+            patch.object(sidecar, "run_ocr", return_value=[]),
+        ):
+            result = sidecar.verify_voice_transcribe_context_menu_closed(
+                hwnd=1,
+                popup_hwnd=2,
+                menu_bounds=[20, 20, 140, 60],
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reason"], "popup_window_closed")
+        capture.assert_called_once_with(
+            1,
+            artifact_dir=None,
+            label="voice_transcribe_context_menu_after_click",
+        )
+
+    def test_menu_close_verification_reports_unknown_when_popup_query_raises(self) -> None:
+        with (
+            patch.object(
+                sidecar,
+                "win32gui",
+                Mock(
+                    IsWindow=Mock(side_effect=OSError("popup probe failed")),
+                    IsWindowVisible=Mock(return_value=True),
+                ),
+            ),
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+            ) as capture,
+            patch.object(sidecar, "run_ocr") as run_ocr,
+        ):
+            result = sidecar.verify_voice_transcribe_context_menu_closed(
+                hwnd=1,
+                popup_hwnd=2,
+                menu_bounds=[20, 20, 140, 60],
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "popup_window_state_unknown")
+        self.assertIsNone(result["popup_window_visible"])
+        capture.assert_not_called()
+        run_ocr.assert_not_called()
+
+    def test_voice_and_image_popup_clicks_do_not_require_main_hwnd_foreground(self) -> None:
+        """Exercise the shared production converter used by both C2 menus."""
+
+        image = Image.new("RGB", (150, 100), (247, 247, 247))
+        physical_clicks: list[tuple[str, int, int]] = []
+
+        def screen_click(x: int, y: int, *, bounds, action_name: str):
+            physical_clicks.append((str(action_name), int(x), int(y)))
+            return {"ok": True}
+
+        with (
+            patch.object(
+                sidecar,
+                "get_window_geometry",
+                return_value={"left": 530, "top": 430, "right": 680, "bottom": 530, "width": 150, "height": 100},
+            ),
+            patch.object(
+                sidecar,
+                "get_window_client_geometry",
+                return_value={"width": 150, "height": 100, "screen_left": 530, "screen_top": 430},
+            ),
+            patch.object(sidecar, "window_dpi_scale", return_value=1.0),
+            patch.object(sidecar, "screen_work_area", return_value={}),
+            patch.object(sidecar, "human_screen_click_in_bounds", side_effect=screen_click),
+            patch.object(sidecar, "ensure_left_button_released", return_value=None),
+            patch.object(sidecar, "require_active_ui_action_budget", return_value={"ok": True}),
+            patch.object(
+                sidecar,
+                "foreground_window_matches_target",
+                side_effect=AssertionError("popup click must not compare foreground to main HWND"),
+            ),
+        ):
+            for action_name in (
+                "voice_transcribe_context_menu_click",
+                "c2_vision_image_copy_menu_click",
+            ):
+                snapshot = sidecar._register_layout_snapshot(
+                    2,
+                    image.copy(),
+                    capture_mode=sidecar.win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+                    screenshot_path="popup.png",
+                    capture_screen_origin=[530, 430],
+                    generic_popup=True,
+                )
+                self._latest_semantic_layout = snapshot
+                result = sidecar.human_window_image_click_in_bounds(
+                    2,
+                    75,
+                    50,
+                    bounds=[20, 20, 130, 80],
+                    action_name=action_name,
+                    expected_snapshot_id=str(snapshot["layout_snapshot_id"]),
+                )
+                self.assertTrue(result["ok"], result)
+
+        self.assertEqual(
+            [name for name, _x, _y in physical_clicks],
+            ["voice_transcribe_context_menu_click", "c2_vision_image_copy_menu_click"],
+        )
 
     def test_text_message_context_menu_text_is_detected(self) -> None:
         self.assertTrue(sidecar.text_message_context_menu_text_like("复制"))
@@ -2664,6 +3593,7 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         original_probe = sidecar.probe_wechat_windows
         original_probe_visible = sidecar.probe_has_usable_visible_main_window
         original_capture = sidecar.capture_wechat
+        original_popup_capture = sidecar.capture_wechat_window_visible_screen
         original_run_ocr = sidecar.run_ocr
         original_sleep = sidecar.humanized_action_sleep
         original_key_press = sidecar.key_press
@@ -2678,6 +3608,12 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             sidecar.probe_wechat_windows = lambda: {"visible_main_windows": [{"hwnd": 1}], "windows": []}
             sidecar.probe_has_usable_visible_main_window = lambda _probe: True
             sidecar.capture_wechat = lambda _hwnd, **_kwargs: (Image.new("RGB", (965, 852), (255, 255, 255)), "")
+            sidecar.capture_wechat_window_visible_screen = (
+                lambda _hwnd, **_kwargs: (
+                    Image.new("RGB", (965, 852), (255, 255, 255)),
+                    "",
+                )
+            )
             sidecar.run_ocr = lambda _image: []
             sidecar.humanized_action_sleep = lambda *_args, **_kwargs: None
             sidecar.key_press = lambda *_args, **_kwargs: calls.append("escape")
@@ -2686,7 +3622,13 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
 
             self.assertTrue(result["ok"])
             self.assertEqual(result["method"], "fresh_header_blank_click")
-            self.assertLess(clicks[0]["y"], sidecar.chat_header_cutoff_y(852))
+            header_bounds = sidecar.win32_ocr_layout.required_region(
+                self._latest_semantic_layout, "chat_header_bounds"
+            )
+            self.assertTrue(
+                header_bounds[0] <= clicks[0]["x"] < header_bounds[2]
+                and header_bounds[1] <= clicks[0]["y"] < header_bounds[3]
+            )
             self.assertNotIn("escape", calls)
         finally:
             sidecar.activate_window = original_activate
@@ -2695,6 +3637,7 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             sidecar.probe_wechat_windows = original_probe
             sidecar.probe_has_usable_visible_main_window = original_probe_visible
             sidecar.capture_wechat = original_capture
+            sidecar.capture_wechat_window_visible_screen = original_popup_capture
             sidecar.run_ocr = original_run_ocr
             sidecar.humanized_action_sleep = original_sleep
             sidecar.key_press = original_key_press
@@ -2708,7 +3651,11 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             patch.object(sidecar, "probe_wechat_windows", return_value={"visible_main_windows": [{"hwnd": 1}]}),
             patch.object(sidecar, "probe_has_usable_visible_main_window", return_value=True),
             patch.object(sidecar, "capture_wechat", return_value=(Image.new("RGB", (981, 860), (255, 255, 255)), "before.png")),
-            patch.object(sidecar, "capture_visible_screen", return_value=(image, "dismissed.png")),
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+                return_value=(image, "dismissed.png"),
+            ),
             patch.object(sidecar, "run_ocr", return_value=[ocr_item("转文字", 670, 155, 719, 173)]),
             patch.object(sidecar, "humanized_action_sleep", return_value=None),
         ):
@@ -2722,10 +3669,10 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         self.assertEqual(result["visible_menu_texts"], [])
 
     def test_context_menu_close_verification_rejects_chat_info_panel(self) -> None:
-        original_capture = sidecar.capture_visible_screen
+        original_capture = sidecar.capture_wechat_window_visible_screen
         original_run_ocr = sidecar.run_ocr
         try:
-            sidecar.capture_visible_screen = lambda **_kwargs: (Image.new("RGB", (965, 852), (255, 255, 255)), "")
+            sidecar.capture_wechat_window_visible_screen = lambda *_args, **_kwargs: (Image.new("RGB", (965, 852), (255, 255, 255)), "")
             sidecar.run_ocr = lambda _image: [ocr_item("查找聊天内容", 668, 231, 765, 254)]
 
             result = sidecar.verify_voice_transcribe_context_menu_closed()
@@ -2734,14 +3681,14 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             self.assertEqual(result["reason"], "menu_or_panel_still_visible")
             self.assertEqual(result["visible_panel_texts"], ["查找聊天内容"])
         finally:
-            sidecar.capture_visible_screen = original_capture
+            sidecar.capture_wechat_window_visible_screen = original_capture
             sidecar.run_ocr = original_run_ocr
 
     def test_context_menu_close_verification_ignores_inline_transcribe_button_outside_menu(self) -> None:
-        original_capture = sidecar.capture_visible_screen
+        original_capture = sidecar.capture_wechat_window_visible_screen
         original_run_ocr = sidecar.run_ocr
         try:
-            sidecar.capture_visible_screen = lambda **_kwargs: (Image.new("RGB", (1920, 1080), (255, 255, 255)), "")
+            sidecar.capture_wechat_window_visible_screen = lambda *_args, **_kwargs: (Image.new("RGB", (1920, 1080), (255, 255, 255)), "")
             sidecar.run_ocr = lambda _image: [ocr_item("转文字", 640, 454, 704, 480)]
 
             result = sidecar.verify_voice_transcribe_context_menu_closed(menu_bounds=[509, 630, 752, 681])
@@ -2749,14 +3696,14 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["visible_menu_texts"], [])
         finally:
-            sidecar.capture_visible_screen = original_capture
+            sidecar.capture_wechat_window_visible_screen = original_capture
             sidecar.run_ocr = original_run_ocr
 
     def test_context_menu_close_verification_detects_menu_item_inside_original_bounds(self) -> None:
-        original_capture = sidecar.capture_visible_screen
+        original_capture = sidecar.capture_wechat_window_visible_screen
         original_run_ocr = sidecar.run_ocr
         try:
-            sidecar.capture_visible_screen = lambda **_kwargs: (Image.new("RGB", (1920, 1080), (255, 255, 255)), "")
+            sidecar.capture_wechat_window_visible_screen = lambda *_args, **_kwargs: (Image.new("RGB", (1920, 1080), (255, 255, 255)), "")
             sidecar.run_ocr = lambda _image: [ocr_item("语音转文字", 533, 642, 656, 669)]
 
             result = sidecar.verify_voice_transcribe_context_menu_closed(menu_bounds=[509, 630, 752, 681])
@@ -2764,7 +3711,7 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["visible_menu_texts"], ["语音转文字"])
         finally:
-            sidecar.capture_visible_screen = original_capture
+            sidecar.capture_wechat_window_visible_screen = original_capture
             sidecar.run_ocr = original_run_ocr
 
     def test_avatar_role_is_stable_after_whole_row_vertical_translation(self) -> None:
@@ -2878,6 +3825,8 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
             artifact_dir=None,
             session_key="wx:rpa:v1:stale",
             semantic_target="CJR8S5K3",
+            sidecar_run_id="run-1",
+            allow_merged_remark_search=True,
         )
         self.assertEqual(
             result["targeting"]["visible_session_candidate_activation"]["reason"],
@@ -3441,10 +4390,12 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
         self.assertNotEqual(first, second)
 
     def test_safe_header_target_avoids_ocr_title_bounds(self) -> None:
+        image = Image.new("RGB", (965, 852), (247, 247, 247))
         target = sidecar.safe_window_header_blank_click_target(
             [ocr_item("CJR8S5K3 虾丸子大人", 440, 10, 590, 34)],
-            (965, 852),
+            image.size,
             geometry={"width": 965, "height": 852},
+            layout_snapshot=self._semantic_layout_for_image(image),
         )
 
         self.assertIsNotNone(target)
@@ -3470,7 +4421,11 @@ class WechatWin32OcrVoiceSelectionTest(unittest.TestCase):
 
         self.assertEqual(result["state"], "voice_transcribe_partial")
         self.assertEqual(result["quality_flags"], ["untranscribed_voice_remaining"])
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            [call[0] for call in calls],
+            ["voice-transcribe"],
+        )
+        self.assertNotIn("--window-policy", calls[0])
 
 
 if __name__ == "__main__":

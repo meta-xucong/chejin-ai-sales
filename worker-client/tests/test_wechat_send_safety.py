@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 import tempfile
+import time
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
@@ -18,6 +20,10 @@ if str(OMNIAUTO_ROOT) not in sys.path:
     sys.path.insert(0, str(OMNIAUTO_ROOT))
 
 from apps.wechat_ai_customer_service.adapters import wechat_win32_ocr_sidecar as sidecar
+from apps.wechat_ai_customer_service.adapters import message_viewport_projection
+from chejin_worker_client.message_viewport_projection import (
+    boundary_tokens_for_observations,
+)
 
 
 INCIDENT_LONG_REPLY = (
@@ -70,6 +76,1221 @@ def incident_post_send_enhanced_ocr_items() -> list[dict[str, object]]:
 
 
 class WechatSendSafetyTest(unittest.TestCase):
+    def _worker_send_guard(
+        self,
+        guard: dict,
+        observations: list[dict],
+        *,
+        empty_top_boundary: bool = False,
+    ) -> dict:
+        expected = dict(guard)
+        tokens = boundary_tokens_for_observations(
+            observations,
+            committed_only=False,
+        )
+        expected["worker_continuity_contract"] = {
+            "schema_version": 1,
+            "comparator": "compare_business_viewport_continuity",
+            "old_boundary_tokens": {
+                str(index): sorted(values)
+                for index, values in tokens.items()
+                if values
+            },
+            "old_top_boundary_complete": bool(empty_top_boundary),
+        }
+        return expected
+
+    def _validate_worker_send_context(
+        self,
+        expected_guard: dict,
+        current_guard: dict,
+        *,
+        expected_observations: list[dict],
+        current_observations: list[dict],
+        empty_top_boundary: bool = False,
+    ) -> dict:
+        """Exercise Sidecar through the serialized sole-Worker contract."""
+
+        expected = self._worker_send_guard(
+            expected_guard,
+            expected_observations,
+            empty_top_boundary=empty_top_boundary,
+        )
+        return sidecar.validate_send_context_guard(
+            expected,
+            current_guard,
+            current_observations=current_observations,
+        )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._semantic_layouts: dict[int, dict] = {}
+        self._latest_semantic_layout: dict | None = None
+        self._layout_for_image_patch = patch.object(
+            sidecar,
+            "layout_snapshot_for_image",
+            side_effect=self._semantic_layout_for_image,
+        )
+        self._current_layout_patch = patch.object(
+            sidecar,
+            "current_layout_snapshot",
+            side_effect=lambda _hwnd: self._latest_semantic_layout,
+        )
+        self._layout_for_image_patch.start()
+        self._current_layout_patch.start()
+        self.addCleanup(self._layout_for_image_patch.stop)
+        self.addCleanup(self._current_layout_patch.stop)
+
+    def test_sidecar_uses_the_single_shared_business_projection_object(self):
+        self.assertIs(
+            sidecar.normalized_business_message_sequence,
+            message_viewport_projection.normalized_business_message_sequence,
+        )
+
+    def _semantic_layout_for_image(self, image: Image.Image) -> dict:
+        """Production snapshot shape for send semantics outside layout tests."""
+        key = id(image)
+        cached = self._semantic_layouts.get(key)
+        if cached is not None:
+            self._latest_semantic_layout = cached
+            return cached
+        width, height = [int(value or 0) for value in image.size]
+        sidebar_right = min(max(int(round(width * 0.39)), 300), max(301, width - 420))
+        header_bottom = min(max(int(round(height * 0.10)), 70), 110)
+        input_top = max(header_bottom + 120, int(round(height * 0.79)))
+        input_panel_width = width - sidebar_right
+        input_panel_height = height - input_top
+        snapshot = sidecar.win32_ocr_layout.build_layout_snapshot(
+            hwnd=1,
+            frame_id=f"send-semantic-frame-{key}",
+            capture_mode=sidecar.win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+            image_size=image.size,
+            capture_screen_origin=[0, 0],
+            window_rect=[0, 0, width, height],
+            client_rect=[0, 0, width, height],
+            client_screen_origin=[0, 0],
+            dpi_scale=1.0,
+            regions={
+                "left_nav_bounds": [0, 0, 75, height],
+                "sidebar_bounds": [75, 0, sidebar_right, height],
+                "sidebar_header_bounds": [75, 0, sidebar_right, header_bottom],
+                "session_list_bounds": [75, header_bottom, sidebar_right, height],
+                "chat_header_bounds": [sidebar_right, 0, width, header_bottom],
+                "message_viewport_bounds": [sidebar_right, header_bottom, width, input_top],
+                "toolbar_bounds": [
+                    sidebar_right,
+                    input_top + int(input_panel_height * 0.56),
+                    width,
+                    height,
+                ],
+                "input_bounds": [
+                    sidebar_right + max(1, int(input_panel_width * 0.01)),
+                    input_top + max(1, int(input_panel_height * 0.04)),
+                    width - max(1, int(input_panel_width * 0.16)),
+                    input_top + int(input_panel_height * 0.56),
+                ],
+            },
+            anchors=[],
+            confidence=1.0,
+            conflicts=[],
+            executable=True,
+        )
+        self._semantic_layouts[key] = snapshot
+        self._latest_semantic_layout = snapshot
+        return snapshot
+
+    def test_chat_fact_roi_ocr_reads_only_three_calibrated_regions(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        layout = self._semantic_layout_for_image(frame)
+        expected_sizes = {
+            tuple(
+                sidecar.win32_ocr_layout.required_region(layout, name)[2 + index]
+                - sidecar.win32_ocr_layout.required_region(layout, name)[index]
+                for index in (0, 1)
+            )
+            for name in (
+                "chat_header_bounds",
+                "message_viewport_bounds",
+                "input_bounds",
+            )
+        }
+        observed_sizes: list[tuple[int, int]] = []
+
+        def raw_ocr(image):
+            observed_sizes.append(tuple(image.size))
+            return [
+                {
+                    "text": f"roi-{len(observed_sizes)}",
+                    "left": 2,
+                    "top": 3,
+                    "right": 22,
+                    "bottom": 13,
+                    "center_x": 12,
+                    "center_y": 8,
+                    "confidence": 0.99,
+                }
+            ]
+
+        with patch.object(sidecar, "run_ocr", side_effect=raw_ocr):
+            items, plan = sidecar.run_ocr_for_chat_fact_frame(
+                frame,
+                purpose="unit_chat_fact",
+                source="unit",
+                enabled=True,
+            )
+
+        self.assertEqual(set(observed_sizes), expected_sizes)
+        self.assertNotIn(frame.size, observed_sizes)
+        self.assertEqual(plan["source"], "chat_fact_roi")
+        self.assertEqual(plan["ocr_call_count"], 3)
+        self.assertEqual(
+            {item["ocr_region_name"] for item in items},
+            {
+                "chat_header_bounds",
+                "message_viewport_bounds",
+                "input_bounds",
+            },
+        )
+        for item in items:
+            bounds = sidecar.win32_ocr_layout.required_region(
+                layout,
+                item["ocr_region_name"],
+            )
+            self.assertGreaterEqual(item["left"], bounds[0])
+            self.assertGreaterEqual(item["top"], bounds[1])
+
+    def test_formal_reuse_switches_restore_full_frame_ocr_paths(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        self._semantic_layout_for_image(frame)
+        observed_sizes: list[tuple[int, int]] = []
+
+        def raw_ocr(image):
+            observed_sizes.append(tuple(image.size))
+            return []
+
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        validation = {
+            "ok": True,
+            "online": True,
+            "confirmation_confidence": "active_title_strict",
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "CHEJIN_C2_LOCATE_FRAME_REUSE_ENABLED": "0",
+                    "CHEJIN_C3_PRE_SEND_ROI_REUSE_ENABLED": "0",
+                    "CHEJIN_C3_SEND_FRAME_LOCAL_REUSE_ENABLED": "0",
+                },
+            ),
+            patch.object(
+                sidecar,
+                "capture_wechat",
+                return_value=(frame, "formal-switch-off.png"),
+            ),
+            patch.object(sidecar, "run_ocr", side_effect=raw_ocr),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(
+                sidecar,
+                "validate_active_send_target",
+                return_value=validation,
+            ),
+            patch.object(
+                sidecar,
+                "active_send_guard_is_strong",
+                return_value=True,
+            ),
+            patch.object(
+                sidecar,
+                "run_ocr_for_chat_fact_frame",
+                wraps=sidecar.run_ocr_for_chat_fact_frame,
+            ) as chat_roi,
+        ):
+            history = sidecar.capture_message_history_snapshots(
+                1,
+                target="CJTEST01",
+                history_load_times=0,
+                chat_fact_roi_ocr=True,
+            )
+            send_snapshot = sidecar.build_send_fact_snapshot_from_frame(
+                1,
+                target="CJTEST01",
+                text="回复",
+                exact=False,
+                artifact_dir=None,
+                label="formal_send_switch_off",
+                screenshot=frame,
+                screenshot_path="formal-switch-off.png",
+            )
+            _search_items, search_plan = (
+                sidecar.run_ocr_for_sidebar_search_results(
+                    frame,
+                    purpose="formal_locate_switch_off",
+                    source="unit",
+                )
+            )
+
+        self.assertEqual(history[0]["ocr_plan"]["source"], "full")
+        self.assertEqual(send_snapshot["ocr_plan"]["source"], "full")
+        self.assertEqual(search_plan["source"], "full")
+        self.assertEqual(observed_sizes, [frame.size, frame.size, frame.size])
+        chat_roi.assert_not_called()
+        self.assertNotIn(
+            "WECHAT_WIN32_OCR_CHAT_FACT_ROI_OCR",
+            inspect.getsource(sidecar),
+        )
+        self.assertNotIn(
+            "WECHAT_WIN32_OCR_SEARCH_RESULT_ROI_OCR",
+            inspect.getsource(sidecar),
+        )
+
+    def test_visible_miss_reuses_one_baseline_for_remark_search(self):
+        baseline = Image.new("RGB", (980, 860), (255, 255, 255))
+        search_results = Image.new("RGB", (980, 860), (240, 240, 240))
+        confirmed_chat = Image.new("RGB", (980, 860), (220, 255, 220))
+        for image in (baseline, search_results, confirmed_chat):
+            self._semantic_layout_for_image(image)
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        captures: list[str] = []
+        clicks: list[tuple[int, int]] = []
+
+        def row(text, left, top, right, bottom):
+            return {
+                "text": text,
+                "left": left,
+                "top": top,
+                "right": right,
+                "bottom": bottom,
+                "center_x": (left + right) / 2,
+                "center_y": (top + bottom) / 2,
+                "confidence": 0.99,
+            }
+
+        def capture(_hwnd, *, artifact_dir=None, label="capture"):
+            del artifact_dir
+            captures.append(label)
+            if label.startswith("open_chat"):
+                return baseline, f"{label}.png"
+            return confirmed_chat, f"{label}.png"
+
+        def raw_ocr(image):
+            pixel = image.convert("RGB").getpixel((0, 0))
+            width, _height = image.size
+            if pixel == (255, 255, 255):
+                left = 75 if width == 980 else 12
+                return [row("搜索", left, 35, left + 60, 60)]
+            if pixel == (240, 240, 240):
+                # Sidebar ROI coordinates are local and production code maps
+                # them back into the full screenshot before selecting a row.
+                return [
+                    row("联系人", 20, 112, 80, 136),
+                    row("CJTEST01 张三", 24, 166, 180, 194),
+                ]
+            return [
+                row("CJTEST01 张三", 470, 28, 650, 58),
+                row("发送", 850, 790, 915, 825),
+            ]
+
+        with (
+            patch.object(sidecar, "capture_wechat", side_effect=capture),
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+                return_value=(search_results, "search-results.png"),
+            ),
+            patch.object(sidecar, "run_ocr", side_effect=raw_ocr),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(
+                sidecar,
+                "layout_snapshot_metadata",
+                return_value={
+                    "snapshot": self._semantic_layout_for_image(
+                        search_results
+                    )
+                },
+            ),
+            patch.object(
+                sidecar,
+                "recover_send_window_guard",
+                return_value={"ok": True},
+            ),
+            patch.object(
+                sidecar,
+                "clear_sidebar_search_box_without_select_all",
+                return_value={"ok": True, "reason": "cleared"},
+            ),
+            patch.object(
+                sidecar,
+                "type_sidebar_search_query",
+                return_value={"ok": True, "reason": "typed"},
+            ),
+            patch.object(
+                sidecar,
+                "human_window_image_click_in_bounds",
+                side_effect=lambda _hwnd, x, y, **_kwargs: (
+                    clicks.append((x, y)) or {"ok": True}
+                ),
+            ),
+            patch.object(sidecar, "humanized_action_sleep"),
+        ):
+            locate_payload = sidecar.locate_chat_target_for_c2(
+                1,
+                target="CJTEST01",
+                session_key="",
+                remark_code="CJTEST01",
+                target_mode="visible",
+                visible_session_candidate=None,
+                exact=False,
+                artifact_dir=None,
+                sidecar_run_id="unit-merged-search",
+                failure_state="target_not_found",
+                failure_error_code="TARGET_NOT_FOUND",
+            )
+
+        timing = dict(sidecar._LAST_OPEN_CHAT_TIMING)
+        self.assertTrue(locate_payload["ok"])
+        self.assertEqual(captures.count("open_chat"), 1)
+        self.assertTrue(
+            timing["open_chat_merged_remark_search_attempted"]
+        )
+        self.assertTrue(
+            timing["open_chat_merged_remark_search_baseline_reused"]
+        )
+        self.assertFalse(
+            locate_payload["targeting"]["visible_postcheck"][
+                "fallback_full_ocr"
+            ]
+        )
+        self.assertEqual(len(clicks), 1)
+
+    def test_sidebar_search_candidate_cannot_hide_full_window_blocker(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        layout = self._semantic_layout_for_image(frame)
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        baseline_items = [
+            {
+                "text": "搜索",
+                "left": 92,
+                "top": 35,
+                "right": 180,
+                "bottom": 62,
+                "center_x": 136,
+                "center_y": 48,
+                "confidence": 0.99,
+            }
+        ]
+        sidebar_candidate = {
+            "text": "CJTEST01 张三",
+            "left": 100,
+            "top": 166,
+            "right": 280,
+            "bottom": 194,
+            "center_x": 190,
+            "center_y": 180,
+            "confidence": 0.99,
+        }
+        central_blocker = {
+            "text": "登录异常，请重新登录",
+            "left": 430,
+            "top": 300,
+            "right": 700,
+            "bottom": 350,
+            "center_x": 565,
+            "center_y": 325,
+            "confidence": 0.99,
+        }
+
+        def surface_state(_shot, items, **_kwargs):
+            texts = {str(item.get("text") or "") for item in items}
+            if central_blocker["text"] in texts:
+                return {"ok": False, "reason": "central_login_blocker"}
+            return {"ok": True, "reason": "normal"}
+
+        with (
+            patch.object(
+                sidecar,
+                "recover_send_window_guard",
+                return_value={"ok": True},
+            ),
+            patch.object(
+                sidecar,
+                "clear_sidebar_search_box_without_select_all",
+                return_value={"ok": True},
+            ),
+            patch.object(
+                sidecar,
+                "type_sidebar_search_query",
+                return_value={"ok": True},
+            ),
+            patch.object(sidecar, "humanized_action_sleep"),
+            patch.object(
+                sidecar,
+                "capture_wechat_window_visible_screen",
+                return_value=(frame, "search-with-blocker.png"),
+            ),
+            patch.object(
+                sidecar,
+                "run_ocr_for_sidebar_search_results",
+                return_value=(
+                    [sidebar_candidate],
+                    {
+                        "source": "sidebar_roi",
+                        "regions": ["sidebar_bounds"],
+                        "ocr_call_count": 1,
+                    },
+                ),
+            ),
+            patch.object(
+                sidecar,
+                "run_ocr_traced",
+                return_value=[central_blocker],
+            ) as full_ocr,
+            patch.object(
+                sidecar,
+                "target_switch_surface_state",
+                side_effect=surface_state,
+            ),
+            patch.object(
+                sidecar,
+                "layout_snapshot_metadata",
+                return_value={"snapshot": layout},
+            ),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(
+                sidecar,
+                "human_window_image_click_in_bounds",
+            ) as click,
+        ):
+            result = sidecar.open_chat_by_remark_code_search(
+                1,
+                target="CJTEST01",
+                remark_code="CJTEST01",
+                baseline_screenshot=frame,
+                baseline_ocr_items=baseline_items,
+                baseline_geometry=geometry,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "central_login_blocker")
+        full_ocr.assert_called_once()
+        click.assert_not_called()
+
+    def test_chat_fact_roi_insufficient_evidence_falls_back_on_same_frame(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        self._semantic_layout_for_image(frame)
+        validation_results = [
+            {"ok": False, "reason": "target_title_not_confirmed"},
+            {
+                "ok": True,
+                "reason": "target_confirmed",
+                "confirmation_confidence": "active_title_strict",
+            },
+        ]
+        full_ocr_images: list[Image.Image] = []
+
+        def full_ocr(image, *_args, **_kwargs):
+            full_ocr_images.append(image)
+            return []
+
+        with (
+            patch.object(
+                sidecar,
+                "run_ocr_for_chat_fact_frame",
+                return_value=(
+                    [],
+                    {
+                        "source": "chat_fact_roi",
+                        "regions": [
+                            "chat_header_bounds",
+                            "message_viewport_bounds",
+                            "input_bounds",
+                        ],
+                        "ocr_call_count": 3,
+                    },
+                ),
+            ),
+            patch.object(
+                sidecar,
+                "run_ocr_traced",
+                side_effect=full_ocr,
+            ),
+            patch.object(
+                sidecar,
+                "validate_active_send_target",
+                side_effect=validation_results,
+            ),
+            patch.object(
+                sidecar,
+                "active_send_guard_is_strong",
+                side_effect=lambda value: value.get("ok") is True,
+            ),
+            patch.object(
+                sidecar,
+                "get_window_geometry",
+                return_value={
+                    "left": 0,
+                    "top": 0,
+                    "right": 980,
+                    "bottom": 860,
+                    "width": 980,
+                    "height": 860,
+                },
+            ),
+            patch.object(
+                sidecar,
+                "parse_current_chat_frame_messages",
+                return_value=[],
+            ),
+        ):
+            snapshot = sidecar.build_send_fact_snapshot_from_frame(
+                1,
+                target="CJTEST01",
+                text="回复",
+                exact=False,
+                artifact_dir=None,
+                label="same_frame_fallback",
+                screenshot=frame,
+                screenshot_path="same-frame.png",
+            )
+
+        self.assertTrue(snapshot["ok"])
+        self.assertEqual(full_ocr_images, [frame])
+        self.assertEqual(snapshot["ocr_plan"]["source"], "full_fallback")
+        self.assertEqual(
+            snapshot["ocr_plan"]["fallback_reason"],
+            "target_confirmation_insufficient",
+        )
+
+    def test_send_context_roi_message_miss_falls_back_on_same_frame(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        self._semantic_layout_for_image(frame)
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        message = {
+            "id": "customer-1",
+            "type": "text",
+            "message_type": "text",
+            "sender": "customer",
+            "sender_role": "customer",
+            "content": "想看十万左右的车",
+            "bubble_rect": [410, 200, 650, 240],
+            "avatar_alignment": {"role": "customer", "confirmed": True},
+        }
+        layout_evidence = {
+            "ok": True,
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        expected_observations = sidecar.build_message_observations_v3(
+            [message]
+        )
+        expected_guard = sidecar.build_send_context_guard(
+            expected_observations,
+            screenshot=frame,
+            layout_evidence=layout_evidence,
+        )
+        full_ocr_images: list[Image.Image] = []
+
+        def full_ocr(image, *_args, **_kwargs):
+            full_ocr_images.append(image)
+            return [{"source": "full"}]
+
+        def parse_messages(items, *_args, **_kwargs):
+            return [message] if items and items[0].get("source") == "full" else []
+
+        with (
+            patch.object(
+                sidecar,
+                "run_ocr_for_chat_fact_frame",
+                return_value=(
+                    [{"source": "roi"}],
+                    {
+                        "source": "chat_fact_roi",
+                        "regions": [
+                            "chat_header_bounds",
+                            "message_viewport_bounds",
+                            "input_bounds",
+                        ],
+                        "ocr_call_count": 3,
+                    },
+                ),
+            ),
+            patch.object(sidecar, "run_ocr_traced", side_effect=full_ocr),
+            patch.object(
+                sidecar,
+                "validate_active_send_target",
+                return_value={
+                    "ok": True,
+                    "reason": "target_confirmed",
+                    "confirmation_confidence": "active_title_strict",
+                    "geometry": geometry,
+                },
+            ),
+            patch.object(sidecar, "active_send_guard_is_strong", return_value=True),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(
+                sidecar,
+                "parse_current_chat_frame_messages",
+                side_effect=parse_messages,
+            ),
+            patch.object(
+                sidecar,
+                "basic_chat_layout_evidence",
+                return_value=layout_evidence,
+            ),
+            patch.object(
+                sidecar,
+                "input_text_region_state",
+                return_value={"has_visible_text": False},
+            ),
+        ):
+            snapshot = sidecar.build_send_fact_snapshot_from_frame(
+                1,
+                target="CJTEST01",
+                text="AI回复",
+                exact=False,
+                artifact_dir=None,
+                label="send_context_same_frame_fallback",
+                screenshot=frame,
+                screenshot_path="same-frame.png",
+                expected_context_guard=expected_guard,
+            )
+
+        self.assertTrue(snapshot["ok"])
+        self.assertEqual(snapshot["message_count"], 1)
+        self.assertEqual(full_ocr_images, [frame])
+        self.assertEqual(snapshot["ocr_plan"]["source"], "full_fallback")
+        self.assertEqual(
+            snapshot["ocr_plan"]["fallback_reason"],
+            "message_context_evidence_insufficient",
+        )
+        self.assertTrue(
+            self._validate_worker_send_context(
+                expected_guard,
+                snapshot["send_context_guard"],
+                expected_observations=expected_observations,
+                current_observations=snapshot["observations"],
+            )["ok"]
+        )
+
+    def test_send_context_full_ocr_still_insufficient_blocks_before_enter(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        self._semantic_layout_for_image(frame)
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        message = {
+            "id": "customer-1",
+            "type": "text",
+            "message_type": "text",
+            "sender": "customer",
+            "sender_role": "customer",
+            "content": "想看十万左右的车",
+            "bubble_rect": [410, 200, 650, 240],
+            "avatar_alignment": {"role": "customer", "confirmed": True},
+        }
+        layout_evidence = {
+            "ok": True,
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        expected_guard = sidecar.build_send_context_guard(
+            sidecar.build_message_observations_v3([message]),
+            screenshot=frame,
+            layout_evidence=layout_evidence,
+        )
+        with (
+            patch.object(
+                sidecar,
+                "capture_wechat",
+                return_value=(frame, "same-frame.png"),
+            ) as capture,
+            patch.object(
+                sidecar,
+                "run_ocr_for_chat_fact_frame",
+                return_value=(
+                    [],
+                    {
+                        "source": "chat_fact_roi",
+                        "regions": [
+                            "chat_header_bounds",
+                            "message_viewport_bounds",
+                            "input_bounds",
+                        ],
+                        "ocr_call_count": 3,
+                    },
+                ),
+            ),
+            patch.object(sidecar, "run_ocr_traced", return_value=[]) as full_ocr,
+            patch.object(
+                sidecar,
+                "validate_active_send_target",
+                return_value={
+                    "ok": True,
+                    "reason": "target_confirmed",
+                    "confirmation_confidence": "active_title_strict",
+                    "geometry": geometry,
+                },
+            ),
+            patch.object(sidecar, "active_send_guard_is_strong", return_value=True),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(sidecar, "validate_send_geometry", return_value={"ok": True}),
+            patch.object(sidecar, "recover_send_window_guard", return_value={"ok": True}),
+            patch.object(sidecar, "parse_current_chat_frame_messages", return_value=[]),
+            patch.object(
+                sidecar,
+                "basic_chat_layout_evidence",
+                return_value=layout_evidence,
+            ),
+            patch.object(
+                sidecar,
+                "input_text_region_state",
+                return_value={"has_visible_text": False},
+            ),
+            patch.object(sidecar, "send_with_visual_input") as visual_send,
+            patch.object(sidecar, "safe_send_trigger") as enter,
+        ):
+            result = sidecar.send_payload(
+                1,
+                {"ok": True},
+                target="CJTEST01",
+                text="AI回复",
+                exact=False,
+                skip_send_rate_guard=True,
+                expected_context_guard=expected_guard,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["state"], "send_context_changed_before_input")
+        self.assertEqual(capture.call_count, 1)
+        full_ocr.assert_called_once_with(
+            frame,
+            "send_baseline_chat_fact_fallback_full",
+            source="build_send_fact_snapshot_from_frame",
+        )
+        visual_send.assert_not_called()
+        enter.assert_not_called()
+
+    def test_send_receipt_roi_miss_falls_back_on_same_post_send_frame(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        self._semantic_layout_for_image(frame)
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        customer = {
+            "id": "customer-1",
+            "type": "text",
+            "message_type": "text",
+            "sender": "customer",
+            "sender_role": "customer",
+            "content": "在吗",
+            "bubble_rect": [410, 200, 520, 240],
+            "avatar_alignment": {"role": "customer", "confirmed": True},
+        }
+        sent = {
+            "id": "self-new",
+            "type": "text",
+            "message_type": "text",
+            "sender": "self",
+            "sender_role": "self",
+            "content": "AI回复",
+            "bubble_rect": [700, 270, 900, 310],
+            "avatar_alignment": {"role": "self", "confirmed": True},
+        }
+        baseline_sequence = [
+            {
+                "sequence_index": 0,
+                "observation_id": "customer-1",
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "content_normalized": "在吗",
+            }
+        ]
+
+        def parse_messages(items, *_args, **_kwargs):
+            return [customer, sent] if items and items[0].get("source") == "full" else [customer]
+
+        with (
+            patch.object(
+                sidecar,
+                "run_ocr_for_chat_fact_frame",
+                return_value=(
+                    [{"source": "roi"}],
+                    {
+                        "source": "chat_fact_roi",
+                        "regions": [
+                            "chat_header_bounds",
+                            "message_viewport_bounds",
+                            "input_bounds",
+                        ],
+                        "ocr_call_count": 3,
+                    },
+                ),
+            ),
+            patch.object(
+                sidecar,
+                "run_ocr_traced",
+                return_value=[{"source": "full"}],
+            ) as full_ocr,
+            patch.object(
+                sidecar,
+                "validate_active_send_target",
+                return_value={
+                    "ok": True,
+                    "reason": "target_confirmed",
+                    "confirmation_confidence": "active_title_strict",
+                    "geometry": geometry,
+                },
+            ),
+            patch.object(sidecar, "active_send_guard_is_strong", return_value=True),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(
+                sidecar,
+                "parse_current_chat_frame_messages",
+                side_effect=parse_messages,
+            ),
+            patch.object(
+                sidecar,
+                "input_text_region_state",
+                return_value={"has_visible_text": False},
+            ),
+        ):
+            snapshot = sidecar.build_send_fact_snapshot_from_frame(
+                1,
+                target="CJTEST01",
+                text="AI回复",
+                exact=False,
+                artifact_dir=None,
+                label="send_receipt_same_frame_fallback",
+                screenshot=frame,
+                screenshot_path="same-post-send-frame.png",
+                recover_expected_self_text=True,
+                receipt_baseline_message_sequence=baseline_sequence,
+                receipt_text="AI回复",
+            )
+
+        self.assertEqual(snapshot["message_count"], 2)
+        self.assertIsNotNone(
+            sidecar.find_new_matching_self_message(
+                baseline_sequence,
+                snapshot["message_sequence"],
+                "AI回复",
+            )
+        )
+        full_ocr.assert_called_once()
+        self.assertEqual(
+            snapshot["ocr_plan"]["fallback_reason"],
+            "send_receipt_evidence_insufficient",
+        )
+
+    def test_same_frame_full_ocr_replay_authenticates_saved_pixels_without_capture(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            screenshot_path = Path(temp_dir) / "roi-frame.png"
+            frame.save(screenshot_path)
+            evidence = {
+                "frame_id": "frame-authenticated-roi",
+                "screenshot_sha256": hashlib.sha256(
+                    bytes(frame.tobytes())
+                ).hexdigest(),
+                "screenshot_path": str(screenshot_path),
+                "hwnd": 1,
+                "geometry": geometry,
+                "dpi_scale": 1.0,
+                "captured_monotonic": time.monotonic(),
+            }
+            target_validation = {
+                "ok": True,
+                "online": True,
+                "private_confirmed": True,
+                "remark_code_confirmed": True,
+                "conversation_type": "private",
+                "confirmation_confidence": "active_title_strict",
+            }
+            with (
+                patch.object(
+                    sidecar,
+                    "get_window_geometry",
+                    return_value=geometry,
+                ),
+                patch.object(
+                    sidecar,
+                    "get_window_client_geometry",
+                    return_value={"screen_left": 0, "screen_top": 0},
+                ),
+                patch.object(sidecar, "window_dpi_scale", return_value=1.0),
+                patch.object(
+                    sidecar,
+                    "_register_layout_snapshot",
+                    return_value={
+                        **self._semantic_layout_for_image(frame),
+                        "executable": True,
+                    },
+                ),
+                patch.object(
+                    sidecar,
+                    "run_ocr_traced",
+                    return_value=[],
+                ) as full_ocr,
+                patch.object(
+                    sidecar,
+                    "parse_current_chat_frame_messages",
+                    return_value=[],
+                ),
+                patch.object(
+                    sidecar,
+                    "validate_active_send_target",
+                    return_value=target_validation,
+                ),
+                patch.object(
+                    sidecar,
+                    "c2_target_activation_confirmed",
+                    return_value=True,
+                ),
+                patch.object(sidecar, "capture_wechat") as capture,
+            ):
+                result = sidecar.load_verified_same_frame_full_ocr_seed(
+                    1,
+                    json.dumps(evidence),
+                    artifact_dir=temp_dir,
+                    target="CJTEST01",
+                )
+
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["frame_id"], "frame-authenticated-roi")
+            self.assertEqual(
+                result["seed_snapshot"]["frame_observation"]["frame_id"],
+                "frame-authenticated-roi",
+            )
+            self.assertEqual(
+                result["seed_snapshot"]["ocr_plan"]["source"],
+                "same_frame_full_fallback",
+            )
+            full_ocr.assert_called_once()
+            capture.assert_not_called()
+            with (
+                patch.object(
+                    sidecar,
+                    "get_window_geometry",
+                    return_value=geometry,
+                ),
+                patch.object(
+                    sidecar,
+                    "validate_active_send_target",
+                    return_value=target_validation,
+                ),
+                patch.object(
+                    sidecar,
+                    "c2_target_activation_confirmed",
+                    return_value=True,
+                ),
+                patch.object(
+                    sidecar,
+                    "capture_message_history_snapshots",
+                ) as history_capture,
+            ):
+                payload = sidecar.messages_payload(
+                    1,
+                    {"passive_probe": True},
+                    target="CJTEST01",
+                    history_load_times=0,
+                    artifact_dir=temp_dir,
+                    confirm_target="CJTEST01",
+                    seed_snapshot=result["seed_snapshot"],
+                )
+            self.assertTrue(payload["ok"], payload)
+            self.assertEqual(payload["frame_id"], "frame-authenticated-roi")
+            self.assertEqual(
+                payload["frame_observation"]["frame_id"],
+                "frame-authenticated-roi",
+            )
+            self.assertEqual(
+                payload["pre_send_frame_reuse"]["ocr_plan"]["source"],
+                "same_frame_full_fallback",
+            )
+            history_capture.assert_not_called()
+
+    def test_same_frame_full_ocr_replay_rejects_tampered_pixels_before_ocr(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            screenshot_path = Path(temp_dir) / "roi-frame.png"
+            frame.save(screenshot_path)
+            evidence = {
+                "frame_id": "frame-tampered-roi",
+                "screenshot_sha256": "0" * 64,
+                "screenshot_path": str(screenshot_path),
+                "hwnd": 1,
+                "geometry": geometry,
+                "dpi_scale": 1.0,
+                "captured_monotonic": time.monotonic(),
+            }
+            with (
+                patch.object(
+                    sidecar,
+                    "get_window_geometry",
+                    return_value=geometry,
+                ),
+                patch.object(sidecar, "window_dpi_scale", return_value=1.0),
+                patch.object(sidecar, "run_ocr_traced") as full_ocr,
+                patch.object(sidecar, "capture_wechat") as capture,
+            ):
+                result = sidecar.load_verified_same_frame_full_ocr_seed(
+                    1,
+                    json.dumps(evidence),
+                    artifact_dir=temp_dir,
+                    target="CJTEST01",
+                )
+
+            self.assertFalse(result["ok"])
+            self.assertEqual(
+                result["reason"],
+                "same_frame_screenshot_digest_mismatch",
+            )
+            full_ocr.assert_not_called()
+            capture.assert_not_called()
+
+    def test_current_locate_reuses_three_roi_frame_as_message_seed(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        layout = self._semantic_layout_for_image(frame)
+        header_bounds = sidecar.win32_ocr_layout.required_region(
+            layout,
+            "chat_header_bounds",
+        )
+        header_size = (
+            header_bounds[2] - header_bounds[0],
+            header_bounds[3] - header_bounds[1],
+        )
+        input_bounds = sidecar.win32_ocr_layout.required_region(
+            layout,
+            "input_bounds",
+        )
+        input_size = (
+            input_bounds[2] - input_bounds[0],
+            input_bounds[3] - input_bounds[1],
+        )
+        ocr_sizes: list[tuple[int, int]] = []
+
+        def raw_ocr(image):
+            ocr_sizes.append(tuple(image.size))
+            if tuple(image.size) == header_size:
+                return [
+                    {
+                        "text": "CJTEST01",
+                        "left": 20,
+                        "top": 22,
+                        "right": 150,
+                        "bottom": 52,
+                        "center_x": 85,
+                        "center_y": 37,
+                        "confidence": 0.99,
+                    }
+                ]
+            if tuple(image.size) == input_size:
+                return [
+                    {
+                        "text": "发送",
+                        "left": 30,
+                        "top": 20,
+                        "right": 90,
+                        "bottom": 50,
+                        "center_x": 60,
+                        "center_y": 35,
+                        "confidence": 0.99,
+                    }
+                ]
+            return []
+
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        with (
+            patch.object(
+                sidecar,
+                "capture_wechat",
+                return_value=(frame, "current-chat-fact.png"),
+            ),
+            patch.object(sidecar, "run_ocr", side_effect=raw_ocr),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+        ):
+            payload = sidecar.locate_chat_target_for_c2(
+                1,
+                target="CJTEST01",
+                session_key="",
+                remark_code="CJTEST01",
+                target_mode="current",
+                visible_session_candidate=None,
+                exact=False,
+                artifact_dir=None,
+                sidecar_run_id="unit-current-roi",
+                failure_state="target_not_found",
+                failure_error_code="TARGET_NOT_FOUND",
+                chat_fact_roi_ocr=True,
+            )
+
+        self.assertTrue(payload["ok"], payload)
+        self.assertEqual(
+            payload["_chat_fact_seed"]["ocr_plan"]["source"],
+            "chat_fact_roi",
+        )
+        self.assertEqual(len(ocr_sizes), 3)
+        self.assertNotIn(frame.size, ocr_sizes)
+
     def test_generic_journal_updates_matching_voice_item_before_click(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "voice-action.json"
@@ -273,6 +1494,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "uia_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                 },
                 geometry={"width": 960, "height": 820},
@@ -314,6 +1536,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "uia_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                 },
                 geometry={"width": 960, "height": 820},
@@ -332,6 +1555,9 @@ class WechatSendSafetyTest(unittest.TestCase):
 
     def test_visual_input_uses_green_as_evidence_and_enter_as_trigger(self):
         observed_trigger: dict[str, object] = {}
+        # v0.9.31 requires a real current calibration-backed frame before C3
+        # can translate the input reference point.
+        self._semantic_layout_for_image(Image.new("RGB", (980, 860), "white"))
         with (
             patch.object(
                 sidecar,
@@ -340,6 +1566,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "visual_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                     "physical_send_triggered": False,
                 },
@@ -419,6 +1646,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "visual_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                 },
                 geometry={"width": 960, "height": 820},
@@ -450,6 +1678,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "visual_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": value_pattern,
                 },
                 geometry={"width": 960, "height": 820},
@@ -510,6 +1739,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "uia_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                 },
                 geometry={"width": 960, "height": 820},
@@ -565,6 +1795,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "visual_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                 },
                 geometry={"width": 960, "height": 820},
@@ -965,6 +2196,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "input_region": {"has_visible_text": False},
                 },
                 verified_input_point=(650, 720),
+                verified_input_bounds=(400, 680, 880, 800),
             )
 
         self.assertTrue(result["ok"])
@@ -1019,6 +2251,7 @@ class WechatSendSafetyTest(unittest.TestCase):
                     "ok": True,
                     "path": "uia_input",
                     "input_point": (650, 720),
+                    "input_click": {"bounds": [400, 680, 880, 800]},
                     "value_pattern": None,
                 },
                 geometry={"width": 960, "height": 820},
@@ -1119,141 +2352,703 @@ class WechatSendSafetyTest(unittest.TestCase):
         key_press.assert_called_once_with(0x27)
 
     def test_send_context_guard_blocks_new_message_after_final_refresh(self):
+        frame = Image.new("RGB", (981, 860), "white")
+        expected_rows = [
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "在吗",
+                "bubble_rect": [480, 260, 620, 310],
+            }
+        ]
+        current_rows = [
+            *expected_rows,
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "补充一句",
+                "bubble_rect": [480, 330, 650, 380],
+            },
+        ]
         expected = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "在吗",
-                }
-            ]
+            expected_rows,
+            screenshot=frame,
         )
         current = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "在吗",
-                },
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "补充一句",
-                },
-            ]
+            current_rows,
+            screenshot=frame,
         )
 
-        result = sidecar.validate_send_context_guard(expected, current)
+        result = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["error_code"], "C3_CONTEXT_CHANGED_BEFORE_SEND")
         self.assertEqual(result["expected_message_count"], 1)
         self.assertEqual(result["current_message_count"], 2)
 
-    def test_send_context_guard_accepts_same_structure_without_coordinates(self):
+    def test_sidecar_guard_does_not_decide_cross_frame_image_identity(self):
+        layout = {
+            "ok": True,
+            "layout_snapshot_id": "same-slot-image-layout",
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+
+        def image_observation(fingerprint: str) -> dict[str, object]:
+            return {
+                "observation_id": f"image-{fingerprint}",
+                "row_kind": "image_bubble",
+                "sender_role": "customer",
+                "message_type": "image",
+                "bubble_rect": [480, 260, 720, 410],
+                "image_physical_anchor": {
+                    "bubble_visual_fingerprint": fingerprint,
+                },
+            }
+
+        expected_rows = [image_observation("imagev2:picture-a")]
+        current_rows = [image_observation("imagev2:picture-b")]
         expected = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "voice_transcript",
-                    "sender_role": "customer",
-                    "content_clean": "我下午有空",
-                    "parent_voice_anchor_key": "voice:customer:4",
-                    "bubble_rect": {"left": 100, "top": 200},
-                }
-            ]
+            expected_rows,
+            layout_evidence=layout,
         )
         current = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "voice_transcript",
-                    "sender_role": "customer",
-                    "content_clean": "我下午有空",
-                    "parent_voice_anchor_key": "voice:customer:4",
-                    "bubble_rect": {"left": 100, "top": 260},
-                }
-            ]
+            current_rows,
+            layout_evidence=layout,
+        )
+        comparison = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
+        # Sidecar owns the current-frame screenshot and click geometry.  It
+        # must not turn a bubble crop fingerprint into a cross-frame message
+        # identity decision.  The Worker checkpoint tests cover the separate
+        # rule that an unproven image replacement blocks the old reply.
+        self.assertFalse(comparison["ok"])
+        self.assertEqual(
+            comparison["continuity_relation"],
+            "continuity_context_expansion_required",
+        )
+        self.assertEqual(
+            expected["message_viewport_change_digest"],
+            current["message_viewport_change_digest"],
         )
 
-        result = sidecar.validate_send_context_guard(expected, current)
+    def test_send_context_guard_absorbs_small_ocr_bounds_jitter(self):
+        frame = Image.new("RGB", (981, 860), "white")
+        expected_rows = [
+            {
+                "row_kind": "voice_transcript",
+                "sender_role": "customer",
+                "message_type": "voice",
+                "content_clean": "我下午有空",
+                "parent_voice_anchor_key": "voice:customer:4",
+                "bubble_rect": [480, 260, 720, 310],
+            }
+        ]
+        current_rows = [
+            {**expected_rows[0], "bubble_rect": [481, 261, 721, 311]}
+        ]
+        expected = sidecar.build_send_context_guard(
+            expected_rows,
+            screenshot=frame,
+        )
+        current = sidecar.build_send_context_guard(
+            current_rows,
+            screenshot=frame,
+        )
+
+        result = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
 
         self.assertTrue(result["ok"])
+
+    def test_image_guard_keeps_geometry_jitter_out_of_business_and_contradiction_checks(self):
+        layout = {
+            "ok": True,
+            "layout_snapshot_id": "same-image-jitter-layout",
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        anchor = {
+            "bubble_visual_fingerprint": "imagev2:same-action-evidence",
+        }
+        text_anchor = {
+            "observation_id": "text-anchor",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "这是车辆照片",
+            "bubble_rect": [480, 210, 720, 250],
+        }
+        expected_rows = [
+            text_anchor,
+            {
+                "observation_id": "image-frame-a",
+                "row_kind": "image_bubble",
+                "sender_role": "customer",
+                "message_type": "image",
+                "bubble_rect": [480, 260, 720, 410],
+                "image_physical_anchor": anchor,
+            },
+        ]
+        current_rows = [
+            text_anchor,
+            {
+                **expected_rows[1],
+                "observation_id": "image-frame-b",
+                "bubble_rect": [485, 265, 725, 415],
+            },
+        ]
+        expected = sidecar.build_send_context_guard(
+            expected_rows,
+            layout_evidence=layout,
+        )
+        current = sidecar.build_send_context_guard(
+            current_rows,
+            layout_evidence=layout,
+        )
+
+        result = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("bubble_rect", expected["sequence"][1])
+        self.assertNotIn(
+            "bubble_visual_fingerprint",
+            expected["sequence"][1],
+        )
+
+    def test_send_context_guard_ignores_every_legacy_64_bucket_boundary(self):
+        observation = {
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "同一条好友通过消息",
+        }
+        total_crossings = 0
+        media_geometry_changed_business_digest = False
+
+        def legacy_relative_bucket(
+            rect: list[int],
+            viewport: list[int],
+        ) -> list[int]:
+            """Recreate the deleted 64-bucket rule only as test input.
+
+            Production no longer exports or consumes this geometry rule.  The
+            test enumerates every old boundary to prove none of them can alter
+            the new business digest.
+            """
+
+            width = max(1, viewport[2] - viewport[0])
+            height = max(1, viewport[3] - viewport[1])
+
+            def bucket(value: int, origin: int, extent: int) -> int:
+                return max(
+                    0,
+                    min(64, int(round((value - origin) / extent * 64))),
+                )
+
+            return [
+                bucket(rect[0], viewport[0], width),
+                bucket(rect[1], viewport[1], height),
+                bucket(rect[2], viewport[0], width),
+                bucket(rect[3], viewport[1], height),
+            ]
+
+        for viewport_width, viewport_height in (
+            (640, 480),
+            (981, 593),
+            (1600, 900),
+        ):
+            viewport = [320, 80, 320 + viewport_width, 80 + viewport_height]
+            layout = {
+                "ok": True,
+                "layout_snapshot_id": (
+                    f"layout-{viewport_width}x{viewport_height}"
+                ),
+                "message_viewport_bounds": viewport,
+            }
+            bucket_crossings: list[tuple[int, list[int], list[int]]] = []
+            for left in range(viewport[0], viewport[2] - 2):
+                before_rect = [left, 180, left + 1, 220]
+                after_rect = [left + 1, 180, left + 2, 220]
+                before_bucket = legacy_relative_bucket(
+                    before_rect,
+                    viewport,
+                )
+                after_bucket = legacy_relative_bucket(
+                    after_rect,
+                    viewport,
+                )
+                if before_bucket[0] != after_bucket[0]:
+                    bucket_crossings.append(
+                        (left, before_bucket, after_bucket)
+                    )
+            # The legacy 0..64 quantizer exposes 64 bucket transitions.  The
+            # last edge cannot hold a positive-width bubble, so at least the
+            # 63 interior transitions must be exercised at every viewport.
+            self.assertGreaterEqual(len(bucket_crossings), 63)
+            for left, before_bucket, after_bucket in bucket_crossings:
+                before = {
+                    **observation,
+                    "bubble_rect": [left, 180, left + 1, 220],
+                }
+                after = {
+                    **observation,
+                    "bubble_rect": [left + 1, 180, left + 2, 220],
+                }
+                expected = sidecar.build_send_context_guard(
+                    [before],
+                    layout_evidence=layout,
+                )
+                current = sidecar.build_send_context_guard(
+                    [after],
+                    layout_evidence=layout,
+                )
+                result = self._validate_worker_send_context(
+                    expected,
+                    current,
+                    expected_observations=[before],
+                    current_observations=[after],
+                )
+                self.assertTrue(
+                    result["ok"],
+                    (viewport, left, before_bucket, after_bucket, result),
+                )
+                self.assertNotIn(
+                    "relative_quantized_bounds",
+                    expected["sequence"][0],
+                )
+                total_crossings += 1
+
+                media_before = sidecar.build_message_viewport_change_evidence(
+                    [before],
+                    layout_evidence=layout,
+                )
+                media_after = sidecar.build_message_viewport_change_evidence(
+                    [after],
+                    layout_evidence=layout,
+                )
+                if (
+                    media_before["message_viewport_change_digest"]
+                    != media_after["message_viewport_change_digest"]
+                ):
+                    media_geometry_changed_business_digest = True
+        self.assertGreaterEqual(total_crossings, 63 * 3)
+        # The shared projection answers only whether business facts changed.
+        # Current-frame geometry remains available to Sidecar's click code,
+        # but cannot create a second cross-frame change/identity decision.
+        self.assertFalse(media_geometry_changed_business_digest)
+
+    def test_send_context_guard_still_blocks_each_business_fact_change(self):
+        layout = {
+            "ok": True,
+            "layout_snapshot_id": "business-change-layout",
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        baseline = {
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "想看十万左右的车",
+            "bubble_rect": [480, 260, 720, 310],
+        }
+        expected = sidecar.build_send_context_guard(
+            [baseline],
+            layout_evidence=layout,
+        )
+        self.assertEqual(
+            set(expected["sequence"][0]),
+            {
+                "screen_order",
+                "sender_role",
+                "message_type",
+                "normalized_content_signature",
+                "media_state",
+            },
+        )
+        changes = {
+            "role": [{**baseline, "sender_role": "self"}],
+            "type": [
+                {
+                    **baseline,
+                    "row_kind": "voice_transcript",
+                    "message_type": "voice",
+                }
+            ],
+            "content": [{**baseline, "content_clean": "改看十五万的车"}],
+            "media_state": [
+                {
+                    **baseline,
+                    "row_kind": "voice_bubble",
+                    "message_type": "voice",
+                    "content_clean": "",
+                    "voice_duration": 3,
+                }
+            ],
+        }
+        for name, observations in changes.items():
+            with self.subTest(name=name):
+                current = sidecar.build_send_context_guard(
+                    observations,
+                    layout_evidence=layout,
+                )
+                result = self._validate_worker_send_context(
+                    expected,
+                    current,
+                    expected_observations=[baseline],
+                    current_observations=observations,
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(
+                    result["error_code"],
+                    "C3_CONTEXT_CHANGED_BEFORE_SEND",
+                )
+
+        first = {**baseline, "content_clean": "第一条"}
+        second = {
+            **baseline,
+            "content_clean": "第二条",
+            "bubble_rect": [480, 330, 720, 380],
+        }
+        expected_order = sidecar.build_send_context_guard(
+            [first, second],
+            layout_evidence=layout,
+        )
+        current_order_rows = [
+            {**first, "bubble_rect": second["bubble_rect"]},
+            {**second, "bubble_rect": first["bubble_rect"]},
+        ]
+        current_order = sidecar.build_send_context_guard(
+            current_order_rows,
+            layout_evidence=layout,
+        )
+        order_result = self._validate_worker_send_context(
+            expected_order,
+            current_order,
+            expected_observations=[first, second],
+            current_observations=current_order_rows,
+        )
+        self.assertFalse(order_result["ok"])
+        self.assertEqual(
+            order_result["error_code"],
+            "C3_CONTEXT_CHANGED_BEFORE_SEND",
+        )
+
+    def test_send_business_order_never_uses_frame_local_observation_id(self):
+        layout = {
+            "ok": True,
+            "layout_snapshot_id": "observation-id-is-diagnostic-only",
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        first = {
+            "observation_id": "z-frame-a",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "第一条",
+            "bubble_rect": [480, 260, 720, 310],
+        }
+        second = {
+            "observation_id": "a-frame-a",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "第二条",
+            "bubble_rect": [480, 260, 720, 310],
+        }
+
+        expected = sidecar.build_send_context_guard(
+            [first, second],
+            layout_evidence=layout,
+        )
+        current_rows = [
+            {**first, "observation_id": "a-frame-b"},
+            {**second, "observation_id": "z-frame-b"},
+        ]
+        current = sidecar.build_send_context_guard(
+            current_rows,
+            layout_evidence=layout,
+        )
+
+        self.assertTrue(
+            self._validate_worker_send_context(
+                expected,
+                current,
+                expected_observations=[first, second],
+                current_observations=current_rows,
+            )["ok"]
+        )
+
+    def test_s0_s1_s2_share_geometry_free_business_comparison(self):
+        layout = {
+            "ok": True,
+            "layout_snapshot_id": "s0-s1-s2-layout",
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        business_rows = [
+            {
+                "row_kind": "system_message",
+                "sender_role": "system",
+                "message_type": "system",
+                "content_clean": "我通过了你的朋友验证请求",
+                "bubble_rect": [560, 250, 800, 280],
+            },
+            {
+                "row_kind": "voice_transcript",
+                "sender_role": "customer",
+                "message_type": "voice",
+                "content_clean": "十万左右的车有什么推荐",
+                "bubble_rect": [480, 330, 760, 380],
+            },
+        ]
+        expected = sidecar.build_send_context_guard(
+            business_rows,
+            layout_evidence=layout,
+        )
+        for stage, delta in (("S0", 0), ("S1", 1), ("S2", -2)):
+            current_rows = [
+                {
+                    **row,
+                    "bubble_rect": [
+                        int(row["bubble_rect"][0]) + delta,
+                        int(row["bubble_rect"][1]) + delta,
+                        int(row["bubble_rect"][2]) + delta,
+                        int(row["bubble_rect"][3]) + delta,
+                    ],
+                }
+                for row in business_rows
+            ]
+            current = sidecar.build_send_context_guard(
+                current_rows,
+                layout_evidence=layout,
+            )
+            with self.subTest(stage=stage):
+                self.assertTrue(
+                    self._validate_worker_send_context(
+                        expected,
+                        current,
+                        expected_observations=business_rows,
+                        current_observations=current_rows,
+                    )["ok"]
+                )
 
     def test_send_context_guard_ignores_sidebar_only_visual_change(self):
         before = Image.new("RGB", (981, 860), "white")
         after = before.copy()
         ImageDraw.Draw(before).rectangle((40, 210, 75, 235), fill="red")
         ImageDraw.Draw(after).rectangle((40, 210, 88, 235), fill="red")
-        before_region = sidecar.send_context_message_region_fingerprint(before)
-        after_region = sidecar.send_context_message_region_fingerprint(after)
-        self.assertEqual(before_region["sha256"], after_region["sha256"])
-
+        expected_rows = [
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "明天继续磨，有点烦了",
+                "bubble_rect": [480, 260, 760, 310],
+            }
+        ]
+        current_rows = [
+            {
+                **expected_rows[0],
+                "content_clean": "明天继续磨有点烦了",
+            }
+        ]
         expected = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "明天继续磨，有点烦了",
-                }
-            ],
-            message_region_sha256=before_region["sha256"],
-            message_region_bounds=before_region["bounds"],
+            expected_rows,
+            screenshot=before,
         )
         # Full-window OCR can vary when an unrelated sidebar badge changes.
         current = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "明天继续磨有点烦了",
-                }
-            ],
-            message_region_sha256=after_region["sha256"],
-            message_region_bounds=after_region["bounds"],
+            current_rows,
+            screenshot=after,
         )
 
-        result = sidecar.validate_send_context_guard(expected, current)
+        result = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
 
         self.assertTrue(result["ok"])
-        self.assertEqual(result["reason"], "message_region_unchanged")
+        self.assertEqual(result["reason"], "message_sequence_unchanged")
+        self.assertFalse(expected["raw_rgb_hash_used"])
+        self.assertEqual(
+            expected["message_viewport_change_digest"],
+            current["message_viewport_change_digest"],
+        )
 
-    def test_send_context_guard_still_blocks_current_chat_visual_change(self):
+    def test_send_context_guard_blocks_new_message_without_raw_pixel_hash(self):
         before = Image.new("RGB", (981, 860), "white")
         after = before.copy()
         ImageDraw.Draw(after).rectangle((520, 520, 800, 570), fill="gray")
-        before_region = sidecar.send_context_message_region_fingerprint(before)
-        after_region = sidecar.send_context_message_region_fingerprint(after)
-        self.assertNotEqual(before_region["sha256"], after_region["sha256"])
+
+        expected_rows = [
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "在吗",
+                "bubble_rect": [480, 260, 620, 310],
+            }
+        ]
+        current_rows = [
+            *expected_rows,
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "补充一句",
+                "bubble_rect": [480, 330, 650, 380],
+            },
+        ]
 
         expected = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "在吗",
-                }
-            ],
-            message_region_sha256=before_region["sha256"],
+            expected_rows,
+            screenshot=before,
         )
         current = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "在吗",
-                },
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "补充一句",
-                },
-            ],
-            message_region_sha256=after_region["sha256"],
+            current_rows,
+            screenshot=after,
         )
 
-        result = sidecar.validate_send_context_guard(expected, current)
+        result = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["error_code"], "C3_CONTEXT_CHANGED_BEFORE_SEND")
+        self.assertFalse(expected["raw_rgb_hash_used"])
+        self.assertFalse(current["raw_rgb_hash_used"])
+
+    def test_viewport_digest_does_not_repair_unmerged_visual_voice_hint(self):
+        frame = Image.new("RGB", (981, 860), "white")
+        ocr_voice = {
+            "observation_id": "win32_ocr:voice-1",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_duration": 4,
+            "voice_duration_text": '4"',
+            "bubble_rect": [479, 403, 523, 425],
+            "quality_flags": ["untranscribed_voice_placeholder"],
+            "source_message": {"id": "win32_ocr:voice-1"},
+        }
+        visual_hint = {
+            "observation_id": "voice-hint:voice-stable:one",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "message_type": "voice",
+            "voice_state": "playing",
+            "bubble_rect": [479, 403, 523, 425],
+            "quality_flags": ["visual_voice_hint"],
+            "source_message": {},
+        }
+
+        without_hint = sidecar.build_message_viewport_change_evidence(
+            [ocr_voice], screenshot=frame
+        )
+        with_hint = sidecar.build_message_viewport_change_evidence(
+            [visual_hint, ocr_voice], screenshot=frame
+        )
+
+        self.assertEqual(without_hint["message_count"], 1)
+        self.assertEqual(with_hint["message_count"], 2)
+        self.assertNotEqual(
+            without_hint["message_viewport_change_digest"],
+            with_hint["message_viewport_change_digest"],
+        )
+
+    def test_send_business_projection_does_not_second_merge_raw_voice_rows(self):
+        layout = {
+            "ok": True,
+            "layout_snapshot_id": "raw-duplicate-contract-fixture",
+            "message_viewport_bounds": [360, 100, 980, 800],
+        }
+        ocr_voice = {
+            "observation_id": "win32_ocr:voice-duplicate",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_duration": 4,
+            "bubble_rect": [479, 403, 523, 425],
+            "quality_flags": ["untranscribed_voice_placeholder"],
+        }
+        visual_hint = {
+            "observation_id": "voice-hint:voice-duplicate",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_duration": 4,
+            "bubble_rect": [479, 403, 523, 425],
+            "quality_flags": ["visual_voice_hint"],
+        }
+
+        guard = sidecar.build_send_context_guard(
+            [visual_hint, ocr_voice],
+            layout_evidence=layout,
+        )
+
+        self.assertTrue(guard["ok"])
+        self.assertEqual(guard["message_count"], 2)
+        self.assertEqual(len(guard["sequence"]), 2)
+
+    def test_viewport_digest_orders_facts_by_screen_not_detector_order(self):
+        frame = Image.new("RGB", (981, 860), "white")
+        first = {
+            "observation_id": "row-first",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "第一条",
+            "bubble_rect": [480, 260, 620, 310],
+        }
+        second = {
+            "observation_id": "row-second",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "message_type": "voice",
+            "voice_duration": 4,
+            "bubble_rect": [480, 330, 650, 380],
+        }
+
+        expected = sidecar.build_message_viewport_change_evidence(
+            [first, second], screenshot=frame
+        )
+        reversed_detector_output = sidecar.build_message_viewport_change_evidence(
+            [second, first], screenshot=frame
+        )
+
+        self.assertEqual(
+            expected["message_viewport_change_digest"],
+            reversed_detector_output["message_viewport_change_digest"],
+        )
+        self.assertEqual(
+            [row["message_type"] for row in expected["sequence"]],
+            ["text", "voice"],
+        )
 
     def test_pre_enter_target_switch_blocks_even_when_message_region_is_identical(self):
         geometry = {
@@ -1265,12 +3060,19 @@ class WechatSendSafetyTest(unittest.TestCase):
             "height": 860,
         }
         context_guard = {
-            "schema_version": 1,
+            "schema_version": 3,
             "sequence": [],
             "message_count": 0,
             "bottom": None,
-            "message_region_sha256": "a" * 64,
+            "message_viewport_change_digest": "a" * 64,
+            "sequence_sha256": "a" * 64,
+            "raw_rgb_hash_used": False,
         }
+        context_guard = self._worker_send_guard(
+            context_guard,
+            [],
+            empty_top_boundary=True,
+        )
         strict_target = {
             "ok": True,
             "online": True,
@@ -1284,6 +3086,7 @@ class WechatSendSafetyTest(unittest.TestCase):
             "input_region": {"has_visible_text": False},
             "matching_self_message_count": 0,
             "message_sequence": [],
+            "observations": [],
             "send_context_guard": context_guard,
         }
         switched_target = {
@@ -1331,6 +3134,157 @@ class WechatSendSafetyTest(unittest.TestCase):
         self.assertEqual(captured_check["reason"], "send_target_not_confirmed_before_enter")
         self.assertFalse(result["physical_send_triggered"])
 
+    def test_pre_enter_s1_roi_message_miss_uses_same_frame_full_ocr(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        self._semantic_layout_for_image(frame)
+        geometry = {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        message = {
+            "id": "customer-1",
+            "type": "text",
+            "message_type": "text",
+            "sender": "customer",
+            "sender_role": "customer",
+            "content": "想看十万左右的车",
+            "bubble_rect": [410, 200, 650, 240],
+            "avatar_alignment": {"role": "customer", "confirmed": True},
+        }
+        layout_evidence = {
+            "ok": True,
+            "message_viewport_bounds": [382, 86, 980, 679],
+        }
+        expected_observations = sidecar.build_message_observations_v3(
+            [message]
+        )
+        expected_guard = sidecar.build_send_context_guard(
+            expected_observations,
+            screenshot=frame,
+            layout_evidence=layout_evidence,
+        )
+        expected_guard = self._worker_send_guard(
+            expected_guard,
+            expected_observations,
+        )
+        baseline = {
+            "ok": True,
+            "validation": {
+                "ok": True,
+                "online": True,
+                "reason": "target_confirmed",
+                "confirmation_confidence": "active_title_strict",
+                "geometry": geometry,
+            },
+            "input_region": {"has_visible_text": False},
+            "matching_self_message_count": 0,
+            "message_sequence": [],
+            "observations": expected_observations,
+            "send_context_guard": expected_guard,
+            "frame_observation": {
+                "frame_id": "s0-frame",
+                "screenshot_sha256": "a" * 64,
+            },
+        }
+        observed_check: dict[str, object] = {}
+
+        def parse_messages(items, *_args, **_kwargs):
+            return [message] if items and items[0].get("source") == "full" else []
+
+        def stop_after_s1(*_args, **kwargs):
+            check = kwargs["before_send_trigger_check"](
+                screenshot=frame,
+                screenshot_path="s1-same-frame.png",
+            )
+            observed_check.update(check)
+            return {
+                "ok": False,
+                "reason": "test_stop_after_s1",
+                "error_code": "TEST_STOP_AFTER_S1",
+                "physical_send_triggered": False,
+                "context_check": check,
+            }
+
+        with (
+            patch.object(sidecar, "recover_send_window_guard", return_value={"ok": True}),
+            patch.object(sidecar, "active_send_guard_is_strong", return_value=True),
+            patch.object(sidecar, "validate_send_geometry", return_value={"ok": True}),
+            patch.object(sidecar, "capture_send_fact_snapshot", return_value=baseline),
+            patch.object(sidecar, "send_with_visual_input", side_effect=stop_after_s1),
+            patch.object(
+                sidecar,
+                "run_ocr_for_chat_fact_frame",
+                return_value=(
+                    [{"source": "roi"}],
+                    {
+                        "source": "chat_fact_roi",
+                        "regions": [
+                            "chat_header_bounds",
+                            "message_viewport_bounds",
+                            "input_bounds",
+                        ],
+                        "ocr_call_count": 3,
+                    },
+                ),
+            ),
+            patch.object(
+                sidecar,
+                "run_ocr_traced",
+                return_value=[{"source": "full"}],
+            ) as full_ocr,
+            patch.object(
+                sidecar,
+                "validate_active_send_target",
+                return_value={
+                    "ok": True,
+                    "reason": "target_confirmed",
+                    "confirmation_confidence": "active_title_strict",
+                    "geometry": geometry,
+                },
+            ),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(
+                sidecar,
+                "parse_current_chat_frame_messages",
+                side_effect=parse_messages,
+            ),
+            patch.object(
+                sidecar,
+                "basic_chat_layout_evidence",
+                return_value=layout_evidence,
+            ),
+            patch.object(
+                sidecar,
+                "input_text_region_state",
+                return_value={"has_visible_text": False},
+            ),
+        ):
+            result = sidecar.send_payload(
+                1,
+                {"ok": True},
+                target="CJTEST01",
+                text="AI回复",
+                exact=False,
+                skip_send_rate_guard=True,
+                expected_context_guard=expected_guard,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertTrue(observed_check["ok"])
+        self.assertEqual(
+            observed_check["snapshot"]["ocr_plan"]["fallback_reason"],
+            "message_context_evidence_insufficient",
+        )
+        full_ocr.assert_called_once_with(
+            frame,
+            "send_pre_trigger_context_reused_chat_fact_fallback_full",
+            source="build_send_fact_snapshot_from_frame",
+        )
+
     def test_send_reply_match_count_requires_self_role_and_exact_normalized_text(self):
         messages = [
             {"sender_role": "customer", "content": "您好，可以继续沟通"},
@@ -1373,6 +3327,76 @@ class WechatSendSafetyTest(unittest.TestCase):
         key_press.assert_not_called()
         click.assert_not_called()
 
+    def test_toolbar_pixels_are_excluded_from_draft_detection_but_click_surface_is_preserved(self):
+        image = Image.new("RGB", (920, 991), "white")
+        snapshot = self._semantic_layout_for_image(image)
+        snapshot.update(
+            {
+                "message_viewport_bounds": [374, 112, 920, 835],
+                "input_bounds": [379, 841, 833, 940],
+                "toolbar_bounds": [374, 940, 920, 991],
+            }
+        )
+        draw = ImageDraw.Draw(image)
+        # Reproduce the incident shape: bottom-toolbar glyphs touch the old
+        # draft ROI while the editable text surface itself is empty.
+        for left in (399, 445, 490, 545, 600, 760):
+            draw.rectangle((left, 936, left + 10, 940), fill="black")
+
+        state = sidecar.input_text_region_state(
+            image,
+            [],
+            geometry={"width": 938, "height": 1000},
+        )
+
+        self.assertFalse(state["has_visible_text"])
+        self.assertEqual(state["click_bounds"], [379, 841, 833, 940])
+        self.assertLess(state["bounds"][3], 936)
+        locator = sidecar.locate_visual_send_input(
+            before_input_region_seed={"input_region": state}
+        )
+        self.assertTrue(locator["ok"])
+        self.assertEqual(
+            locator["input_click_evidence"]["bounds"],
+            [379, 841, 833, 940],
+        )
+
+    def test_short_real_draft_inside_text_region_still_blocks_send(self):
+        image = Image.new("RGB", (920, 991), "white")
+        snapshot = self._semantic_layout_for_image(image)
+        snapshot.update(
+            {
+                "message_viewport_bounds": [374, 112, 920, 835],
+                "input_bounds": [379, 841, 833, 940],
+                "toolbar_bounds": [374, 940, 920, 991],
+            }
+        )
+        text_bounds = sidecar.win32_ocr_layout.input_text_detection_bounds(snapshot)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle(
+            (
+                text_bounds[0] + 18,
+                text_bounds[1] + 14,
+                text_bounds[0] + 27,
+                text_bounds[1] + 27,
+            ),
+            fill="black",
+        )
+
+        state = sidecar.input_text_region_state(
+            image,
+            [],
+            geometry={"width": 938, "height": 1000},
+        )
+        locator = sidecar.locate_visual_send_input(
+            before_input_region_seed={"input_region": state}
+        )
+
+        self.assertTrue(state["has_visible_text"])
+        self.assertEqual(state["ocr_hits"], 0)
+        self.assertFalse(locator["ok"])
+        self.assertEqual(locator["error_code"], "WECHAT_INPUT_DRAFT_PRESENT")
+
     def test_confirmed_program_draft_is_cleared_after_input_confirmation_failure(self):
         class FakeValuePattern:
             def __init__(self):
@@ -1411,6 +3435,50 @@ class WechatSendSafetyTest(unittest.TestCase):
         self.assertTrue(result["cleared"])
         self.assertEqual(result["reason"], "confirmed_program_draft_cleared")
         self.assertEqual(value_pattern.value, "")
+
+    def test_clipboard_confirmed_program_draft_reuses_existing_focus_without_second_click(self):
+        class InitiallyUnreadableValuePattern:
+            def __init__(self):
+                self.reads = 0
+
+            @property
+            def Value(self):
+                self.reads += 1
+                if self.reads == 1:
+                    raise RuntimeError("UIA value temporarily unavailable")
+                return ""
+
+        value_pattern = InitiallyUnreadableValuePattern()
+        with (
+            patch.object(
+                sidecar,
+                "confirm_exact_program_draft_focus",
+                return_value={"ok": True, "reason": "verified_input_focused_with_exact_program_draft"},
+            ),
+            patch.object(sidecar, "human_client_click") as click,
+            patch.object(sidecar, "hotkey") as hotkey,
+            patch.object(sidecar, "key_press") as key_press,
+            patch.object(sidecar, "humanized_action_sleep"),
+        ):
+            result = sidecar.clear_confirmed_program_draft(
+                1,
+                value_pattern=value_pattern,
+                input_point=(650, 720),
+                expected_text="AI回复",
+                paste_result={
+                    "input_result": {
+                        "ok": True,
+                        "typed_chars": 4,
+                        "method": "clipboard_chunks",
+                    }
+                },
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["cleared"])
+        click.assert_not_called()
+        hotkey.assert_not_called()
+        key_press.assert_called_once_with(sidecar.win32con.VK_BACK)
 
     def test_unproven_or_changed_draft_is_never_cleared(self):
         value_pattern = SimpleNamespace(Value="销售人工草稿")
@@ -1708,26 +3776,34 @@ class WechatSendSafetyTest(unittest.TestCase):
         self.assertFalse(reordered["accepted"])
 
     def test_send_context_sequence_ignores_ocr_format_only_differences(self):
+        frame = Image.new("RGB", (981, 860), "white")
+        expected_rows = [
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "请看【车型Ａ】……",
+                "bubble_rect": [480, 260, 720, 310],
+            }
+        ]
+        current_rows = [
+            {**expected_rows[0], "content_clean": "请看[车型a]..."}
+        ]
         expected = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "请看【车型Ａ】……",
-                }
-            ]
+            expected_rows,
+            screenshot=frame,
         )
         current = sidecar.build_send_context_guard(
-            [
-                {
-                    "row_kind": "text_bubble",
-                    "sender_role": "customer",
-                    "content_clean": "请看[车型a]...",
-                }
-            ]
+            current_rows,
+            screenshot=frame,
         )
 
-        result = sidecar.validate_send_context_guard(expected, current)
+        result = self._validate_worker_send_context(
+            expected,
+            current,
+            expected_observations=expected_rows,
+            current_observations=current_rows,
+        )
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["reason"], "message_sequence_unchanged")
@@ -1891,11 +3967,6 @@ class WechatSendSafetyTest(unittest.TestCase):
                 sidecar,
                 "enhanced_ocr_items_for_structural_chat_candidate",
                 return_value=enhanced_items,
-            ),
-            patch.object(
-                sidecar,
-                "send_context_message_region_fingerprint",
-                return_value={"sha256": "post-send-frame", "bounds": [390, 100, 980, 690]},
             ),
             patch.object(
                 sidecar,
@@ -2383,11 +4454,6 @@ class WechatSendSafetyTest(unittest.TestCase):
             ),
             patch.object(
                 sidecar,
-                "send_context_message_region_fingerprint",
-                return_value={"sha256": "frame-sha", "bounds": [390, 100, 980, 720]},
-            ),
-            patch.object(
-                sidecar,
                 "input_text_region_state",
                 return_value={"has_visible_text": False},
             ),
@@ -2608,17 +4674,30 @@ class WechatSendSafetyTest(unittest.TestCase):
         self.assertTrue(result["send_result"]["physical_send_triggered"])
 
     def test_uia_screen_coordinates_use_screen_to_client(self):
-        fake_win32gui = SimpleNamespace(
-            ScreenToClient=lambda hwnd, point: (
-                point[0] - 108,
-                point[1] - 132,
-            )
+        snapshot = sidecar.win32_ocr_layout.build_layout_snapshot(
+            hwnd=1001,
+            frame_id="screen-to-client-frame",
+            capture_mode=sidecar.win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+            image_size=(980, 860),
+            capture_screen_origin=[108, 132],
+            window_rect=[100, 100, 1080, 960],
+            client_rect=[0, 0, 972, 828],
+            client_screen_origin=[108, 132],
+            dpi_scale=1.0,
+            regions={},
+            anchors=[],
+            confidence=1.0,
+            conflicts=[],
+            executable=False,
+            required_region_names=(),
         )
-        with patch.object(sidecar, "win32gui", fake_win32gui):
-            self.assertEqual(
-                sidecar.screen_point_to_client(1001, 910, 742),
-                (802, 610),
-            )
+        self.assertEqual(
+            sidecar.win32_ocr_layout.screen_point_to_client(
+                snapshot,
+                [910, 742],
+            ),
+            [802, 610],
+        )
 
     def test_formal_send_uses_visual_input_then_enter_without_uia(self):
         geometry = {

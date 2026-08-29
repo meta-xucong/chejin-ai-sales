@@ -29,12 +29,11 @@ class AddFriendOpsProtocol(Protocol):
 
     def add_friend_entry_click_validation_failure_payload(self, **kwargs: Any) -> dict[str, Any]: ...
     def get_window_geometry(self, hwnd: int) -> dict[str, Any]: ...
-    def capture_wechat_window_visible_screen(self, hwnd: int, *, artifact_dir: str, label: str) -> tuple[Any, str]: ...
-    def add_friend_plus_button_point_for_geometry(self, geometry: dict[str, Any]) -> tuple[int, int]: ...
-    def add_friend_windows_1080p_reference_plus_button_point_for_geometry(self, geometry: dict[str, Any]) -> tuple[int, int]: ...
-    def add_friend_windows_plus_button_point_for_geometry(self, geometry: dict[str, Any]) -> tuple[int, int]: ...
+    def capture_wechat_window_visible_screen(self, hwnd: int, *, artifact_dir: str, label: str, popup_window: bool = False) -> tuple[Any, str]: ...
+    def layout_snapshot_metadata(self, hwnd: int) -> dict[str, Any]: ...
+    def finalize_add_friend_entry_layout_snapshot(self, image: Any, items: list[dict[str, Any]]) -> dict[str, Any] | None: ...
     def add_friend_plus_entry_target(self, geometry: dict[str, Any], image_size: Any, ocr_items: list[dict[str, Any]] | None = None, **kwargs: Any) -> dict[str, Any]: ...
-    def add_friend_popup_menu_bounds(self, image_size: Any, *, plus_screen_x: int, plus_screen_y: int) -> list[int]: ...
+    def add_friend_popup_menu_bounds(self, image_size: Any, *, plus_image_x: int, plus_image_y: int, layout_snapshot: dict[str, Any] | None = None) -> list[int]: ...
     def run_ocr_on_screen_region(self, image: Any, bounds: list[int]) -> list[dict[str, Any]]: ...
     def add_friend_ocr_snapshots(self, items: list[dict[str, Any]], image_size: Any) -> list[dict[str, Any]]: ...
     def add_friend_surface_readiness(self, image: Any, items: list[dict[str, Any]], geometry: dict[str, Any], **kwargs: Any) -> dict[str, Any]: ...
@@ -42,14 +41,13 @@ class AddFriendOpsProtocol(Protocol):
     def plus_entry_popup_menu_detected(self, items: list[dict[str, Any]], targets: list[dict[str, Any]]) -> dict[str, Any]: ...
     def draw_add_friend_screen_annotation(self, image: Any, **kwargs: Any) -> str: ...
     def draw_add_friend_layout_calibration_annotation(self, image: Any, **kwargs: Any) -> str: ...
-    def add_click_screen_origin_to_targets(self, targets: list[dict[str, Any]], *, origin_x: int, origin_y: int) -> list[dict[str, Any]]: ...
     def click_add_friend_menu_entry_and_capture(self, hwnd: int, output_dir: Any, *, menu_targets: list[dict[str, Any]]) -> dict[str, Any]: ...
     def input_add_friend_query_and_search(self, hwnd: int, output_dir: Any, **kwargs: Any) -> dict[str, Any]: ...
     def write_add_friend_entry_click_review(self, output_dir: Any, payload: dict[str, Any]) -> str: ...
     def add_friend_paced_pause(self, tier: str, **kwargs: Any) -> float: ...
     def write_action_phase_journal(self, path: str, phase: str, **kwargs: Any) -> None: ...
-    def human_window_image_hover(self, hwnd: int, x: int, y: int) -> dict[str, Any]: ...
-    def human_window_image_click_in_bounds(self, hwnd: int, x: int, y: int, *, bounds: list[int], action_name: str = "human_window_image_click_in_bounds") -> dict[str, Any]: ...
+    def human_window_image_hover(self, hwnd: int, x: int, y: int, *, expected_snapshot_id: str = "") -> dict[str, Any]: ...
+    def human_window_image_click_in_bounds(self, hwnd: int, x: int, y: int, *, bounds: list[int], action_name: str = "human_window_image_click_in_bounds", expected_snapshot_id: str = "", preserve_layout_snapshot: bool = False) -> dict[str, Any]: ...
     def bounded_int(self, value: Any, *, default: int, minimum: int, maximum: int) -> int: ...
 
 
@@ -106,6 +104,7 @@ def run_add_friend_entry_click_plan_flow(
     artifact_dir: str | None = None,
     route: str = ADD_FRIEND_MAIN_ROUTE,
     action_journal_path: str = "",
+    entry_frame_seed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run an add_friend entry-click flow using sidecar Windows Win32/OCR ops."""
     selected_route = str(route or ADD_FRIEND_MAIN_ROUTE).strip().lower()
@@ -164,16 +163,59 @@ def run_add_friend_entry_click_plan_flow(
     ]
 
     timings = flow.timings
-    before_shot, before_screenshot_path = ops.capture_wechat_window_visible_screen(
-        hwnd,
-        artifact_dir=str(output_dir),
-        label="add_friend_entry_before_click_window",
+    current_metadata = ops.layout_snapshot_metadata(hwnd)
+    current_snapshot = (
+        current_metadata.get("snapshot")
+        if isinstance(current_metadata, dict)
+        and isinstance(current_metadata.get("snapshot"), dict)
+        else {}
     )
-    window_origin_x = int(geometry.get("left") or 0)
-    window_origin_y = int(geometry.get("top") or 0)
+    seed_snapshot = (
+        entry_frame_seed.get("layout_snapshot")
+        if isinstance(entry_frame_seed, dict)
+        and isinstance(entry_frame_seed.get("layout_snapshot"), dict)
+        else {}
+    )
+    seed_reusable = bool(
+        isinstance(entry_frame_seed, dict)
+        and entry_frame_seed.get("screenshot") is not None
+        and int(entry_frame_seed.get("hwnd") or 0) == int(hwnd or 0)
+        and str(entry_frame_seed.get("layout_snapshot_id") or "")
+        and str(entry_frame_seed.get("frame_id") or "")
+        and str(entry_frame_seed.get("layout_snapshot_id") or "")
+        == str(seed_snapshot.get("layout_snapshot_id") or "")
+        == str(current_snapshot.get("layout_snapshot_id") or "")
+        and str(entry_frame_seed.get("frame_id") or "")
+        == str(seed_snapshot.get("frame_id") or "")
+        == str(current_snapshot.get("frame_id") or "")
+        and not bool(seed_snapshot.get("invalidated"))
+        and not bool(current_snapshot.get("invalidated"))
+        and bool(seed_snapshot.get("valid"))
+        and bool(current_snapshot.get("valid"))
+    )
+    if seed_reusable:
+        before_shot = entry_frame_seed["screenshot"]
+        before_screenshot_path = str(entry_frame_seed.get("screenshot_path") or "")
+        before_full_items = list(entry_frame_seed.get("ocr_items") or [])
+        timings.append(
+            {
+                "name": "entry_frame_reused",
+                "seconds": 0.0,
+                "frame_id": str(entry_frame_seed.get("frame_id") or ""),
+                "layout_snapshot_id": str(entry_frame_seed.get("layout_snapshot_id") or ""),
+            }
+        )
+    else:
+        before_shot, before_screenshot_path = ops.capture_wechat_window_visible_screen(
+            hwnd,
+            artifact_dir=str(output_dir),
+            label="add_friend_entry_before_click_window",
+        )
+        before_full_items = []
     platform_adapter = "windows"
     before_full_ocr_started_at = time.perf_counter()
-    before_full_items = ops.run_ocr_on_screen_region(before_shot, [0, 0, before_shot.size[0], before_shot.size[1]])
+    if not before_full_items:
+        before_full_items = ops.run_ocr_on_screen_region(before_shot, [0, 0, before_shot.size[0], before_shot.size[1]])
     timings.append(
         {
             "name": "before_full_surface_ocr",
@@ -183,18 +225,36 @@ def run_add_friend_entry_click_plan_flow(
             "ocr_count": len(before_full_items),
         }
     )
+    finalize_entry_layout = getattr(ops, "finalize_add_friend_entry_layout_snapshot", None)
+    if callable(finalize_entry_layout):
+        finalize_entry_layout(before_shot, before_full_items)
+    before_layout_metadata = ops.layout_snapshot_metadata(hwnd)
+    before_layout_snapshot = before_layout_metadata.get("snapshot") if before_layout_metadata.get("ok") else None
+    before_snapshot_id = str((before_layout_snapshot or {}).get("layout_snapshot_id") or "")
     plus_target = ops.add_friend_plus_entry_target(
         geometry,
         before_shot.size,
         before_full_items,
         screenshot=before_shot,
         route_kind=platform_adapter,
+        layout_snapshot=before_layout_snapshot,
     )
+    if before_layout_snapshot:
+        plus_target["layout_snapshot_id"] = before_snapshot_id
     plus_x = int(plus_target.get("x") or plus_target.get("point", [0, 0])[0])
     plus_y = int(plus_target.get("y") or plus_target.get("point", [0, 0])[1])
-    popup_bounds = ops.add_friend_popup_menu_bounds(before_shot.size, plus_screen_x=plus_x, plus_screen_y=plus_y)
+    popup_bounds = ops.add_friend_popup_menu_bounds(
+        before_shot.size,
+        plus_image_x=plus_x,
+        plus_image_y=plus_y,
+        layout_snapshot=before_layout_snapshot,
+    )
     before_ocr_started_at = time.perf_counter()
-    before_items = ops.run_ocr_on_screen_region(before_shot, popup_bounds)
+    before_items = (
+        ops.run_ocr_on_screen_region(before_shot, popup_bounds)
+        if popup_bounds
+        else []
+    )
     timings.append(
         {
             "name": "before_popup_region_ocr",
@@ -216,20 +276,69 @@ def run_add_friend_entry_click_plan_flow(
     before_actual_menu_targets = ops.add_friend_menu_candidate_targets(
         before_items,
         before_shot.size,
-        plus_screen_x=plus_x,
-        plus_screen_y=plus_y,
+        plus_image_x=plus_x,
+        plus_image_y=plus_y,
         include_expected=False,
+        layout_snapshot=before_layout_snapshot,
     )
     before_popup_detection = ops.plus_entry_popup_menu_detected(before_items, before_actual_menu_targets)
-    before_menu_targets = before_actual_menu_targets
+    before_menu_targets = [
+        {**target, "layout_snapshot_id": before_snapshot_id}
+        for target in before_actual_menu_targets
+    ]
     if before_popup_detection.get("detected"):
-        before_menu_targets = ops.add_friend_menu_candidate_targets(
-            before_items,
-            before_shot.size,
-            plus_screen_x=plus_x,
-            plus_screen_y=plus_y,
-            include_expected=True,
+        # A popup is its own current-frame action surface. Recapture before the
+        # menu click so the old local OCR decision is bound to a fresh popup
+        # snapshot rather than to the pre-popup main-window snapshot.
+        popup_shot, popup_screenshot_path = ops.capture_wechat_window_visible_screen(
+            hwnd,
+            artifact_dir=str(output_dir),
+            label="add_friend_entry_existing_popup_window",
+            popup_window=True,
         )
+        popup_layout_metadata = ops.layout_snapshot_metadata(hwnd)
+        popup_layout_snapshot = (
+            popup_layout_metadata.get("snapshot")
+            if popup_layout_metadata.get("ok")
+            else None
+        )
+        popup_bounds = ops.add_friend_popup_menu_bounds(
+            popup_shot.size,
+            plus_image_x=plus_x,
+            plus_image_y=plus_y,
+            layout_snapshot=popup_layout_snapshot,
+        )
+        before_items = (
+            ops.run_ocr_on_screen_region(popup_shot, popup_bounds)
+            if popup_bounds
+            else []
+        )
+        before_popup_detection = ops.plus_entry_popup_menu_detected(
+            before_items,
+            ops.add_friend_menu_candidate_targets(
+                before_items,
+                popup_shot.size,
+                plus_image_x=plus_x,
+                plus_image_y=plus_y,
+                include_expected=False,
+                layout_snapshot=popup_layout_snapshot,
+            ),
+        )
+        before_screenshot_path = popup_screenshot_path
+        before_snapshot_id = str(
+            (popup_layout_snapshot or {}).get("layout_snapshot_id") or ""
+        )
+        before_menu_targets = [
+            {**target, "layout_snapshot_id": before_snapshot_id}
+            for target in ops.add_friend_menu_candidate_targets(
+                before_items,
+                popup_shot.size,
+                plus_image_x=plus_x,
+                plus_image_y=plus_y,
+                include_expected=True,
+                layout_snapshot=popup_layout_snapshot,
+            )
+        ]
     before_annotated = ops.draw_add_friend_screen_annotation(
         before_shot,
         ocr_items=before_items,
@@ -238,16 +347,16 @@ def run_add_friend_entry_click_plan_flow(
         window_rect=None,
     )
     layout_meta = plus_target.get("metadata") if isinstance(plus_target.get("metadata"), dict) else {}
-    layout_calibration = layout_meta.get("layout_calibration")
-    layout_annotated_path = output_dir / "add_friend_window_layout_calibration_annotated.png"
+    startup_calibration = layout_meta.get("startup_calibration")
+    layout_annotated_path = output_dir / "add_friend_startup_layout_calibration_annotated.png"
     layout_annotated = ops.draw_add_friend_layout_calibration_annotation(
         before_shot,
-        layout_calibration=layout_calibration,
+        layout_calibration=startup_calibration,
         output_path=layout_annotated_path,
     )
     flow.add_event(
-        step_id="window_layout_calibration",
-        title="微信窗口布局校准",
+        step_id="startup_layout_calibration",
+        title="微信启动布局标定",
         status="completed" if plus_target.get("executable") else "failed",
         state_before="payload_valid",
         state_after="plus_entry_located" if plus_target.get("executable") else "plus_entry_not_found",
@@ -260,8 +369,9 @@ def run_add_friend_entry_click_plan_flow(
             "geometry": geometry,
             "window_rect": window_rect,
             "image_size": list(before_shot.size),
-            "layout_calibration": layout_calibration,
-            "diagnostic_references": plus_target.get("diagnostic_references") or layout_meta.get("diagnostic_references") or [],
+            "startup_calibration": startup_calibration,
+            "calibration_id": str(layout_meta.get("calibration_id") or ""),
+            "reference_mapping": layout_meta.get("reference_mapping") or {},
             "source": plus_target.get("source"),
             "confidence": plus_target.get("confidence"),
             "executable": plus_target.get("executable"),
@@ -349,11 +459,11 @@ def run_add_friend_entry_click_plan_flow(
             "task_status": "failed",
             "result_code": "",
             "error_code": ERROR_PLUS_ENTRY_NOT_FOUND,
-            "current_step": "window_layout_calibration",
+            "current_step": "startup_layout_calibration",
             "server_report_payload": add_friend_server_report_payload(
                 task_status="failed",
                 error_code=ERROR_PLUS_ENTRY_NOT_FOUND,
-                current_step="window_layout_calibration",
+                current_step="startup_layout_calibration",
             ),
             "reason": "plus_icon_not_found_inside_calibrated_sidebar_header",
             "selected_target": plus_target,
@@ -404,12 +514,9 @@ def run_add_friend_entry_click_plan_flow(
         menu_click = ops.click_add_friend_menu_entry_and_capture(
             hwnd,
             output_dir,
-            menu_targets=ops.add_click_screen_origin_to_targets(
-                before_menu_targets,
-                origin_x=window_origin_x,
-                origin_y=window_origin_y,
-            ),
+            menu_targets=before_menu_targets,
         )
+        query_frame_seed = menu_click.pop("_next_frame_seed", None)
         query_hwnd = int(menu_click.get("next_hwnd") or 0) if isinstance(menu_click, dict) else 0
         query_search = (
             ops.input_add_friend_query_and_search(
@@ -420,6 +527,7 @@ def run_add_friend_entry_click_plan_flow(
                 remark_name=clean_remark_name,
                 remark_code=clean_remark_code,
                 action_journal_path=action_journal_path,
+                frame_seed=query_frame_seed,
             )
             if menu_click.get("clicked") and query and query_hwnd
             else {
@@ -476,7 +584,13 @@ def run_add_friend_entry_click_plan_flow(
     pause_seconds = ops.add_friend_paced_pause("critical_click", reason="before_plus_entry_hover")
     timings.append({"name": "before_plus_entry_hover_pause", "seconds": round(pause_seconds, 3)})
     hover_started_at = time.perf_counter()
-    hover_result = ops.human_window_image_hover(hwnd, plus_x, plus_y)
+    plus_snapshot_id = str(plus_target.get("layout_snapshot_id") or "")
+    hover_result = ops.human_window_image_hover(
+        hwnd,
+        plus_x,
+        plus_y,
+        expected_snapshot_id=plus_snapshot_id,
+    )
     timings.append({"name": "plus_entry_hover", "seconds": round(time.perf_counter() - hover_started_at, 3), "result": hover_result})
     pause_seconds = ops.add_friend_paced_pause("critical_click", reason="after_plus_entry_hover_before_click")
     timings.append({"name": "after_plus_entry_hover_before_click_pause", "seconds": round(pause_seconds, 3)})
@@ -503,6 +617,7 @@ def run_add_friend_entry_click_plan_flow(
             plus_y,
             bounds=click_bounds,
             action_name=f"plus_entry_click_{attempt}",
+            expected_snapshot_id=plus_snapshot_id,
         )
         timings.append(
             {
@@ -543,10 +658,22 @@ def run_add_friend_entry_click_plan_flow(
             hwnd,
             artifact_dir=str(output_dir),
             label=f"add_friend_entry_after_click_window_attempt_{attempt}",
+            popup_window=True,
         )
-        popup_bounds = ops.add_friend_popup_menu_bounds(after_shot.size, plus_screen_x=plus_x, plus_screen_y=plus_y)
+        after_layout_metadata = ops.layout_snapshot_metadata(hwnd)
+        after_layout_snapshot = after_layout_metadata.get("snapshot") if after_layout_metadata.get("ok") else None
+        popup_bounds = ops.add_friend_popup_menu_bounds(
+            after_shot.size,
+            plus_image_x=plus_x,
+            plus_image_y=plus_y,
+            layout_snapshot=after_layout_snapshot,
+        )
         after_ocr_started_at = time.perf_counter()
-        after_items = ops.run_ocr_on_screen_region(after_shot, popup_bounds)
+        after_items = (
+            ops.run_ocr_on_screen_region(after_shot, popup_bounds)
+            if popup_bounds
+            else []
+        )
         timings.append(
             {
                 "name": f"after_plus_entry_click_{attempt}_popup_region_ocr",
@@ -567,20 +694,28 @@ def run_add_friend_entry_click_plan_flow(
         actual_menu_targets = ops.add_friend_menu_candidate_targets(
             after_items,
             after_shot.size,
-            plus_screen_x=plus_x,
-            plus_screen_y=plus_y,
+            plus_image_x=plus_x,
+            plus_image_y=plus_y,
             include_expected=False,
+            layout_snapshot=after_layout_snapshot,
         )
         popup_detection = ops.plus_entry_popup_menu_detected(after_items, actual_menu_targets)
-        menu_targets = actual_menu_targets
+        menu_targets = [
+            {**target, "layout_snapshot_id": str((after_layout_snapshot or {}).get("layout_snapshot_id") or "")}
+            for target in actual_menu_targets
+        ]
         if popup_detection.get("detected"):
-            menu_targets = ops.add_friend_menu_candidate_targets(
-                after_items,
-                after_shot.size,
-                plus_screen_x=plus_x,
-                plus_screen_y=plus_y,
-                include_expected=True,
-            )
+            menu_targets = [
+                {**target, "layout_snapshot_id": str((after_layout_snapshot or {}).get("layout_snapshot_id") or "")}
+                for target in ops.add_friend_menu_candidate_targets(
+                    after_items,
+                    after_shot.size,
+                    plus_image_x=plus_x,
+                    plus_image_y=plus_y,
+                    include_expected=True,
+                    layout_snapshot=after_layout_snapshot,
+                )
+            ]
         attempt_annotated_path = output_dir / f"add_friend_entry_after_click_screen_attempt_{attempt}_annotated.png"
         attempt_annotated = ops.draw_add_friend_screen_annotation(
             after_shot,
@@ -632,15 +767,12 @@ def run_add_friend_entry_click_plan_flow(
         ops.click_add_friend_menu_entry_and_capture(
             hwnd,
             output_dir,
-            menu_targets=ops.add_click_screen_origin_to_targets(
-                menu_targets,
-                origin_x=window_origin_x,
-                origin_y=window_origin_y,
-            ),
+            menu_targets=menu_targets,
         )
         if popup_detection.get("detected")
         else {"clicked": False, "reason": popup_detection.get("reason") or "plus_entry_popup_menu_not_detected", "target": None}
     )
+    query_frame_seed = menu_click.pop("_next_frame_seed", None)
     query_hwnd = int(menu_click.get("next_hwnd") or 0) if isinstance(menu_click, dict) else 0
     menu_failed_after_popup = bool(popup_detection.get("detected")) and not bool(menu_click.get("clicked"))
     query_search = (
@@ -652,6 +784,7 @@ def run_add_friend_entry_click_plan_flow(
             remark_name=clean_remark_name,
             remark_code=clean_remark_code,
             action_journal_path=action_journal_path,
+            frame_seed=query_frame_seed,
         )
         if menu_click.get("clicked") and query and query_hwnd
         else {

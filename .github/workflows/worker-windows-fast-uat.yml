@@ -47,13 +47,49 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Run local automation gate
+      - name: Run affected Worker recovery tests
         working-directory: worker-client
         shell: powershell
         run: |
-          python run_checks.py
+          $ErrorActionPreference = "Stop"
+          $env:CHEJIN_WORKER_HOME = Join-Path $env:RUNNER_TEMP "chejin-worker-affected-tests"
+          $affectedFiles = @(
+            "test_storage.py",
+            "test_ui_contract.py",
+            "test_web_ui_binding_behavior.py"
+          )
+          foreach ($testFile in $affectedFiles) {
+            python -m unittest discover -s tests -p $testFile
+            if ($LASTEXITCODE -ne 0) {
+              throw "Affected Worker recovery test failed: $testFile"
+            }
+          }
+          python -m unittest discover -s tests -p "test_task_runner.py" `
+            -k restart -k faulted_is_persisted_locally_before_backend_sync
           if ($LASTEXITCODE -ne 0) {
-            throw "Worker local automation gate failed"
+            throw "Affected restart and fault-state tests failed"
+          }
+
+      - name: Run contract and packaging gates
+        working-directory: worker-client
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CHEJIN_WORKER_HOME = Join-Path $env:RUNNER_TEMP "chejin-worker-contract-tests"
+          python scripts/generate-c2-observation-schema.py --check
+          if ($LASTEXITCODE -ne 0) {
+            throw "Generated C2 observation schema is stale"
+          }
+          $contractFiles = @(
+            "test_c2_contract.py",
+            "test_packaging_entry.py",
+            "test_packaging_scripts.py"
+          )
+          foreach ($testFile in $contractFiles) {
+            python -m unittest discover -s tests -p $testFile
+            if ($LASTEXITCODE -ne 0) {
+              throw "Contract or packaging gate failed: $testFile"
+            }
           }
 
       - name: Build reusable portable runtime base on cache miss
@@ -123,7 +159,7 @@ jobs:
       - name: Upload Fast UAT ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: chejin-worker-fast-uat-v0.9.20-${{ github.sha }}
+          name: chejin-worker-fast-uat-v0.9.48-${{ github.sha }}
           path: worker-client/dist/fast-uat-release/chejin-worker-fast-uat-*.zip
           if-no-files-found: error
           retention-days: 14

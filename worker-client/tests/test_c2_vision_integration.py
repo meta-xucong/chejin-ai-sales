@@ -3,17 +3,85 @@ from __future__ import annotations
 import json
 import os
 import io
+import hashlib
 import random
 import sys
 import tempfile
 import threading
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image, ImageDraw
+
+
+def _test_message_viewport(image: Image.Image) -> list[int]:
+    """Bounds supplied to the pure media detector after layout was resolved."""
+    width, height = image.size
+    header_bottom = max(64, min(120, int(height * 0.10)))
+    input_top = height - max(64, min(140, int(height * 0.10)))
+    return [min(380, int(width * 0.38)), header_bottom, width, input_top]
+
+
+def _test_layout_snapshot(image: Image.Image) -> dict[str, object]:
+    """Build a production snapshot around an already-resolved unit-test layout."""
+    width, height = image.size
+    nav_right = max(48, int(width * 0.08))
+    sidebar_right = max(nav_right + 160, min(380, int(width * 0.38)))
+    header_bottom = max(64, min(120, int(height * 0.10)))
+    input_panel_top = height - max(64, min(140, int(height * 0.10)))
+    input_panel_height = max(1, height - input_panel_top)
+    editable_top = input_panel_top + max(1, int(input_panel_height * 0.04))
+    editable_bottom = max(
+        editable_top + 1,
+        min(height, input_panel_top + int(input_panel_height * 0.56)),
+    )
+    editable_left = sidebar_right + max(1, int((width - sidebar_right) * 0.01))
+    editable_right = max(
+        editable_left + 1,
+        width - max(1, int((width - sidebar_right) * 0.16)),
+    )
+    regions = {
+        "left_nav_bounds": [0, 0, nav_right, height],
+        "sidebar_bounds": [nav_right, 0, sidebar_right, height],
+        "sidebar_header_bounds": [nav_right, 0, sidebar_right, header_bottom],
+        "session_list_bounds": [nav_right, header_bottom, sidebar_right, height],
+        "chat_header_bounds": [sidebar_right, 0, width, header_bottom],
+        "message_viewport_bounds": [
+            sidebar_right,
+            header_bottom,
+            width,
+            input_panel_top,
+        ],
+        "toolbar_bounds": [sidebar_right, editable_bottom, width, height],
+        "input_bounds": [
+            editable_left,
+            editable_top,
+            editable_right,
+            editable_bottom,
+        ],
+    }
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout
+
+    return window_layout.build_layout_snapshot(
+        hwnd=1,
+        frame_id=window_layout.new_frame_id(1),
+        capture_mode=window_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+        image_size=(width, height),
+        capture_screen_origin=[0, 0],
+        window_rect=[0, 0, width, height],
+        client_rect=[0, 0, width, height],
+        client_screen_origin=[0, 0],
+        dpi_scale=1.0,
+        regions=regions,
+        anchors=[],
+        confidence=1.0,
+        conflicts=[],
+        executable=True,
+    )
 
 os.environ.setdefault("CHEJIN_WORKER_HOME", tempfile.mkdtemp(prefix="chejin-worker-vision-test-"))
 os.environ.setdefault("CHEJIN_RPA_MODE", "mock")
@@ -61,15 +129,15 @@ from chejin_worker_client.c2_contract import (
 from chejin_worker_client.action_journal import (
     initialize_action_journal,
     read_action_journal,
+    update_action_journal_item,
 )
 from chejin_worker_client.wechat_c2 import (
     apply_image_terminal_result,
 )
-from chejin_worker_client.sequence_alignment import (
-    align_committed_message_sequence,
-    build_post_action_observation_sequence,
-    build_pre_action_identity_sequence,
-    inherited_worker_ids,
+from chejin_worker_client.message_viewport_projection import (
+    compare_business_viewport_continuity,
+    normalized_business_message_sequence,
+    ordered_message_viewport_observations,
 )
 from apps.wechat_ai_customer_service.optional_plugins.vision.capture import transaction
 from apps.wechat_ai_customer_service.optional_plugins.vision.capture import wechat as wechat_capture
@@ -176,7 +244,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             bubbles,
             list(messages or []),
         )
-        for item in observed:
+        for screen_order, item in enumerate(observed):
             bounds = list(
                 item.get("bounds") or item.get("bubble_rect") or []
             )
@@ -185,21 +253,158 @@ class C2VisionIntegrationTests(unittest.TestCase):
             item["bubble_rect"] = bounds
             item["bounds"] = bounds
             item.setdefault(
+                "_current_business_screen_order",
+                screen_order,
+            )
+            item.setdefault(
                 "anchor",
                 {
                     "x": int((bounds[0] + bounds[2]) / 2),
                     "y": int((bounds[1] + bounds[3]) / 2),
                 },
             )
+            item.setdefault(
+                "id",
+                f"current-frame-image-{screen_order}",
+            )
+            item.setdefault("message_id", item["id"])
+            item.setdefault("observation_id", item["id"])
+            item.setdefault("row_kind", "image_bubble")
+            item.setdefault(
+                "sender_role_source",
+                "same_row_avatar",
+            )
         return observed
+
+    @staticmethod
+    def acquire_approved_current_image(
+        ports: VisionHostPorts,
+        request: dict,
+    ) -> dict:
+        """Run the real image transaction with a Worker action policy.
+
+        The older port-level tests predate the rule that only a Worker-
+        approved current business occurrence may reach the image plugin.  The
+        helper supplies that production prerequisite; it does not stub target
+        matching, clicks, clipboard reads, receipts or Vision results.
+        """
+
+        raw_window_frame = ports.window_frame
+        if raw_window_frame is None:
+            raise AssertionError("window_frame_port_missing")
+
+        def capture_normalized_frame(context):
+            frame = raw_window_frame.capture_frame(context)
+            if (
+                context.get("phase") != "image_candidate"
+                or not isinstance(frame, dict)
+                or frame.get("ok") is not True
+                or isinstance(frame.get("observations"), list)
+            ):
+                return frame
+            image = frame.get("image")
+            if image is None:
+                raise AssertionError("candidate_frame_image_missing")
+            messages = [
+                dict(item)
+                for item in (frame.get("messages") or [])
+                if isinstance(item, dict)
+            ]
+            layout = _test_layout_snapshot(image)
+            layout_evidence = {
+                "ok": True,
+                "layout_snapshot_id": str(
+                    layout.get("layout_snapshot_id") or ""
+                ),
+                "chat_header_bounds": list(
+                    layout.get("chat_header_bounds") or []
+                ),
+                "message_viewport_bounds": list(
+                    layout.get("message_viewport_bounds") or []
+                ),
+                "input_bounds": list(layout.get("input_bounds") or []),
+            }
+            observations = (
+                wechat_win32_ocr_sidecar.build_message_observations_v3(
+                    messages
+                )
+            )
+            geometry_evidence = (
+                wechat_win32_ocr_sidecar
+                .build_message_viewport_change_evidence(
+                    observations,
+                    layout_evidence=layout_evidence,
+                )
+            )
+            business_guard = (
+                wechat_win32_ocr_sidecar.build_send_context_guard(
+                    observations,
+                    layout_evidence=layout_evidence,
+                )
+            )
+            if business_guard.get("ok") is not True:
+                raise AssertionError(
+                    "candidate_frame_production_normalization_failed:"
+                    + str(business_guard.get("reason") or "unknown")
+                )
+            business_order_by_id = {
+                str(item.get("observation_id") or "").strip(): order
+                for order, item in enumerate(
+                    ordered_message_viewport_observations(observations)
+                )
+                if str(item.get("observation_id") or "").strip()
+            }
+            # Use the same observation ordering produced by the formal
+            # parser. Raw test messages remain the geometry-bearing rows that
+            # the image action uses in this one frame.
+            for order, message in enumerate(messages):
+                message_id = str(
+                    message.get("id")
+                    or message.get("message_id")
+                    or message.get("observation_id")
+                    or ""
+                ).strip()
+                message["_current_business_screen_order"] = int(
+                    business_order_by_id.get(message_id, order)
+                )
+            return {
+                **frame,
+                "messages": messages,
+                "observations": observations,
+                "geometry_evidence": geometry_evidence,
+                "message_viewport_change_evidence": business_guard,
+                "message_viewport_change_digest": str(
+                    business_guard.get(
+                        "message_viewport_change_digest"
+                    )
+                    or ""
+                ),
+                "layout_snapshot_id": str(
+                    layout.get("layout_snapshot_id") or ""
+                ),
+            }
+
+        normalized_ports = replace(
+            ports,
+            window_frame=SimpleNamespace(
+                capture_frame=capture_normalized_frame
+            ),
+        )
+        approved_request = dict(request)
+        approved_request.setdefault("expected_business_screen_order", 0)
+        return transaction.acquire_current_image_via_ports(
+            normalized_ports,
+            approved_request,
+        )
 
     def test_c2_role_remains_authoritative_when_visual_side_conflicts(self):
         screenshot = Image.new("RGB", (800, 700), "white")
+        static_fingerprint = "imagev2:" + "0" * 16 + ":" + "a" * 64
         expected_anchor = {
             "sender_role": "customer",
             "preceding_stable_message": "before-message",
             "following_stable_message": "after-message",
-            "bubble_visual_fingerprint": "dhash64:0000000000000000",
+            "bubble_visual_fingerprint": static_fingerprint,
             "occurrence_index": 0,
             "occurrence_count": 1,
         }
@@ -212,31 +417,26 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "visual_side": "self",
                 "preceding_stable_message": "before-message",
                 "following_stable_message": "after-message",
-                "bubble_visual_fingerprint": "dhash64:0000000000000000",
+                "bubble_visual_fingerprint": static_fingerprint,
                 "occurrence_index": 0,
                 "occurrence_count": 1,
             },
+            "_current_business_screen_order": 0,
         }
         match = transaction._bubble_match_evidence(
             [current_candidate],
             expected_anchor=expected_anchor,
             expected_role="customer",
+            expected_business_screen_order=0,
         )
 
         self.assertEqual(match["state"], "matched")
         matched = match["bubble"]
         self.assertTrue(matched)
-        evidence = matched["identity_match_evidence"]
-        self.assertEqual(
-            evidence["expected_c2_sender_role"],
-            "customer",
-        )
-        self.assertEqual(
-            evidence["refreshed_c2_sender_role"],
-            "customer",
-        )
-        self.assertEqual(evidence["visual_side"], "self")
-        self.assertFalse(evidence["visual_side_consistent"])
+        evidence = matched["current_frame_selection_evidence"]
+        self.assertEqual(evidence["sender_role"], "customer")
+        self.assertFalse(evidence["physical_identity_inherited_from_prepare"])
+        self.assertEqual(matched["side"], "self")
         screenshot.close()
 
     def test_refreshed_c2_role_change_blocks_image_click(self):
@@ -262,19 +462,17 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "occurrence_index": 0,
                 "occurrence_count": 1,
             },
+            "_current_business_screen_order": 0,
         }
         match = transaction._bubble_match_evidence(
             [current_candidate],
             expected_anchor=expected_anchor,
             expected_role="customer",
+            expected_business_screen_order=0,
         )
 
         self.assertEqual(match["state"], "role_mismatch")
         self.assertEqual(match["bubble"], {})
-        self.assertEqual(
-            match["role_conflicts"][0]["refreshed_c2_sender_role"],
-            "self",
-        )
         screenshot.close()
 
     def test_refreshed_unknown_c2_role_blocks_image_click(self):
@@ -298,19 +496,17 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "occurrence_index": 0,
                 "occurrence_count": 1,
             },
+            "_current_business_screen_order": 0,
         }
         match = transaction._bubble_match_evidence(
             [current_candidate],
             expected_anchor=expected_anchor,
             expected_role="customer",
+            expected_business_screen_order=0,
         )
 
         self.assertEqual(match["state"], "role_mismatch")
         self.assertEqual(match["bubble"], {})
-        self.assertEqual(
-            match["role_conflicts"][0]["refreshed_c2_sender_role"],
-            "unknown",
-        )
         screenshot.close()
 
     def test_refreshed_c2_role_mismatch_never_right_clicks(self):
@@ -340,6 +536,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         "sender_role": refreshed_role,
                         "visual_side": "customer",
                     },
+                    "_current_business_screen_order": 0,
                 }
                 ports = VisionHostPorts(
                     rpa_lease=SimpleNamespace(
@@ -360,7 +557,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     ui_action=actions,
                     clipboard=SimpleNamespace(),
                 )
-                result = transaction.acquire_current_image_via_ports(
+                result = self.acquire_approved_current_image(
                     ports,
                     {
                         "sender_role": "customer",
@@ -372,7 +569,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertEqual(
                     result["reason"],
-                    "C2_IMAGE_SLOT_RECONFIRM_FAILED",
+                    "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED",
                 )
                 self.assertEqual(result["action_phase"], "not_attempted")
                 self.assertEqual(actions.right_click_count, 0)
@@ -643,6 +840,8 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 }
             ],
         )
+        observed_images[0]["source_adapter"] = "win32_ocr"
+        observed_images[0]["native_source_message_id"] = ""
 
         class Target:
             context = {}
@@ -675,6 +874,10 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "messages": [
                         dict(item) for item in observed_images
                     ],
+                    "observations": [
+                        dict(item) for item in observed_images
+                    ],
+                    "layout_snapshot_id": "layout-candidate-reuse",
                     "time_markers": [],
                 }
 
@@ -713,7 +916,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "find_copy_menu_item",
             return_value={"x": 620, "y": 320, "bounds": [600, 300, 650, 340]},
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -804,7 +1007,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "find_copy_menu_item",
             return_value={"x": 620, "y": 320, "bounds": [600, 300, 650, 340]},
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -830,6 +1033,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
 
         state = SimpleNamespace(
             ensure_window=lambda: 123,
+            current_layout_snapshot_id="layout-main-1",
             host=SimpleNamespace(
                 human_window_image_right_click_in_bounds=lambda *args, **kwargs: {
                     "ok": True,
@@ -868,6 +1072,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         sequences = iter([10, 11])
         sidecar_ops = SimpleNamespace(
             capture_wechat=lambda *_args, **_kwargs: (screenshot, "before.png"),
+            layout_snapshot_for_image=lambda image: _test_layout_snapshot(image),
             run_ocr=lambda _image: [],
             get_window_geometry=lambda _hwnd: {"width": 800, "height": 600},
             parse_messages_from_ocr=lambda *_args, **_kwargs: [],
@@ -997,7 +1202,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -1302,9 +1507,40 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 },
             )
         ), patch.object(
-            wechat_win32_ocr_sidecar.ImageGrab,
-            "grab",
+            wechat_win32_ocr_sidecar,
+            "win32gui",
+            SimpleNamespace(
+                GetWindowRect=lambda _hwnd: (400, 200, 1600, 1100),
+                GetClassName=lambda _hwnd: "WeChatMenuWnd",
+            ),
+        ), patch.object(
+            wechat_win32_ocr_sidecar,
+            "try_image_grab",
             return_value=full_screen.copy(),
+        ), patch.object(
+            wechat_win32_ocr_sidecar,
+            "get_window_geometry",
+            return_value={
+                "left": 400,
+                "top": 200,
+                "right": 1600,
+                "bottom": 1100,
+                "width": 1200,
+                "height": 900,
+            },
+        ), patch.object(
+            wechat_win32_ocr_sidecar,
+            "get_window_client_geometry",
+            return_value={
+                "left": 0,
+                "top": 0,
+                "right": 1200,
+                "bottom": 900,
+                "width": 1200,
+                "height": 900,
+                "screen_left": 400,
+                "screen_top": 200,
+            },
         ):
             result = wechat_win32_ocr_sidecar.observe_wechat_context_menu(
                 31415,
@@ -1325,25 +1561,23 @@ class C2VisionIntegrationTests(unittest.TestCase):
             result["image"].close()
         full_screen.close()
 
-    def test_menu_click_uses_screen_port_without_window_reactivation(self):
+    def test_menu_click_uses_popup_layout_converter(self):
         calls = []
 
         class State:
             class Host:
                 @staticmethod
-                def human_screen_click_in_bounds(x, y, *, bounds, action_name):
-                    calls.append((x, y, list(bounds), action_name))
+                def human_window_image_click_in_bounds(hwnd, x, y, *, bounds, action_name, expected_snapshot_id):
+                    calls.append((hwnd, x, y, list(bounds), action_name, expected_snapshot_id))
                     return {"ok": True}
-
-                @staticmethod
-                def human_window_image_click_in_bounds(*_args, **_kwargs):
-                    raise AssertionError("menu click must not reactivate the window")
 
                 @staticmethod
                 def humanized_action_sleep(*_args):
                     return None
 
             host = Host()
+            current_frame_hwnd = 27182
+            current_layout_snapshot_id = "popup-layout-1"
 
             @staticmethod
             def ensure_window():
@@ -1363,10 +1597,12 @@ class C2VisionIntegrationTests(unittest.TestCase):
             calls,
             [
                 (
+                    27182,
                     710,
                     420,
                     [680, 400, 740, 440],
                     "c2_vision_image_copy_menu_click",
+                    "popup-layout-1",
                 )
             ],
         )
@@ -1389,6 +1625,8 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 }
             ],
         )
+        observed_images[0]["source_adapter"] = "win32_ocr"
+        observed_images[0]["native_source_message_id"] = ""
 
         class Actions:
             right_click_count = 0
@@ -1464,7 +1702,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -1517,7 +1755,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            failed = transaction.acquire_current_image_via_ports(
+            failed = self.acquire_approved_current_image(
                 failed_ports,
                 {
                     "sender_role": "customer",
@@ -1613,7 +1851,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 680, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 VisionHostPorts(
                     rpa_lease=SimpleNamespace(
                         lease=lambda *_args, **_kwargs: nullcontext()
@@ -1750,7 +1988,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "find_copy_menu_item",
             return_value=copy_item,
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 VisionHostPorts(
                     rpa_lease=SimpleNamespace(
                         lease=lambda *_args, **_kwargs: nullcontext()
@@ -1836,7 +2074,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "find_copy_menu_item",
             return_value=copy_item,
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 VisionHostPorts(
                     rpa_lease=SimpleNamespace(
                         lease=lambda *_args, **_kwargs: nullcontext()
@@ -1921,7 +2159,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "find_copy_menu_item",
             return_value=copy_item,
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 VisionHostPorts(
                     rpa_lease=SimpleNamespace(
                         lease=lambda *_args, **_kwargs: nullcontext()
@@ -2015,6 +2253,8 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "image": image.copy(),
                     "image_size": image.size,
                     "messages": [dict(observed)],
+                    "observations": [dict(observed)],
+                    "layout_snapshot_id": "layout-menu-negative",
                     "time_markers": [],
                     "ocr_items": [],
                     "screen_origin": [0, 0],
@@ -2035,7 +2275,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "find_copy_menu_item",
                 return_value=copy_item,
             ):
-                result = transaction.acquire_current_image_via_ports(
+                result = self.acquire_approved_current_image(
                     VisionHostPorts(
                         rpa_lease=SimpleNamespace(
                             lease=lambda *_args, **_kwargs: nullcontext()
@@ -2156,7 +2396,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -2218,6 +2458,23 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 return {"ok": True}
 
         clipboard = Clipboard()
+
+        class Actions:
+            dismissed = 0
+
+            def right_click(self, *_args, **_kwargs):
+                return {
+                    "screen_x": 500,
+                    "screen_y": 240,
+                }
+
+            def click_screen(self, *_args, **_kwargs):
+                return None
+
+            def dismiss_menu_safely(self):
+                self.dismissed += 1
+
+        actions = Actions()
         ports = VisionHostPorts(
             rpa_lease=SimpleNamespace(
                 lease=lambda *_args, **_kwargs: nullcontext()
@@ -2237,13 +2494,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "screen_origin": [0, 0],
                 }
             ),
-            ui_action=SimpleNamespace(
-                right_click=lambda *_args, **_kwargs: {
-                    "screen_x": 500,
-                    "screen_y": 240,
-                },
-                click_screen=lambda *_args, **_kwargs: None,
-            ),
+            ui_action=actions,
             clipboard=clipboard,
         )
         with patch.object(
@@ -2255,7 +2506,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -2275,6 +2526,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(clipboard.read_count, 0)
         self.assertEqual(clipboard.clear_count, 0)
+        self.assertEqual(actions.dismissed, 1)
         image.close()
 
     @patch.object(
@@ -2367,7 +2619,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 side_effect=tracked_ephemeral,
             ),
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -2449,6 +2701,13 @@ class C2VisionIntegrationTests(unittest.TestCase):
             image,
             bubbles,
         )
+        for screen_order, observed in enumerate(observed_images):
+            observed["_current_business_screen_order"] = screen_order
+            observed["id"] = f"current-image-{screen_order}"
+            observed["message_id"] = observed["id"]
+            observed["observation_id"] = observed["id"]
+            observed["row_kind"] = "image_bubble"
+            observed["sender_role_source"] = "same_row_avatar"
         ports = VisionHostPorts(
             rpa_lease=SimpleNamespace(
                 lease=lambda *_args, **_kwargs: nullcontext()
@@ -2464,6 +2723,10 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "messages": [
                         dict(item) for item in observed_images
                     ],
+                    "observations": [
+                        dict(item) for item in observed_images
+                    ],
+                    "layout_snapshot_id": "layout-two-images",
                     "time_markers": [],
                     "ocr_items": [],
                     "menu_panel_bounds": [580, 280, 680, 360],
@@ -2485,7 +2748,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         ):
             for occurrence_index, bubble in enumerate(observed_images):
                 results.append(
-                    transaction.acquire_current_image_via_ports(
+                    self.acquire_approved_current_image(
                         ports,
                         {
                             "sender_role": "customer",
@@ -2493,6 +2756,9 @@ class C2VisionIntegrationTests(unittest.TestCase):
                             "image_physical_anchor": bubble[
                                 "image_physical_anchor"
                             ],
+                            "expected_business_screen_order": (
+                                occurrence_index
+                            ),
                         },
                     )
                 )
@@ -2586,7 +2852,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         right_click_calls: list[dict] = []
         click_screen_calls: list[dict] = []
 
-        def right_click_host(hwnd, x, y, *, bounds, action_name):
+        def right_click_host(hwnd, x, y, *, bounds, action_name, expected_snapshot_id):
             right_click_calls.append(
                 {
                     "hwnd": hwnd,
@@ -2594,17 +2860,20 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "y": y,
                     "bounds": list(bounds),
                     "action_name": action_name,
+                    "layout_snapshot_id": expected_snapshot_id,
                 }
             )
             return {"ok": True, "screen_x": x, "screen_y": y}
 
-        def click_screen_host(x, y, *, bounds, action_name):
+        def click_frame_host(hwnd, x, y, *, bounds, action_name, expected_snapshot_id):
             click_screen_calls.append(
                 {
+                    "hwnd": hwnd,
                     "x": x,
                     "y": y,
                     "bounds": list(bounds),
                     "action_name": action_name,
+                    "layout_snapshot_id": expected_snapshot_id,
                 }
             )
             clipboard.sequence += 1
@@ -2612,9 +2881,11 @@ class C2VisionIntegrationTests(unittest.TestCase):
 
         action_state = SimpleNamespace(
             ensure_window=lambda: 31415,
+            current_frame_hwnd=31415,
+            current_layout_snapshot_id="main-layout-1",
             host=SimpleNamespace(
                 human_window_image_right_click_in_bounds=right_click_host,
-                human_screen_click_in_bounds=click_screen_host,
+                human_window_image_click_in_bounds=click_frame_host,
                 wait_for_wechat_context_menu_stable=lambda: 1200,
                 humanized_action_sleep=lambda *_args: None,
                 dismiss_voice_transcribe_context_menu=lambda *_args, **_kwargs: {
@@ -2665,22 +2936,34 @@ class C2VisionIntegrationTests(unittest.TestCase):
             current_bubbles,
             messages=current_messages,
         )
-        ports.window_frame.capture_frame = lambda _context: {
-            "ok": True,
-            "image": current.copy(),
-            "image_size": current.size,
-            "messages": [
-                *current_messages,
-                *(
-                    dict(item)
-                    for item in current_observed_images
-                ),
-            ],
-            "time_markers": [],
-            "ocr_items": [],
-            "menu_panel_bounds": [580, 280, 680, 360],
-            "screen_origin": [0, 0],
-        }
+        current_observed_images[0]["_current_business_screen_order"] = 1
+        current_observed_images[1]["_current_business_screen_order"] = 3
+        def capture_current_frame(context):
+            if str((context or {}).get("phase") or "") == "image_context_menu":
+                action_state.current_frame_hwnd = 27182
+                action_state.current_layout_snapshot_id = "popup-layout-1"
+            else:
+                action_state.current_frame_hwnd = 31415
+                action_state.current_layout_snapshot_id = "main-layout-1"
+            return {
+                "ok": True,
+                "image": current.copy(),
+                "image_size": current.size,
+                "messages": [
+                    *current_messages,
+                    *(dict(item) for item in current_observed_images),
+                ],
+                "observations": [
+                    dict(item) for item in current_observed_images
+                ],
+                "layout_snapshot_id": "main-layout-1",
+                "time_markers": [],
+                "ocr_items": [],
+                "menu_panel_bounds": [580, 280, 680, 360],
+                "screen_origin": [0, 0],
+            }
+
+        ports.window_frame.capture_frame = capture_current_frame
         with patch.object(
             transaction,
             "find_copy_menu_item",
@@ -2690,12 +2973,13 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
                     "bubble_rect": old_bounds,
                     "image_physical_anchor": expected,
+                    "expected_business_screen_order": 1,
                 },
             )
 
@@ -2709,11 +2993,26 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "y": 295,
                     "bounds": shifted_bounds,
                     "action_name": "c2_vision_image_slot_context_right_click",
+                    "layout_snapshot_id": "main-layout-1",
                 }
             ],
         )
         self.assertEqual(len(click_screen_calls), 1)
-        self.assertTrue(result["transaction"]["slot_identity_confirmed"])
+        self.assertEqual(click_screen_calls[0]["hwnd"], 27182)
+        self.assertEqual(click_screen_calls[0]["layout_snapshot_id"], "popup-layout-1")
+        self.assertEqual(click_screen_calls[0]["bounds"], [600, 300, 650, 340])
+        self.assertTrue(
+            result["transaction"]["current_frame_target_selected"]
+        )
+        self.assertFalse(
+            result["transaction"][
+                "physical_identity_inherited_from_prepare"
+            ]
+        )
+        self.assertEqual(
+            result["transaction"]["trigger_business_screen_order"],
+            1,
+        )
         self.assertEqual(
             result["transaction"]["current_bubble_rect"],
             shifted_bounds,
@@ -2724,7 +3023,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         initial.close()
         current.close()
 
-    def test_image_at_old_coordinates_is_not_clicked_when_identity_differs(self):
+    def test_old_image_pixels_do_not_override_current_worker_action_order(self):
         initial = Image.new("RGB", (800, 700), "white")
         current = Image.new("RGB", (800, 700), "white")
         target_pattern = Image.new("RGB", (200, 150), "white")
@@ -2790,13 +3089,18 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         dict(item)
                         for item in current_observed_images
                     ],
+                    "observations": [
+                        dict(item)
+                        for item in current_observed_images
+                    ],
+                    "layout_snapshot_id": "layout-old-image-pixels",
                     "time_markers": [],
                 }
             ),
             ui_action=actions,
             clipboard=SimpleNamespace(sequence_number=lambda: 40),
         )
-        result = transaction.acquire_current_image_via_ports(
+        result = self.acquire_approved_current_image(
             ports,
             {
                 "sender_role": "customer",
@@ -2806,13 +3110,14 @@ class C2VisionIntegrationTests(unittest.TestCase):
         )
 
         self.assertFalse(result["ok"])
-        self.assertEqual(
+        self.assertNotIn(
             result["reason"],
-            "image_bubble_not_visible_after_refresh",
+            {
+                "C2_PRE_SEND_IMAGE_TARGET_NOT_FOUND",
+                "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS",
+            },
         )
-        self.assertEqual(result["state"], "image_not_visible")
-        self.assertEqual(result["action_phase"], "not_attempted")
-        self.assertEqual(actions.right_click_count, 0)
+        self.assertEqual(actions.right_click_count, 1)
         target_pattern.close()
         replacement_pattern.close()
         initial.close()
@@ -2823,7 +3128,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         "_classify_context_menu",
         new=confirmed_image_menu_for_downstream_test,
     )
-    def test_clipboard_fingerprint_retry_reanchors_once_then_succeeds(self):
+    def test_clipboard_bytes_are_the_receipt_without_bubble_pixel_comparison(self):
         frame_image = Image.new("RGB", (800, 600), "white")
         bubble_image = Image.new("RGB", (200, 140), (30, 120, 210))
         draw = ImageDraw.Draw(bubble_image)
@@ -2931,7 +3236,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -2941,21 +3246,20 @@ class C2VisionIntegrationTests(unittest.TestCase):
             )
 
         self.assertTrue(result["ok"], result)
-        self.assertEqual(frames.candidate_count, 2)
-        self.assertEqual(actions.right_click_count, 2)
-        self.assertEqual(clipboard.reads, 2)
-        self.assertEqual(clipboard.cleared_sequences, [21])
-        self.assertTrue(
-            result["transaction"]["clipboard_image_matches_target"]
-        )
+        self.assertEqual(result["action_phase"], "confirmed")
+        self.assertEqual(frames.candidate_count, 1)
+        self.assertEqual(actions.right_click_count, 1)
+        self.assertEqual(clipboard.reads, 1)
+        self.assertEqual(clipboard.cleared_sequences, [11])
         self.assertEqual(
             result["transaction"]["clipboard_fingerprint_retry_count"],
-            1,
+            0,
         )
-        self.assertTrue(
-            result["transaction"][
-                "clipboard_fingerprint_first_attempt_mismatch"
-            ]
+        self.assertEqual(
+            result["transaction"]["image_sha256"],
+            hashlib.sha256(
+                bytes(result["_ephemeral_clipboard_image"].image_bytes)
+            ).hexdigest(),
         )
         result["_ephemeral_clipboard_image"].release()
         wrong_image.close()
@@ -2967,7 +3271,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
         "_classify_context_menu",
         new=confirmed_image_menu_for_downstream_test,
     )
-    def test_clipboard_fingerprint_mismatch_twice_never_reaches_vision(self):
+    def test_clipboard_action_never_retries_to_match_bubble_pixels(self):
         frame_image = Image.new("RGB", (800, 600), "white")
         bubble_image = Image.new("RGB", (200, 140), (30, 120, 210))
         bounds = [430, 180, 630, 320]
@@ -3065,7 +3369,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "bounds": [600, 300, 650, 340],
             },
         ):
-            result = transaction.acquire_current_image_via_ports(
+            result = self.acquire_approved_current_image(
                 ports,
                 {
                     "sender_role": "customer",
@@ -3074,18 +3378,15 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 },
             )
 
-        self.assertFalse(result["ok"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["action_phase"], "confirmed")
+        self.assertEqual(actions.right_click_count, 1)
+        self.assertEqual(clipboard.cleared_sequences, [11])
         self.assertEqual(
-            result["reason"],
-            "clipboard_image_fingerprint_mismatch",
+            result["transaction"]["clipboard_fingerprint_retry_count"],
+            0,
         )
-        self.assertEqual(result["action_phase"], "trigger_attempted")
-        self.assertEqual(actions.right_click_count, 2)
-        self.assertEqual(clipboard.cleared_sequences, [])
-        self.assertFalse(
-            result["transaction"]["clipboard_image_matches_target"]
-        )
-        self.assertNotIn("_ephemeral_clipboard_image", result)
+        result["_ephemeral_clipboard_image"].release()
         wrong_image.close()
         bubble_image.close()
         frame_image.close()
@@ -3181,7 +3482,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             actual_image.close()
             expected_image.close()
 
-    def test_identical_image_is_not_clicked_when_duplicate_group_shrinks(self):
+    def test_duplicate_group_history_does_not_override_current_action_order(self):
         initial = Image.new("RGB", (800, 700), "white")
         current = Image.new("RGB", (800, 700), "white")
         first_bounds = [430, 180, 630, 320]
@@ -3248,7 +3549,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             ui_action=actions,
             clipboard=SimpleNamespace(sequence_number=lambda: 50),
         )
-        result = transaction.acquire_current_image_via_ports(
+        result = self.acquire_approved_current_image(
             ports,
             {
                 "sender_role": "customer",
@@ -3258,19 +3559,100 @@ class C2VisionIntegrationTests(unittest.TestCase):
         )
 
         self.assertFalse(result["ok"])
-        self.assertEqual(result["reason"], "C2_IMAGE_SLOT_RECONFIRM_FAILED")
-        self.assertEqual(result["action_phase"], "not_attempted")
-        self.assertEqual(actions.right_click_count, 0)
+        self.assertNotIn(
+            result["reason"],
+            {
+                "C2_PRE_SEND_IMAGE_TARGET_NOT_FOUND",
+                "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS",
+            },
+        )
+        self.assertEqual(actions.right_click_count, 1)
         initial.close()
         current.close()
 
+    def test_changed_viewport_digest_does_not_block_current_image_target(
+        self,
+    ):
+        image = Image.new("RGB", (800, 700), "white")
+        bounds = [430, 220, 630, 360]
+        candidates = self.observed_image_messages(
+            image,
+            [
+                {
+                    "bounds": bounds,
+                    "side": "customer",
+                    "sender_role": "customer",
+                    "anchor": {"x": 530, "y": 290},
+                }
+            ],
+        )
+        expected_anchor = dict(
+            candidates[0]["image_physical_anchor"]
+        )
+        candidates[0]["_current_business_screen_order"] = 0
+
+        class Actions:
+            right_click_count = 0
+
+            def right_click(self, _x, _y, *, bounds):
+                self.right_click_count += 1
+                return {}
+
+        actions = Actions()
+        expected_digest = "d" * 64
+        changed_digest = "e" * 64
+        ports = VisionHostPorts(
+            rpa_lease=SimpleNamespace(
+                lease=lambda *_args, **_kwargs: nullcontext()
+            ),
+            conversation_target=SimpleNamespace(
+                confirm_target=lambda _context: {"ok": True}
+            ),
+            window_frame=SimpleNamespace(
+                capture_frame=lambda _context: {
+                    "ok": True,
+                    "image": image.copy(),
+                    "image_size": image.size,
+                    "messages": [dict(candidates[0])],
+                    "observations": [dict(candidates[0])],
+                    "layout_snapshot_id": "layout-changed-digest",
+                    "message_viewport_change_digest": changed_digest,
+                    "time_markers": [],
+                }
+            ),
+            ui_action=actions,
+            clipboard=SimpleNamespace(sequence_number=lambda: 50),
+        )
+
+        result = self.acquire_approved_current_image(
+            ports,
+            {
+                "sender_role": "customer",
+                "bubble_rect": bounds,
+                "image_physical_anchor": expected_anchor,
+                "expected_message_viewport_change_digest": expected_digest,
+                "message_viewport_guard_required": True,
+                "c2_operation_phase": "pre_send_refresh",
+                "expected_business_screen_order": 0,
+            },
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertNotEqual(
+            result["reason"],
+            "C2_IMAGE_REIDENTIFICATION_REQUIRED",
+        )
+        self.assertEqual(actions.right_click_count, 1)
+        image.close()
+
     def test_static_unique_image_survives_neighbor_ocr_drift(self):
         bounds = [430, 220, 630, 360]
+        static_fingerprint = "imagev2:" + "0" * 16 + ":" + "a" * 64
         expected = {
             "sender_role": "customer",
             "preceding_stable_message": "message_semantic_expected",
             "following_stable_message": "",
-            "bubble_visual_fingerprint": "dhash64:0000000000000000",
+            "bubble_visual_fingerprint": static_fingerprint,
             "occurrence_index": 0,
             "occurrence_count": 1,
         }
@@ -3283,28 +3665,133 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "anchor": {"x": 530, "y": 290},
             "image_physical_anchor": {
                 "sender_role": "customer",
-                "preceding_stable_message": "message_semantic_other",
+                # OCR did not recover the neighbor in this frame.  Missing
+                # evidence may use the unchanged unique slot fallback; an
+                # explicitly different neighbor must never use it.
+                "preceding_stable_message": "",
                 "following_stable_message": "",
-                "bubble_visual_fingerprint": "dhash64:0000000000000000",
+                "bubble_visual_fingerprint": static_fingerprint,
                 "occurrence_index": 0,
                 "occurrence_count": 1,
             },
+            "_current_business_screen_order": 0,
         }
         match = transaction._bubble_match_evidence(
             [current_candidate],
             expected_anchor=expected,
             expected_role="customer",
             expected_bounds=bounds,
+            expected_business_screen_order=0,
         )
 
         self.assertEqual(match["state"], "matched")
         self.assertEqual(
-            match["bubble"]["identity_match_evidence"]["match_mode"],
-            "stable_slot_with_neighbor_ocr_drift",
+            match["bubble"]["current_frame_selection_evidence"][
+                "current_business_screen_order"
+            ],
+            0,
         )
-        self.assertEqual(match["stable_slot_iou"], 1.0)
+        self.assertFalse(
+            match["bubble"]["current_frame_selection_evidence"][
+                "old_geometry_compared"
+            ]
+        )
 
-    def test_moved_image_without_neighbor_match_remains_ambiguous(self):
+    def test_same_slot_different_pixels_do_not_override_worker_action_order(self):
+        bounds = [430, 220, 630, 360]
+        expected = {
+            "sender_role": "customer",
+            "preceding_stable_message": "same-neighbor",
+            "following_stable_message": "",
+            "bubble_visual_fingerprint": (
+                "imagev2:" + "0" * 16 + ":" + "a" * 64
+            ),
+            "occurrence_index": 0,
+            "occurrence_count": 1,
+        }
+        replacement = {
+            "type": "image",
+            "message_type": "image",
+            "bubble_rect": bounds,
+            "bounds": bounds,
+            "side": "customer",
+            "image_physical_anchor": {
+                "sender_role": "customer",
+                "preceding_stable_message": "same-neighbor",
+                "following_stable_message": "",
+                # Same approximate hash and exact seat, but different strict
+                # local content: this is the fixed-capacity replacement P0.
+                "bubble_visual_fingerprint": (
+                    "imagev2:" + "0" * 16 + ":" + "b" * 64
+                ),
+                "occurrence_index": 0,
+                "occurrence_count": 1,
+            },
+            "_current_business_screen_order": 0,
+        }
+
+        match = transaction._bubble_match_evidence(
+            [replacement],
+            expected_anchor=expected,
+            expected_role="customer",
+            expected_bounds=bounds,
+            expected_business_screen_order=0,
+        )
+
+        self.assertEqual(match["state"], "matched")
+        self.assertFalse(
+            match["bubble"]["current_frame_selection_evidence"][
+                "old_visual_fingerprint_compared"
+            ]
+        )
+
+    def test_neighbor_drift_does_not_override_worker_action_order(
+        self,
+    ):
+        bounds = [430, 220, 630, 360]
+        expected = {
+            "sender_role": "customer",
+            "preceding_stable_message": "old-neighbor",
+            "following_stable_message": "",
+            "bubble_visual_fingerprint": "dhash64:0000000000000000",
+            "occurrence_index": 0,
+            "occurrence_count": 1,
+        }
+        replacement = {
+            "type": "image",
+            "message_type": "image",
+            "bubble_rect": bounds,
+            "bounds": bounds,
+            "side": "customer",
+            "image_physical_anchor": {
+                "sender_role": "customer",
+                "preceding_stable_message": "new-neighbor",
+                "following_stable_message": "",
+                # Same perceptual hash reproduces the dangerous similar-image
+                # fixed-capacity replacement at the original coordinates.
+                "bubble_visual_fingerprint": "dhash64:0000000000000000",
+                "occurrence_index": 0,
+                "occurrence_count": 1,
+            },
+            "_current_business_screen_order": 0,
+        }
+
+        match = transaction._bubble_match_evidence(
+            [replacement],
+            expected_anchor=expected,
+            expected_role="customer",
+            expected_bounds=bounds,
+            expected_business_screen_order=0,
+        )
+
+        self.assertEqual(match["state"], "matched")
+        self.assertFalse(
+            match["bubble"]["current_frame_selection_evidence"][
+                "old_geometry_compared"
+            ]
+        )
+
+    def test_moved_image_uses_current_bounds_for_worker_action_order(self):
         original_bounds = [430, 220, 630, 360]
         moved_bounds = [430, 80, 630, 220]
         expected = {
@@ -3327,6 +3814,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "occurrence_index": 0,
                 "occurrence_count": 1,
             },
+            "_current_business_screen_order": 0,
         }
 
         match = transaction._bubble_match_evidence(
@@ -3334,12 +3822,16 @@ class C2VisionIntegrationTests(unittest.TestCase):
             expected_anchor=expected,
             expected_role="customer",
             expected_bounds=original_bounds,
+            expected_business_screen_order=0,
         )
 
-        self.assertEqual(match["state"], "ambiguous")
-        self.assertEqual(match["bubble"], {})
-        self.assertEqual(match["occurrence_match_count"], 1)
-        self.assertLess(match["stable_slot_iou"], 0.85)
+        self.assertEqual(match["state"], "matched")
+        self.assertEqual(match["bubble"]["bounds"], moved_bounds)
+        self.assertFalse(
+            match["bubble"]["current_frame_selection_evidence"][
+                "old_geometry_compared"
+            ]
+        )
 
     def test_capability_preflight_reports_missing_key_without_touching_plugin(self):
         status = vision_configuration_status()
@@ -3481,8 +3973,103 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "image-source-1"
             ]
             self.assertEqual(item["action_phase"], "confirmed")
-            self.assertEqual(item["business_state"], "failed")
+            self.assertEqual(item["business_state"], "technical_failed")
             self.assertFalse(item["business_result_confirmed"])
+
+    def test_consumed_image_frame_action_binding_cannot_execute_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal_path = Path(tmp) / "image-binding-consumed.json"
+            observation = self.image_observation()
+            action_id = "image-action-consumed"
+            reserved_id = "worker-message-77"
+            item_id = "image-action-consumed-item"
+            binding = {
+                "schema_version": 1,
+                "status": "prepared",
+                "selected_action_token": "image-token-consumed",
+                "pre_frame_id": "image-frame-consumed",
+                "selected_pre_observation_id": observation[
+                    "observation_id"
+                ],
+                "selected_target_fingerprint": "image-target-consumed",
+                "candidate_group_count": 1,
+                "ordered_frame_observations": [
+                    {
+                        "screen_order": 0,
+                        "row_kind": "image_bubble",
+                        "sender_role": "customer",
+                        "message_type": "image",
+                    }
+                ],
+                "message_viewport_change_digest": "d" * 64,
+                "sender_role": "customer",
+                "message_type": "image",
+            }
+            initialize_action_journal(
+                journal_path,
+                action_kind="image",
+                transaction_id=action_id,
+                conversation_id="conversation-image-consumed",
+                origin_read_run_id="read-image-consumed",
+                canonical_action_id=action_id,
+                reserved_worker_stable_id=reserved_id,
+                pre_frame_id=binding["pre_frame_id"],
+                prepare_evidence={
+                    "frame_action_binding": binding,
+                },
+                items=[
+                    {
+                        "journal_item_id": item_id,
+                        "physical_anchor_keys": [
+                            observation["observation_id"]
+                        ],
+                    }
+                ],
+            )
+            update_action_journal_item(
+                journal_path,
+                journal_item_id=item_id,
+                action_phase="confirmed",
+                business_state="completed",
+                business_result_confirmed=True,
+                terminal_payload={"state": "completed"},
+            )
+            before = read_action_journal(journal_path)
+
+            class ForbiddenPlugin:
+                def __init__(self, **_kwargs):
+                    raise AssertionError(
+                        "consumed image action must not reach plugin or UI"
+                    )
+
+            with patch(
+                "apps.wechat_ai_customer_service.optional_plugins."
+                "vision.plugin.BuiltinVisionPlugin",
+                ForbiddenPlugin,
+            ):
+                result = process_image_slot(
+                    observation=observation,
+                    remark_code="CJTEST01",
+                    session_key="wx-row-1",
+                    window_context=self.window_context(),
+                    config={
+                        "customer_image_understanding": {
+                            "enabled": True
+                        }
+                    },
+                    action_journal_path=journal_path,
+                    action_local_id=item_id,
+                    frame_action_binding=binding,
+                )
+
+            self.assertEqual(result["state"], "failed")
+            self.assertEqual(
+                result["reason"],
+                "C2_IMAGE_EXECUTE_CONTRACT_INVALID",
+            )
+            self.assertEqual(result["action_phase"], "confirmed")
+            self.assertFalse(result["ui_action_performed"])
+            self.assertEqual(read_action_journal(journal_path), before)
 
     def test_confirmed_image_action_persists_exact_identity_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3491,6 +4078,33 @@ class C2VisionIntegrationTests(unittest.TestCase):
             action_id = "image-action-confirmed-receipt"
             reserved_id = "worker-message-1"
             source_key = "image-source-confirmed-receipt"
+            frame_binding = {
+                "schema_version": 1,
+                "status": "prepared",
+                "selection_policy": (
+                    "worker_approved_current_business_occurrence"
+                ),
+                "selected_action_token": "image-action-token",
+                "pre_frame_id": "frame-image-confirmed-receipt",
+                "selected_pre_observation_id": observation[
+                    "observation_id"
+                ],
+                "selected_target_fingerprint": "business-only",
+                "candidate_group_count": 1,
+                "ordered_frame_observations": [
+                    {
+                        "screen_order": 0,
+                        "sender_role": "customer",
+                        "message_type": "image",
+                        "normalized_content_signature": "a" * 64,
+                        "media_state": "image",
+                    }
+                ],
+                "selected_business_screen_order": 0,
+                "physical_identity_inherited_from_prepare": False,
+                "sender_role": "customer",
+                "message_type": "image",
+            }
             initialize_action_journal(
                 journal_path,
                 action_kind="image",
@@ -3518,6 +4132,9 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         ),
                     }
                 ],
+                prepare_evidence={
+                    "frame_action_binding": frame_binding,
+                },
                 items=[
                     {
                         "journal_item_id": source_key,
@@ -3588,7 +4205,26 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         },
                         "clipboard_transaction": {
                             "action_phase": "confirmed",
-                            "slot_identity_confirmed": True,
+                            "current_frame_target_selected": True,
+                            "physical_identity_inherited_from_prepare": False,
+                            "current_frame_selection_evidence": {
+                                "selection_policy": (
+                                    "worker_approved_current_business_occurrence"
+                                ),
+                                "current_business_screen_order": 0,
+                                "physical_identity_inherited_from_prepare": False,
+                            },
+                            "trigger_observation_id": observation[
+                                "observation_id"
+                            ],
+                            "trigger_business_screen_order": 0,
+                            "action_frame_observations": [
+                                dict(observation)
+                            ],
+                            "action_frame_layout_snapshot_id": (
+                                "layout-image-confirmed-receipt"
+                            ),
+                            "image_sha256": "a" * 64,
                         },
                     }
 
@@ -3607,6 +4243,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     },
                     action_journal_path=journal_path,
                     action_local_id=source_key,
+                    frame_action_binding=frame_binding,
                 )
 
             self.assertEqual(result["state"], "completed")
@@ -3626,11 +4263,12 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 reserved_id,
             )
             self.assertEqual(
-                terminal["image_visual_fingerprint"],
-                observation["image_physical_anchor"][
-                    "bubble_visual_fingerprint"
+                terminal["confirmed_action_mapping"][
+                    "result_screen_order"
                 ],
+                0,
             )
+            self.assertEqual(terminal["image_sha256"], "a" * 64)
 
     def test_not_attempted_menu_failure_is_terminalized_by_production_result_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3685,7 +4323,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "image-source-menu-failure"
             ]
             self.assertEqual(item["action_phase"], "not_attempted")
-            self.assertEqual(item["business_state"], "failed")
+            self.assertEqual(item["business_state"], "technical_failed")
             self.assertFalse(item["business_result_confirmed"])
             self.assertEqual(
                 item["error_code"],
@@ -3801,7 +4439,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             item = read_action_journal(journal_path)["items"][
                 "image-source-empty"
             ]
-            self.assertEqual(item["business_state"], "failed")
+            self.assertEqual(item["business_state"], "technical_failed")
             self.assertFalse(item["business_result_confirmed"])
 
     def test_worker_adapter_calls_official_plugin_once_with_omniauto_role(self):
@@ -3960,6 +4598,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             "image": image,
             "hwnd": 31415,
             "capture_mode": "wechat_window_exact_hwnd",
+            "layout_snapshot": _test_layout_snapshot(image),
             "validation": {
                 "ok": True,
                 "reason": "window_context_confirmed",
@@ -4028,6 +4667,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "hwnd": 31415,
                 "capture_mode": "test",
                 "screen_origin": [0, 0],
+                "layout_snapshot": _test_layout_snapshot(image),
             },
         ), patch.object(
             state.host,
@@ -4179,6 +4819,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         "hwnd": 31415,
                         "capture_mode": "test",
                         "screen_origin": [0, 0],
+                        "layout_snapshot": _test_layout_snapshot(image),
                     }
 
                 @staticmethod
@@ -4221,6 +4862,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         "hwnd": 31415,
                         "capture_mode": "test",
                         "screen_origin": [0, 0],
+                        "layout_snapshot": _test_layout_snapshot(image),
                     }
                 )
                 run_ocr = staticmethod(lambda _image: [])
@@ -4268,6 +4910,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         "hwnd": 31415,
                         "capture_mode": "test",
                         "screen_origin": [0, 0],
+                        "layout_snapshot": _test_layout_snapshot(image),
                     }
                 )
                 run_ocr = staticmethod(lambda _image: [])
@@ -4276,6 +4919,18 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 )
                 message_row_avatar_role_details = staticmethod(
                     lambda *_args, **_kwargs: {}
+                )
+                build_message_observations_v3 = staticmethod(
+                    wechat_win32_ocr_sidecar.build_message_observations_v3
+                )
+                build_message_viewport_change_evidence = staticmethod(
+                    wechat_win32_ocr_sidecar.build_message_viewport_change_evidence
+                )
+                build_send_context_guard = staticmethod(
+                    wechat_win32_ocr_sidecar.build_send_context_guard
+                )
+                layout_snapshot_for_image = staticmethod(
+                    _test_layout_snapshot
                 )
 
             host = Host()
@@ -4855,12 +5510,14 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "_confirmed_image_action_receipt": {
                     "canonical_action_id": "image-action-1",
                     "reserved_worker_stable_id": "worker-message-1",
+                    "selected_action_token": "image-action-token-1",
                     "pre_observation_id": "canonical_visual_image_1",
                     "post_observation_id": "canonical_visual_image_1",
+                    "trigger_observation_id": "canonical_visual_image_1",
+                    "physical_identity_inherited_from_prepare": False,
+                    "result_screen_order": 0,
                     "binding_confirmed": True,
-                    "image_visual_fingerprint": (
-                        "dhash64:0000000000000000"
-                    ),
+                    "image_sha256": "b" * 64,
                 },
                 "customer_image_understanding": {
                     "schema_version": 1,
@@ -4924,13 +5581,19 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 "message_row_avatar_role_details",
                 return_value={"role": "customer", "source": "same_row_avatar"},
             ):
-                first = sidecar.merge_structural_image_messages(screenshot, [], [], target="CJTEST01")[0]
+                first = sidecar.merge_structural_image_messages(
+                    screenshot, [], [], target="CJTEST01",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
+                )[0]
             with patch.object(surface, "visual_image_messages_from_current_surface", return_value=envelope([410, 230, 650, 370])), patch.object(
                 sidecar,
                 "message_row_avatar_role_details",
                 return_value={"role": "customer", "source": "same_row_avatar"},
             ):
-                second = sidecar.merge_structural_image_messages(screenshot, [], [], target="CJTEST01")[0]
+                second = sidecar.merge_structural_image_messages(
+                    screenshot, [], [], target="CJTEST01",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
+                )[0]
         finally:
             screenshot.close()
 
@@ -5013,18 +5676,24 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     "width": 1000,
                     "height": 800,
                 },
+            ), patch.object(
+                sidecar,
+                "layout_snapshot_for_image",
+                side_effect=lambda image: _test_layout_snapshot(image),
             ):
                 first = sidecar.merge_structural_image_messages(
                     screenshot,
                     [],
                     [text_message],
                     target="CJR8S5K3",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                 )
                 reused = sidecar.merge_structural_image_messages(
                     screenshot,
                     [],
                     first,
                     target="CJR8S5K3",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                 )
                 payload = sidecar.messages_payload(
                     101,
@@ -5055,17 +5724,58 @@ class C2VisionIntegrationTests(unittest.TestCase):
             if item.get("message_type") == "image"
         ]
         self.assertEqual(len(payload_image_observations), 1)
+        # observation_id is frame-local audit data. Reprocessing the same
+        # screenshot may issue another id and must not be treated as a
+        # cross-frame image identity assertion.
+        self.assertTrue(image_observations[0]["observation_id"])
+        self.assertTrue(payload_image_observations[0]["observation_id"])
+        image_binding = payload["image_frame_action_bindings"][
+            payload_image_observations[0]["observation_id"]
+        ]
+        self.assertEqual(image_binding["status"], "prepared")
+        self.assertTrue(image_binding["selected_action_token"])
         self.assertEqual(
+            image_binding["selected_pre_observation_id"],
             payload_image_observations[0]["observation_id"],
-            image_observations[0]["observation_id"],
+        )
+        self.assertEqual(image_binding["candidate_group_count"], 1)
+        self.assertEqual(
+            image_binding["message_viewport_change_digest"],
+            payload["message_viewport_change_evidence"][
+                "message_viewport_change_digest"
+            ],
+        )
+        self.assertNotIn(
+            "frame_action_binding",
+            payload_image_observations[0],
+        )
+        self.assertNotIn(
+            "selected_action_token",
+            payload_image_observations[0]["source_message"],
         )
         send_guard_validation = sidecar.validate_send_context_guard(
             payload["send_context_guard"],
             sidecar.build_send_context_guard(
+                sidecar.build_message_observations_v3(first),
+                layout_evidence={
+                    "ok": True,
+                    "layout_snapshot_id": "test-layout",
+                    "chat_header_bounds": [380, 0, 1000, 80],
+                    "message_viewport_bounds": [380, 80, 1000, 720],
+                    "input_bounds": [386, 723, 902, 765],
+                },
+            ),
+            current_observations=(
                 sidecar.build_message_observations_v3(first)
             ),
         )
-        self.assertTrue(send_guard_validation["ok"])
+        # A raw Sidecar guard is frame evidence only.  It cannot authorize a
+        # cross-frame send until Worker attaches the sole continuity contract.
+        self.assertFalse(send_guard_validation["ok"])
+        self.assertEqual(
+            send_guard_validation["reason"],
+            "expected_context_guard_missing_or_invalid",
+        )
 
     def test_structural_image_detector_exception_is_not_zero_images(self):
         from apps.wechat_ai_customer_service.adapters import (
@@ -5095,6 +5805,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     [],
                     [text_message],
                     target="CJTEST01",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                     observation_validation_errors=errors,
                 )
         finally:
@@ -5139,6 +5850,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     [],
                     [text_message],
                     target="CJTEST01",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                     observation_validation_errors=errors,
                 )
         finally:
@@ -5202,6 +5914,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     [],
                     [confirmed_voice],
                     target="CJR8S5K3",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                     voice_action_attempts=voice_attempts,
                     image_candidate_diagnostics=diagnostics,
                 )
@@ -5316,6 +6029,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 screenshot.size,
                 target="CJNCXB8R",
                 screenshot=screenshot,
+                layout_snapshot=_test_layout_snapshot(screenshot),
             )
             self.assertTrue(parsed)
             self.assertTrue(all(item["type"] == "text" for item in parsed))
@@ -5330,6 +6044,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     ocr_items,
                     parsed,
                     target="CJNCXB8R",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                 )
         finally:
             screenshot.close()
@@ -5370,6 +6085,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         screenshot,
                         messages=[],
                         side_filter="all",
+                        message_viewport_bounds=_test_message_viewport(screenshot),
                     )
                 ),
                 1,
@@ -5379,6 +6095,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 messages=[reliable_voice],
                 side_filter="all",
                 diagnostics=diagnostics,
+                message_viewport_bounds=_test_message_viewport(screenshot),
             )
         finally:
             screenshot.close()
@@ -5595,6 +6312,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 screenshot,
                 messages=[],
                 side_filter="all",
+                message_viewport_bounds=_test_message_viewport(screenshot),
             )
             self.assertEqual(len(candidates), 9)
             with self.assertRaisesRegex(
@@ -5606,6 +6324,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     messages=[],
                     side_filter="all",
                     max_images=8,
+                    message_viewport_bounds=_test_message_viewport(screenshot),
                 )
         finally:
             screenshot.close()
@@ -5615,7 +6334,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
             with self.subTest(size=(width, height)):
                 screenshot = Image.new("RGB", (width, height), (242, 242, 242))
                 draw = ImageDraw.Draw(screenshot)
-                chat_top = wechat_capture.chat_header_cutoff_y(height)
+                chat_top = _test_message_viewport(screenshot)[1]
 
                 # This older image starts exactly at the current chat crop.
                 # Its avatar/upper row evidence may be outside the screen.
@@ -5645,12 +6364,14 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         screenshot,
                         messages=[],
                         side_filter="all",
+                        message_viewport_bounds=_test_message_viewport(screenshot),
                     )
                     messages = wechat_win32_ocr_sidecar.merge_structural_image_messages(
                         screenshot,
                         [],
                         [],
                         target="CJTEST01",
+                        layout_snapshot=_test_layout_snapshot(screenshot),
                     )
                     observations = (
                         wechat_win32_ocr_sidecar.build_message_observations_v3(
@@ -5693,6 +6414,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 messages=[],
                 max_images=8,
                 side_filter="all",
+                message_viewport_bounds=_test_message_viewport(screenshot),
             )
             self.assertTrue(candidates)
             candidate = candidates[0]
@@ -5708,6 +6430,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 [],
                 [],
                 target="CJTEST01",
+                layout_snapshot=_test_layout_snapshot(screenshot),
             )
         finally:
             screenshot.close()
@@ -5772,6 +6495,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         screenshot,
                         messages=[],
                         side_filter="all",
+                        message_viewport_bounds=_test_message_viewport(screenshot),
                     )
                     self.assertEqual(
                         len(candidates),
@@ -5789,6 +6513,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     blank,
                     messages=[],
                     side_filter="all",
+                    message_viewport_bounds=_test_message_viewport(blank),
                 ),
                 [],
             )
@@ -5851,6 +6576,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                             [],
                             [],
                             target="CJTEST01",
+                            layout_snapshot=_test_layout_snapshot(screenshot),
                         )
                     )
                 finally:
@@ -5897,6 +6623,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     [],
                     [],
                     target="CJTEST01",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
                 )
             )
         finally:
@@ -5963,6 +6690,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 screenshot,
                 messages=messages,
                 side_filter="all",
+                message_viewport_bounds=_test_message_viewport(screenshot),
             )
         finally:
             screenshot.close()
@@ -6019,6 +6747,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 [],
                 messages,
                 target="CJTEST01",
+                layout_snapshot=_test_layout_snapshot(screenshot),
             )
         finally:
             screenshot.close()
@@ -6097,6 +6826,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         screenshot,
                         messages=messages,
                         side_filter="all",
+                        message_viewport_bounds=_test_message_viewport(screenshot),
                     )
                     merged = (
                         wechat_win32_ocr_sidecar.merge_structural_image_messages(
@@ -6104,6 +6834,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                             [],
                             messages,
                             target="CJTEST01",
+                            layout_snapshot=_test_layout_snapshot(screenshot),
                         )
                     )
                 finally:
@@ -6125,6 +6856,62 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     merged,
                 )
                 self.assertEqual(merged[0]["sender_role"], role)
+
+    def test_real_vehicle_photo_plate_ocr_does_not_veto_image_message(self):
+        """A plate OCR row inside a real vehicle photo must reach Vision."""
+        asset = (
+            Path(__file__).resolve().parents[2]
+            / "website"
+            / "assets"
+            / "vehicles"
+            / "vehicle-02.jpg"
+        )
+        with Image.open(asset) as source:
+            photo = source.convert("RGB")
+            photo.thumbnail((300, 220), Image.Resampling.LANCZOS)
+            screenshot = Image.new("RGB", (980, 860), (250, 250, 250))
+            screenshot.paste(photo, (464, 300))
+            draw = ImageDraw.Draw(screenshot)
+            # Customer avatar on the role-facing edge of the photo row.
+            draw.rectangle((408, 300, 452, 344), fill=(70, 120, 170))
+            plate = {
+                "left": 560,
+                "top": 390,
+                "right": 680,
+                "bottom": 425,
+            }
+            messages = [
+                {
+                    "id": "plate-ocr-false-text",
+                    "type": "text",
+                    "sender_role": "customer",
+                    "sender_role_source": "same_row_avatar",
+                    "sender_role_evidence": ["avatar_row_structure_confirmed"],
+                    "avatar_alignment": {"role": "customer"},
+                    "content": "粤B·A1234",
+                    "bubble_rect": plate,
+                }
+            ]
+            try:
+                candidates = detect_visual_image_bubbles(
+                    screenshot,
+                    messages=messages,
+                    side_filter="customer",
+                    message_viewport_bounds=_test_message_viewport(screenshot),
+                )
+                merged = wechat_win32_ocr_sidecar.merge_structural_image_messages(
+                    screenshot,
+                    [],
+                    messages,
+                    target="CJTEST01",
+                    layout_snapshot=_test_layout_snapshot(screenshot),
+                )
+            finally:
+                screenshot.close()
+        self.assertEqual(len(candidates), 1, candidates)
+        self.assertTrue(candidates[0]["photo_like_surface"])
+        self.assertIn("photo_texture_overrides_embedded_ocr_row", candidates[0]["structure_evidence"])
+        self.assertEqual([item["type"] for item in merged], ["image"], merged)
 
     def test_genuine_long_text_bubbles_do_not_become_images(self):
         variants = {
@@ -6180,18 +6967,21 @@ class C2VisionIntegrationTests(unittest.TestCase):
                                 "id": f"{role}-long-text",
                                 "type": "text",
                                 "sender_role": role,
+                                "sender_role_source": "same_row_avatar",
+                                "avatar_alignment": {"role": role},
                                 "content": "真实长文字气泡",
                                 "bubble_rect": text_rect,
                             }
                         ],
                         side_filter="all",
+                        message_viewport_bounds=_test_message_viewport(screenshot),
                     )
                 finally:
                     screenshot.close()
 
                 self.assertEqual(candidates, [])
 
-    def test_image_frame_fingerprint_never_becomes_cross_round_identity(self):
+    def test_confirmed_text_never_becomes_image_or_cross_round_visual_identity(self):
         screenshot = Image.new("RGB", (980, 860), (250, 250, 250))
         draw = ImageDraw.Draw(screenshot)
         draw.rectangle((556, 300, 890, 487), fill=(28, 28, 28))
@@ -6214,6 +7004,8 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         "id": "unstable-image-ocr",
                         "type": "text",
                         "sender_role": "self",
+                        "sender_role_source": "same_row_avatar",
+                        "avatar_alignment": {"role": "self"},
                         "content": content,
                         "bubble_rect": {
                             "left": 571,
@@ -6224,6 +7016,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     }
                 ],
                 target="CJTEST01",
+                layout_snapshot=_test_layout_snapshot(screenshot),
             )
             return wechat_win32_ocr_sidecar.build_message_observations_v3(
                 messages
@@ -6232,42 +7025,32 @@ class C2VisionIntegrationTests(unittest.TestCase):
         try:
             first = observations("第一次误识文字")
             second = observations("第二次另一种误识文字")
-            self.assertEqual([item["row_kind"] for item in first], ["image_bubble"])
-            self.assertEqual([item["row_kind"] for item in second], ["image_bubble"])
-            first_visual_id = str(
-                first[0].get("frame_visual_id")
-                or (first[0].get("source_message") or {}).get("frame_visual_id")
-                or ""
-            )
-            second_visual_id = str(
-                second[0].get("frame_visual_id")
-                or (second[0].get("source_message") or {}).get("frame_visual_id")
-                or ""
-            )
-            self.assertTrue(first_visual_id)
-            self.assertEqual(first_visual_id, second_visual_id)
+            self.assertEqual([item["row_kind"] for item in first], ["text_bubble"])
+            self.assertEqual([item["row_kind"] for item in second], ["text_bubble"])
+            self.assertFalse(first[0].get("frame_visual_id"))
+            self.assertFalse(second[0].get("frame_visual_id"))
             self.assertNotIn("canonical_visual_id", first[0])
             self.assertNotIn(
                 "canonical_visual_id",
                 first[0].get("source_message") or {},
             )
-            result = align_committed_message_sequence(
-                build_pre_action_identity_sequence(
-                    first,
-                    committed_ids={
-                        str(first[0]["observation_id"]): "worker-message-1"
-                    },
+            result = compare_business_viewport_continuity(
+                normalized_business_message_sequence(
+                    first, message_viewport_bounds=None
                 ),
-                build_post_action_observation_sequence(second),
-                pre_sequence_source="checkpoint",
-                pre_frame_id="frame-before-ocr-drift-weak",
-                post_frame_id="frame-after-ocr-drift-weak",
+                normalized_business_message_sequence(
+                    second, message_viewport_bounds=None
+                ),
+                old_top_boundary_complete=True,
+                new_top_boundary_complete=True,
+                context_expansion_used=True,
             )
         finally:
             screenshot.close()
 
-        self.assertEqual(result["alignment_status"], "ambiguous")
-        self.assertEqual(inherited_worker_ids(result), {})
+        self.assertEqual(
+            result["relation"], "business_sequence_not_continuous"
+        )
 
     def test_initial_read_and_preclick_refresh_share_real_image_observer(self):
         screenshot = Image.new("RGB", (974, 853), (242, 242, 242))
@@ -6297,6 +7080,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 [],
                 [],
                 target="CJTEST01",
+                layout_snapshot=_test_layout_snapshot(screenshot),
             )
         )
 
@@ -6313,6 +7097,18 @@ class C2VisionIntegrationTests(unittest.TestCase):
                     lambda *_args, **_kwargs: []
                 )
                 run_ocr = staticmethod(lambda _image: [])
+                build_message_observations_v3 = staticmethod(
+                    wechat_win32_ocr_sidecar.build_message_observations_v3
+                )
+                build_message_viewport_change_evidence = staticmethod(
+                    wechat_win32_ocr_sidecar.build_message_viewport_change_evidence
+                )
+                build_send_context_guard = staticmethod(
+                    wechat_win32_ocr_sidecar.build_send_context_guard
+                )
+                layout_snapshot_for_image = staticmethod(
+                    _test_layout_snapshot
+                )
 
                 @staticmethod
                 def capture_c2_window_context(
@@ -6327,6 +7123,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                         "hwnd": 31415,
                         "capture_mode": "test_frame_input",
                         "screen_origin": [0, 0],
+                        "layout_snapshot": _test_layout_snapshot(screenshot),
                         "validation": {
                             "reason": "window_context_confirmed"
                         },
@@ -6392,6 +7189,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 messages=[],
                 max_images=8,
                 side_filter="all",
+                message_viewport_bounds=_test_message_viewport(screenshot),
             )
             self.assertTrue(candidates)
             candidate = candidates[0]
@@ -6407,6 +7205,7 @@ class C2VisionIntegrationTests(unittest.TestCase):
                 [],
                 [],
                 target="CJTEST01",
+                layout_snapshot=_test_layout_snapshot(screenshot),
             )
         finally:
             screenshot.close()

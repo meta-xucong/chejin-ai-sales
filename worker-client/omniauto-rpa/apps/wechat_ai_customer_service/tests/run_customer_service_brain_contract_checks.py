@@ -2035,6 +2035,32 @@ def check_low_authority_fast_profile_rejects_authority_or_context_turns() -> Cas
         casual_car_word_decision.get("enabled"),
         f"casual small talk containing the character car should not be forced into full authority path: {casual_car_word_decision}",
     )
+    short_business_decision = brain_module.low_authority_fast_profile_decision(
+        settings=settings,
+        combined="我想找个便宜点的电车，有合适的吗",
+        batch=[{"id": "msg-short-business", "sender": "许聪", "content": "我想找个便宜点的电车，有合适的吗"}],
+        target_state={},
+    )
+    assert_true(
+        not short_business_decision.get("enabled")
+        and short_business_decision.get("reason") == "business_decision_needs_context",
+        f"short electric-vehicle shopping request must use context-rich Brain path: {short_business_decision}",
+    )
+    for short_message in (
+        "今天路上堵车了，我需要早点出门",
+        "我希望明天坐车别堵",
+        "这台车我觉得适合拍照",
+    ):
+        short_decision = brain_module.low_authority_fast_profile_decision(
+            settings=settings,
+            combined=short_message,
+            batch=[{"id": "msg-short-negative", "sender": "许聪", "content": short_message}],
+            target_state={},
+        )
+        assert_true(
+            short_decision.get("enabled"),
+            f"ordinary short message must stay on the fast path: {short_message!r} -> {short_decision}",
+        )
     generic_vehicle_intent_decision = brain_module.low_authority_fast_profile_decision(
         settings=settings,
         combined="有车吗",
@@ -2062,6 +2088,7 @@ def check_low_authority_fast_profile_rejects_authority_or_context_turns() -> Cas
             "product": product_decision,
             "ambiguous": ambiguous_decision,
             "casual_car_word": casual_car_word_decision,
+            "short_business": short_business_decision,
             "generic_vehicle_intent": generic_vehicle_intent_decision,
             "direct_choice": direct_choice_decision,
         },
@@ -2351,6 +2378,13 @@ def check_brain_same_capture_retry_recovers_unavailable_response() -> CaseResult
         {
             "provider": "openai",
             "mode": "shadow",
+            "total_time_budget_seconds": 175,
+            "primary_attempt_timeout_seconds": 90,
+            "timeout_seconds": 150,
+            "large_prompt_timeout_seconds": 150,
+            "very_large_prompt_timeout_seconds": 150,
+            "same_capture_brain_unavailable_retry_timeout_seconds": 60,
+            "same_capture_brain_unavailable_retry_fallback_timeout_seconds": 60,
             "same_capture_brain_unavailable_retry_delay_seconds": 0,
         }
     )
@@ -2382,8 +2416,11 @@ def check_brain_same_capture_retry_recovers_unavailable_response() -> CaseResult
                 config=config,
                 target_name="许聪",
                 target_state={"conversation_context": {}},
-                batch=[{"id": "msg-unavailable", "sender": "许聪", "content": "秦plus多少钱"}],
-                combined="秦plus多少钱",
+                batch=[
+                    {"id": "msg-unavailable-social", "sender": "许聪", "content": "你好"},
+                    {"id": "msg-unavailable", "sender": "许聪", "content": "秦plus多少钱"},
+                ],
+                combined="你好\n秦plus多少钱",
                 decision=ReplyDecision("", "", False, False, ""),
                 reply_text="",
                 intent_assist={},
@@ -2402,6 +2439,8 @@ def check_brain_same_capture_retry_recovers_unavailable_response() -> CaseResult
     assert_true(status.get("same_capture_retry") is True, f"retry audit should be visible on recovered status: {status}")
     assert_true(previous.get("error"), f"previous failed Brain status should be retained: {status}")
     assert_true(len(calls) == 2, f"expected one same-capture retry call, got {len(calls)}")
+    assert_true(calls[0].get("timeout") == 90, f"primary attempt must reserve time for retry and review: {calls}")
+    assert_true(calls[1].get("timeout") == 60, f"same-capture retry must use its own bounded allocation: {calls}")
     return CaseResult(
         "brain_same_capture_retry_recovers_unavailable_response",
         True,

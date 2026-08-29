@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import re
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -187,11 +188,58 @@ class WechatSequenceAlignmentEvidence(BaseModel):
 
     @model_validator(mode="after")
     def validate_safe_suffix(self):
+        if self.alignment_status == "not_required" and (
+            self.candidate_alignment_count != 0 or self.matched_pairs
+        ):
+            raise ValueError("无需对齐时不得声明候选或匹配对")
+        if (
+            self.alignment_status == "unique"
+            and self.candidate_alignment_count != 1
+        ):
+            raise ValueError("唯一对齐必须且只能有一个候选")
         if self.alignment_status in {"ambiguous", "unresolved"}:
             if self.old_tail_fully_consumed or self.new_suffix_observation_ids:
                 raise ValueError("非唯一对齐不得声明新增尾部")
         if self.new_suffix_observation_ids and not self.old_tail_fully_consumed:
             raise ValueError("新增尾部必须建立在旧尾部已完整消费之上")
+        if (
+            any(not str(item or "").strip() for item in self.new_suffix_observation_ids)
+            or len(self.new_suffix_observation_ids)
+            != len(set(self.new_suffix_observation_ids))
+        ):
+            raise ValueError("新增尾部 observation ID 不能为空或重复")
+        previous_pre_index = -1
+        previous_post_index = -1
+        pre_ids: set[str] = set()
+        post_ids: set[str] = set()
+        pre_indexes: set[int] = set()
+        post_indexes: set[int] = set()
+        for pair in self.matched_pairs:
+            if pair.identity_state in {"committed", "selected_action"}:
+                if not re.fullmatch(
+                    r"worker-message-[1-9]\d*",
+                    str(pair.worker_stable_id or ""),
+                ):
+                    raise ValueError("正式匹配对缺少合法 Worker 稳定身份")
+            elif pair.worker_stable_id:
+                raise ValueError("帧内未选择对象不得携带 Worker 稳定身份")
+            if (
+                pair.pre_observation_id in pre_ids
+                or pair.post_observation_id in post_ids
+                or pair.pre_index in pre_indexes
+                or pair.post_index in post_indexes
+                or pair.pre_index <= previous_pre_index
+                or pair.post_index <= previous_post_index
+            ):
+                raise ValueError("序列匹配对必须唯一且保持严格递增顺序")
+            pre_ids.add(pair.pre_observation_id)
+            post_ids.add(pair.post_observation_id)
+            pre_indexes.add(pair.pre_index)
+            post_indexes.add(pair.post_index)
+            previous_pre_index = pair.pre_index
+            previous_post_index = pair.post_index
+        if post_ids.intersection(self.new_suffix_observation_ids):
+            raise ValueError("同一 observation 不能同时是历史匹配和新增尾部")
         return self
 
 
@@ -221,14 +269,50 @@ class WechatVoiceNeighborPair(BaseModel):
 
 
 class WechatVoiceConfirmedActionMapping(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     canonical_action_id: str = Field(min_length=1, max_length=255)
     reserved_worker_stable_id: str = Field(min_length=1, max_length=128)
+    selected_action_token: str = Field(min_length=1, max_length=255)
+    pre_observation_id: str = Field(min_length=1, max_length=255)
+    trigger_observation_id: str = Field(default="", max_length=255)
+    physical_identity_inherited_from_prepare: bool = False
+    physical_action_count: int = Field(default=0, ge=0, le=1)
+    result_candidate_count: int = Field(default=0, ge=0, le=1)
+    stable_business_content_signature: str = Field(
+        default="",
+        max_length=64,
+        pattern="^(|[0-9a-f]{64})$",
+    )
+    result_screen_order: int = Field(default=-1, ge=-1)
     binding_confirmed: bool
     post_observation_id: str = Field(default="", max_length=255)
     derived_observation_ids: list[str] = Field(
         default_factory=list,
         max_length=50,
     )
+
+
+class WechatVoiceActionResultReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: int = Field(ge=1, le=1)
+    canonical_action_id: str = Field(min_length=1, max_length=255)
+    reserved_worker_stable_id: str = Field(min_length=1, max_length=128)
+    selected_action_token: str = Field(min_length=1, max_length=255)
+    pre_observation_id: str = Field(min_length=1, max_length=255)
+    trigger_observation_id: str = Field(min_length=1, max_length=255)
+    post_observation_id: str = Field(min_length=1, max_length=255)
+    physical_identity_inherited_from_prepare: bool
+    physical_action_count: int = Field(ge=1, le=1)
+    result_candidate_count: int = Field(ge=1, le=1)
+    stable_business_content_signature: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern="^[0-9a-f]{64}$",
+    )
+    result_screen_order: int = Field(ge=0)
+    binding_confirmed: bool
 
 
 class WechatVoiceActionEvidence(BaseModel):
@@ -242,11 +326,16 @@ class WechatVoiceActionEvidence(BaseModel):
     selected_pre_observation_id: str = Field(min_length=1, max_length=255)
     selected_action_token: str = Field(min_length=1, max_length=255)
     selected_target_fingerprint: str = Field(min_length=1, max_length=255)
+    message_viewport_change_digest: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern="^[0-9a-f]{64}$",
+    )
     transcript_binding_status: str = Field(
-        pattern="^(confirmed|failed|ambiguous)$"
+        pattern="^(confirmed|ambiguous)$"
     )
     transcript_binding_method: str = Field(
-        pattern="^(native_source_id|continuous_target_tracking|neighbor_scroll_alignment|none)$"
+        pattern="^(actual_action_result|none)$"
     )
     binding_candidate_count: int = Field(ge=0)
     tracking_frame_ids: list[str] = Field(default_factory=list, max_length=20)
@@ -259,6 +348,7 @@ class WechatVoiceActionEvidence(BaseModel):
         max_length=50,
     )
     native_source_message_id: str | None = Field(default=None, max_length=255)
+    action_result_receipt: WechatVoiceActionResultReceipt | None = None
     confirmed_action_mapping: WechatVoiceConfirmedActionMapping
     ui_action_performed: bool
     action_phase: str = Field(
@@ -286,15 +376,18 @@ class WechatVoiceActionEvidence(BaseModel):
         if self.action_phase != expected_phase:
             raise ValueError("语音绑定终态与动作阶段不一致")
 
-        confirmed = self.transcript_binding_status in {
-            "confirmed",
-            "failed",
-        }
+        confirmed = self.transcript_binding_status == "confirmed"
         if confirmed:
             if (
                 self.binding_candidate_count != 1
                 or mapping.binding_confirmed is not True
                 or not mapping.post_observation_id
+                or not mapping.trigger_observation_id
+                or mapping.physical_identity_inherited_from_prepare is not False
+                or mapping.physical_action_count != 1
+                or mapping.result_candidate_count != 1
+                or len(mapping.stable_business_content_signature) != 64
+                or mapping.result_screen_order < 0
             ):
                 raise ValueError("语音已结算事实缺少唯一动作绑定")
         elif (
@@ -304,59 +397,41 @@ class WechatVoiceActionEvidence(BaseModel):
             raise ValueError("歧义语音不得绑定正式消息身份")
 
         method = self.transcript_binding_method
-        native_id = str(self.native_source_message_id or "").strip()
-        if method == "continuous_target_tracking":
-            frames = [str(value or "").strip() for value in self.tracking_frame_ids]
-            if (
-                not confirmed
-                or native_id
-                or self.matched_neighbor_pairs
-                or len(frames) < 3
-                or any(not value for value in frames)
-                or len(set(frames)) != len(frames)
-                or len(self.tracking_edges) != len(frames) - 1
-                or frames[0] != self.pre_frame_id
-                or frames[-1] != self.post_frame_id
+        if method == "actual_action_result":
+            receipt = self.action_result_receipt
+            if not confirmed or receipt is None:
+                raise ValueError("语音实际动作结果回执不完整")
+            comparable_fields = (
+                "canonical_action_id",
+                "reserved_worker_stable_id",
+                "selected_action_token",
+                "pre_observation_id",
+                "trigger_observation_id",
+                "post_observation_id",
+                "physical_identity_inherited_from_prepare",
+                "physical_action_count",
+                "result_candidate_count",
+                "stable_business_content_signature",
+                "result_screen_order",
+                "binding_confirmed",
+            )
+            if any(
+                getattr(mapping, field) != getattr(receipt, field)
+                for field in comparable_fields
             ):
-                raise ValueError("连续语音跟踪证据不完整")
-            previous_observation_id = self.selected_pre_observation_id
-            for index, edge in enumerate(self.tracking_edges):
-                if (
-                    edge.from_frame_id != frames[index]
-                    or edge.to_frame_id != frames[index + 1]
-                    or edge.from_observation_id
-                    != previous_observation_id
-                ):
-                    raise ValueError("连续语音跟踪边未首尾相接")
-                previous_observation_id = edge.to_observation_id
-            if previous_observation_id != mapping.post_observation_id:
-                raise ValueError("连续语音跟踪未连接到最终绑定观察")
-        elif method == "native_source_id":
+                raise ValueError("语音动作映射与实际动作回执不一致")
             if (
-                not confirmed
-                or not native_id
-                or self.tracking_frame_ids
-                or self.tracking_edges
-                or self.matched_neighbor_pairs
+                receipt.physical_identity_inherited_from_prepare is not False
+                or receipt.physical_action_count != 1
+                or receipt.result_candidate_count != 1
+                or receipt.binding_confirmed is not True
             ):
-                raise ValueError("语音原生身份绑定证据不合法")
-        elif method == "neighbor_scroll_alignment":
-            deltas = [pair.scroll_delta_y for pair in self.matched_neighbor_pairs]
-            if (
-                not confirmed
-                or native_id
-                or self.tracking_frame_ids
-                or self.tracking_edges
-                or len(deltas) < 2
-                or max(deltas) - min(deltas) > 8.0
-            ):
-                raise ValueError("语音邻居滚动对齐证据不合法")
+                raise ValueError("语音实际动作结果不是唯一完整回执")
         elif (
             self.transcript_binding_status != "ambiguous"
-            or native_id
-            or self.matched_neighbor_pairs
+            or self.action_result_receipt is not None
         ):
-            raise ValueError("语音无绑定方法只允许歧义终态")
+            raise ValueError("语音无动作结果只允许歧义终态")
         return self
 
 
@@ -416,9 +491,6 @@ class WechatMessageEvidence(BaseModel):
             "MESSAGE_IDENTITY_UNCONFIRMED",
             "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
             "C2_MESSAGE_HISTORY_GAP",
-            "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
-            "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-            "C2_VOICE_RESULT_AMBIGUOUS",
         }
         for detail in self.flow_gate_details:
             if detail.error_code not in recoverable_identity_codes:
@@ -451,6 +523,57 @@ class WechatMessageEvidence(BaseModel):
             raise ValueError(
                 "ActionJournal 无 UI 恢复不得声明当前画面失效"
             )
+        if self.sequence_alignment_evidence is not None and (
+            self.ingest_partition is None
+            or self.ingest_partition.index == self.ingest_partition.count
+        ):
+            ordered_observation_ids = [
+                str(item.get("observation_id") or "").strip()
+                for item in self.observations
+                if isinstance(item, dict)
+            ]
+            if (
+                any(not value for value in ordered_observation_ids)
+                or len(ordered_observation_ids)
+                != len(set(ordered_observation_ids))
+            ):
+                raise ValueError(
+                    "当前完整画面 observation ID 不能为空或重复"
+                )
+            observation_ids = set(ordered_observation_ids)
+            for pair in self.sequence_alignment_evidence.matched_pairs:
+                if (
+                    pair.post_index >= len(ordered_observation_ids)
+                    or ordered_observation_ids[pair.post_index]
+                    != pair.post_observation_id
+                ):
+                    raise ValueError(
+                        "序列匹配对 post_index 与当前完整画面位置不一致"
+                    )
+            claimed_post_ids = {
+                pair.post_observation_id
+                for pair in self.sequence_alignment_evidence.matched_pairs
+            }.union(
+                self.sequence_alignment_evidence.new_suffix_observation_ids
+            )
+            if not claimed_post_ids.issubset(observation_ids):
+                raise ValueError("序列对齐证据引用了当前完整画面以外的 observation")
+            suffix_ids = list(
+                self.sequence_alignment_evidence.new_suffix_observation_ids
+            )
+            if suffix_ids:
+                matched_pairs = (
+                    self.sequence_alignment_evidence.matched_pairs
+                )
+                suffix_start = (
+                    matched_pairs[-1].post_index + 1
+                    if matched_pairs
+                    else 0
+                )
+                if suffix_ids != ordered_observation_ids[suffix_start:]:
+                    raise ValueError(
+                        "新增后缀必须与当前完整画面的连续尾部完全一致"
+                    )
         return self
 
 

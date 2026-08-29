@@ -122,7 +122,10 @@ class PackagingScriptsTest(unittest.TestCase):
     def test_build_script_writes_manifest_and_checks_sidecar(self):
         text = (ROOT / "scripts" / "build-windows.ps1").read_text(encoding="utf-8-sig")
 
-        self.assertIn("车金Worker客户端.manifest.json", text)
+        self.assertIn("CheJinWorkerClient.manifest.json", text)
+        self.assertIn('dist\\CheJinWorkerClient', text)
+        self.assertIn('CheJinWorkerClient.exe', text)
+        self.assertNotIn("车金Worker客户端", text)
         self.assertIn("Get-FileHash -Algorithm SHA256", text)
         self.assertIn('$OmniAutoSourcePath = Join-Path $Root "omniauto-rpa"', text)
         self.assertIn("omniauto_upstream_base_commit", text)
@@ -166,9 +169,33 @@ class PackagingScriptsTest(unittest.TestCase):
         self.assertIn("$LASTEXITCODE -ne 0", text)
         self.assertNotIn("git rev-parse", text)
         self.assertNotIn("git status --porcelain", text)
-        self.assertIn("OFFICIAL_BUILD_GIT_SOURCE_REQUIRED", (
-            ROOT / "scripts" / "build_source.py"
-        ).read_text(encoding="utf-8"))
+        self.assertIn(
+            "OFFICIAL_BUILD_GIT_SOURCE_REQUIRED",
+            (ROOT / "scripts" / "build_source.py").read_text(encoding="utf-8"),
+        )
+
+    def test_official_package_file_and_directory_names_are_ascii(self):
+        build_script = (ROOT / "scripts" / "build-windows.ps1").read_text(
+            encoding="utf-8-sig"
+        )
+        validate_script = (ROOT / "scripts" / "validate-package.ps1").read_text(
+            encoding="utf-8-sig"
+        )
+        spec = (ROOT / "packaging" / "chejin-worker-client.spec").read_text(
+            encoding="utf-8"
+        )
+        launcher = (ROOT / "packaging" / "start-uat.ps1").read_text(
+            encoding="utf-8-sig"
+        )
+
+        self.assertIn('dist\\CheJinWorkerClient', build_script)
+        self.assertIn('CheJinWorkerClient.manifest.json', build_script)
+        self.assertIn('app_name = "CheJinWorkerClient"', build_script)
+        self.assertIn('dist\\CheJinWorkerClient', validate_script)
+        self.assertEqual(2, spec.count('name="CheJinWorkerClient"'))
+        self.assertIn('Join-Path $PSScriptRoot "CheJinWorkerClient.exe"', launcher)
+        for production_file in (build_script, validate_script, spec, launcher):
+            self.assertNotIn("车金Worker客户端", production_file)
 
     def test_windows_ci_publishes_a_verified_portable_zip(self):
         workflow = (
@@ -184,7 +211,7 @@ class PackagingScriptsTest(unittest.TestCase):
         self.assertIn("delivery ZIP does not contain the packaged runtime directory", workflow)
         self.assertIn("app_name = [string]$manifest.app_name", workflow)
         self.assertIn("delivery ZIP executable SHA256 mismatch", workflow)
-        self.assertIn("chejin-worker-v0.9.20-windows-x64.delivery.json", workflow)
+        self.assertIn("chejin-worker-v0.9.48-windows-x64.delivery.json", workflow)
         self.assertIn("CHEJIN_VISION_CLIENT_API_KEY", workflow)
         self.assertIn("vision_credential_embedded", workflow)
         self.assertIn("vision_configuration_locked", workflow)
@@ -192,6 +219,8 @@ class PackagingScriptsTest(unittest.TestCase):
         self.assertIn("diagnostic or manifest output leaked the Vision credential", workflow)
         self.assertIn("delivery manifest leaked the Vision credential", workflow)
         self.assertIn('Join-Path $verifiedPackageRoot "start-uat.ps1"', workflow)
+        self.assertIn('must be CheJinWorkerClient', workflow)
+        self.assertIn('must be CheJinWorkerClient.exe', workflow)
         self.assertIn("powershell.exe -NoProfile -NonInteractive", workflow)
         self.assertIn("validate-uat-launcher.ps1", workflow)
         self.assertIn('uat_launcher_utf8_bom_check = "passed"', workflow)
@@ -218,7 +247,27 @@ class PackagingScriptsTest(unittest.TestCase):
 
         self.assertIn("actions/cache@v4", workflow)
         self.assertIn("build-fast-uat-runtime.ps1", workflow)
-        self.assertIn("python run_checks.py", workflow)
+        self.assertNotIn("python run_checks.py", workflow)
+        self.assertNotIn(
+            "CHEJIN_WORKER_HOME: ${{ runner.temp }}", workflow
+        )
+        self.assertIn(
+            '$env:CHEJIN_WORKER_HOME = Join-Path $env:RUNNER_TEMP',
+            workflow,
+        )
+        self.assertIn("Run affected Worker recovery tests", workflow)
+        self.assertIn('"test_storage.py"', workflow)
+        self.assertIn(
+            'python -m unittest discover -s tests -p "test_task_runner.py"',
+            workflow,
+        )
+        self.assertIn(
+            "-k restart -k faulted_is_persisted_locally_before_backend_sync",
+            workflow,
+        )
+        self.assertIn("Run contract and packaging gates", workflow)
+        self.assertIn("scripts/generate-c2-observation-schema.py --check", workflow)
+        self.assertIn('"test_c2_contract.py"', workflow)
         self.assertIn("build-fast-uat-package.py", workflow)
         self.assertIn("debug_uat", workflow)
         self.assertIn("git_dirty", workflow)
@@ -506,7 +555,7 @@ class PackagingScriptsTest(unittest.TestCase):
             [
                 {
                     "source_commit": (
-                        "1591942b872ef6d9db10e1922d441aff30c2c414"
+                        "3413c591357f6fd790f53b0f967ff6bc9c6de57f"
                     ),
                     "scope": [
                         "exact_wechat_context_menu_classification",
@@ -534,7 +583,24 @@ class PackagingScriptsTest(unittest.TestCase):
                         "source_message_transport_allowlist",
                         "typed_committed_media_identity_contract",
                         "media_action_four_terminal_contract",
-                        "c2_contract_0_9_20_generated_schema",
+                        "c2_contract_0_9_36_generated_schema",
+                        "c2_contract_0_9_37_generated_schema",
+                        "c2_contract_0_9_38_generated_schema",
+                        (
+                            "incremental_delivery_complete_frame_"
+                            "evidence_contract"
+                        ),
+                        (
+                            "final_partition_complete_observation_"
+                            "commit_contract"
+                        ),
+                        "shared_message_viewport_projection_contract",
+                        "brain_provider_progress_markers_contract",
+                        (
+                            "brain_provider_primary_fallback_repair_"
+                            "reviewer_stage_contract"
+                        ),
+                        "brain_provider_progress_secret_free_contract",
                         (
                             "voice_frame_action_binding_observation_"
                             "projection_contract"
@@ -556,6 +622,140 @@ class PackagingScriptsTest(unittest.TestCase):
                             "relocation_contract"
                         ),
                         "tall_image_bubble_same_row_avatar_role_recovery",
+                        "popup_snapshot_bound_media_action_contract",
+                        "wechat_legacy_fixed_coordinate_model_removed",
+                        "strict_typed_vision_port_only_contract",
+                        "pr28_protected_baseline_complete_reporting",
+                        "typed_empty_ocr_region_failure_contract",
+                        "stable_invite_form_atomic_snapshot_reuse_contract",
+                        (
+                            "copied_eight_char_short_code_presence_"
+                            "verification_contract"
+                        ),
+                        "unchanged_surface_evidence_frame_reuse_contract",
+                        "add_friend_frame_seed_facade_forwarding_contract",
+                        "verified_send_input_bounds_forwarding_contract",
+                        "invalid_session_layout_explicit_failure_contract",
+                        "v0_9_31_startup_layout_calibration_contract",
+                        "gray_v0_9_20_region_local_coordinate_map_contract",
+                        "current_monitor_dpi_window_profile_contract",
+                        "startup_window_position_and_size_once_contract",
+                        "exact_visible_client_capture_calibration_contract",
+                        "startup_region_mapped_plus_reference_contract",
+                        (
+                            "business_frame_and_calibration_identity_"
+                            "separation_contract"
+                        ),
+                        "c1_c2_c3_c4_region_map_coordinate_owner_contract",
+                        "business_actions_never_normalize_window_contract",
+                        (
+                            "runtime_window_change_manual_restart_"
+                            "contract"
+                        ),
+                        "c1_eight_business_change_frames_contract",
+                        (
+                            "gray_v0_9_20_entry_activation_without_global_"
+                            "success_gate_contract"
+                        ),
+                        "popup_menu_foreground_not_main_hwnd_equality_gated_contract",
+                        "frozen_compat_sidecar_single_command_contract",
+                        "four_edge_dpi_window_margin_contract",
+                        "visible_calibrated_window_ignores_hidden_weixin_shell_contract",
+                        (
+                            "send_input_click_surface_and_text_detection_"
+                            "roi_separation_contract"
+                        ),
+                        "voice_popup_hwnd_unknown_state_contract",
+                        (
+                            "voice_click_verification_shared_bounded_"
+                            "evidence_wait_contract"
+                        ),
+                        (
+                            "image_popup_cleanup_until_clipboard_"
+                            "confirmation_contract"
+                        ),
+                        "media_stage_failure_telemetry_correction_contract",
+                        "windows_search_focus_fixture_layout_binding_contract",
+                        (
+                            "add_friend_plus_vertical_search_anchor_"
+                            "constraint_contract"
+                        ),
+                        (
+                            "restart_inflight_media_action_journal_"
+                            "recovery_contract"
+                        ),
+                        (
+                            "restart_full_durable_media_"
+                            "reconciliation_contract"
+                        ),
+                        (
+                            "worker_sequence_ordered_mixed_media_"
+                            "recovery_contract"
+                        ),
+                        (
+                            "transient_recovery_authorization_"
+                            "retry_contract"
+                        ),
+                        "legacy_media_upgrade_finite_terminal_contract",
+                        (
+                            "legacy_media_permanent_error_manual_review_"
+                            "contract"
+                        ),
+                        "legacy_media_owner_unknown_audit_contract",
+                        (
+                            "normalized_message_viewport_dynamic_noise_"
+                            "exclusion_contract"
+                        ),
+                        "frame_action_binding_not_durable_identity_contract",
+                        "sidecar_worker_identity_fields_forbidden_contract",
+                        "selected_current_media_reservation_only_contract",
+                        "voice_then_image_single_action_per_frame_contract",
+                        "authoritative_final_frame_screen_order_contract",
+                        "pre_send_single_full_reidentification_contract",
+                        "layout_invalid_faulted_worker_evidence_contract",
+                        (
+                            "recursive_sidecar_public_output_identity_"
+                            "sanitization_contract"
+                        ),
+                        (
+                            "four_sidecar_production_entry_identity_"
+                            "boundary_regression_contract"
+                        ),
+                        (
+                            "windows_full_gate_production_fixture_"
+                            "alignment_contract"
+                        ),
+                        "telemetry_sqlite_connection_close_contract",
+                        (
+                            "windows_test_artifact_filename_and_incident_"
+                            "worker_cleanup_contract"
+                        ),
+                        "optional_windows_evidence_pytest_skip_contract",
+                        "same_frame_voice_physical_row_merge_contract",
+                        (
+                            "low_authority_fast_short_vehicle_purchase_"
+                            "intent_contract"
+                        ),
+                        "brain_shared_total_time_budget_contract",
+                        "c2_contract_0_9_42_generated_schema",
+                        "c2_locate_frame_same_sidecar_reuse_contract",
+                        "c3_same_frame_roi_full_ocr_fallback_contract",
+                        "sidebar_candidate_full_window_safety_contract",
+                        "c2_contract_0_9_43_generated_schema",
+                        "c2_contract_0_9_44_generated_schema",
+                        "c2_contract_0_9_45_generated_schema",
+                        "c2_contract_0_9_46_generated_schema",
+                        "c2_contract_0_9_47_generated_schema",
+                        "c2_contract_0_9_48_generated_schema",
+                        (
+                            "business_viewport_geometry_independent_"
+                            "continuity_contract"
+                        ),
+                        "media_action_frame_receipt_binding_contract",
+                        (
+                            "pillow_flattened_pixel_iteration_"
+                            "compatibility_contract"
+                        ),
                     ],
                 }
             ],
@@ -573,11 +773,63 @@ class PackagingScriptsTest(unittest.TestCase):
             provenance["chejin_overlays"],
         )
         self.assertIn(
-            "1591942b872ef6d9db10e1922d441aff30c2c414",
+            "add_friend_preclick_layout_failure_non_pausing_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "53caedad5baece001659aafcb5d7f86d98933e27",
             provenance["integration_note"],
         )
-        self.assertIn("0.9.20", provenance["integration_note"])
-        self.assertIn("committed_message", provenance["integration_note"])
+        self.assertIn(
+            "69c69a60b7e08a31f9d773864b14b35faf86754b",
+            provenance["integration_note"],
+        )
+        self.assertIn(
+            "6fc2b12a1c121ec747f9f7ef7123775474dff1d1",
+            provenance["integration_note"],
+        )
+        self.assertIn(
+            "3413c591357f6fd790f53b0f967ff6bc9c6de57f",
+            provenance["integration_note"],
+        )
+        self.assertIn("0.9.48", provenance["integration_note"])
+        self.assertIn(
+            "只同步 0.9.48 生成合同/Schema",
+            provenance["integration_note"],
+        )
+        self.assertIn(
+            "worker_owned_message_identity_sequence_and_commit_gate_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "selected_current_media_reservation_only_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "pre_send_guard_exact_observation_frame_binding_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "pre_send_passive_reread_layout_recheck_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "incremental_messages_complete_frame_evidence_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "final_partition_complete_frame_commit_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn(
+            "unknown_fact_explicit_identity_gate_contract",
+            provenance["chejin_overlays"],
+        )
+        self.assertIn("缺失或畸形证据", provenance["integration_note"])
+        self.assertIn("零 HTTP", provenance["integration_note"])
+        self.assertIn("解除 draining", provenance["integration_note"])
+        self.assertIn("post_index", provenance["integration_note"])
+        self.assertIn("new_suffix", provenance["integration_note"])
         self.assertIn(
             "immutable_visible_scan_frame_reuse_contract",
             provenance["chejin_overlays"],
@@ -590,28 +842,13 @@ class PackagingScriptsTest(unittest.TestCase):
             "send_s0_s1_s2_distinct_frame_local_reuse_contract",
             provenance["chejin_overlays"],
         )
-        self.assertIn("有界恢复合同", provenance["integration_note"])
-        self.assertIn("两次有界恢复合同", provenance["integration_note"])
-        self.assertIn(
-            "此前已经证明的添加朋友 HWND",
-            provenance["integration_note"],
-        )
-        self.assertIn("已经是好友两条完成路径", provenance["integration_note"])
-        self.assertIn(
-            "可靠文字/语音类型一经确认即不可被结构图片覆盖且不依赖动作成功",
-            provenance["integration_note"],
-        )
-        self.assertIn(
-            "OmniAuto 独占标题 OCR",
-            provenance["integration_note"],
-        )
-        self.assertIn("Worker 只校验", provenance["integration_note"])
-        self.assertIn("不读取 `raw_title`", provenance["integration_note"])
-        self.assertIn("侧栏红点或其他会话变化不得阻断发送", provenance["integration_note"])
-        self.assertIn("高图片气泡", provenance["integration_note"])
-        self.assertIn("AI 发送确认回执", provenance["integration_note"])
-        self.assertIn("Brain 软证据澄清", provenance["integration_note"])
-        self.assertIn("reply_then_handoff", provenance["integration_note"])
+        self.assertIn("不重复点击", provenance["integration_note"])
+        self.assertIn("ActionJournal 恢复", provenance["integration_note"])
+        self.assertIn("确定性 Outbox", provenance["integration_note"])
+        self.assertIn("sent_ack", provenance["integration_note"])
+        self.assertIn("启动标定", provenance["integration_note"])
+        self.assertIn("区域坐标映射", provenance["integration_note"])
+        self.assertIn("Windows 实机 OCR/鼠标 UAT", provenance["integration_note"])
         self.assertEqual(
             provenance["historical_integrations"][0][
                 "chejin_integration_commit"
@@ -901,6 +1138,8 @@ class PackagingScriptsTest(unittest.TestCase):
         self.assertIn('"uat-preflight-$timestamp.json"', text)
         self.assertIn("if ($preflight.ExitCode -ne 0)", text)
         self.assertIn("Start-Process -FilePath $exePath", text)
+        self.assertIn('Join-Path $PSScriptRoot "CheJinWorkerClient.exe"', text)
+        self.assertNotIn("车金Worker客户端.exe", text)
 
     def test_powershell_5_1_validator_checks_bom_and_real_parser(self):
         text = (ROOT / "scripts" / "validate-uat-launcher.ps1").read_text(
@@ -931,7 +1170,7 @@ class PackagingScriptsTest(unittest.TestCase):
         self.assertIn('$packageDir = [string]$manifest.package_dir', workflow)
         self.assertIn('$exePath = [string]$manifest.exe_path', workflow)
         self.assertNotIn('dist\\车金Worker客户端', workflow)
-        self.assertIn('version -ne "0.9.20"', workflow)
+        self.assertIn('version -ne "0.9.48"', workflow)
         self.assertIn('tests_status -ne "passed"', workflow)
         self.assertIn('@("--omniauto-sidecar", "--help")', workflow)
         self.assertIn('@("--omniauto-ocr-probe")', workflow)
@@ -1103,7 +1342,7 @@ class PackagingScriptsTest(unittest.TestCase):
             "run_wechat_win32_ocr_env_config_checks.py",
             "run_wechat_win32_ocr_interaction_evidence_checks.py",
             "run_wechat_win32_ocr_humanized_input_checks.py",
-            "run_wechat_win32_ocr_window_action_planning_checks.py",
+            "run_wechat_startup_calibration_v0923_checks.py",
         )
         for script_name in required_scripts:
             self.assertIn(script_name, text)

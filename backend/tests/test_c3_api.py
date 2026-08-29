@@ -1,9 +1,13 @@
 from fastapi.testclient import TestClient
 import hashlib
+import importlib
 import pytest
+import threading
 import time
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
+import sys
 from sqlalchemy import select
 
 from app.contracts.c2 import c2_contract_v3, contract_revision, contract_sha256
@@ -30,6 +34,24 @@ from app.services.c3_recovery import (
 from app.services.ai_adapter import RealOmniAutoAIEngineAdapter
 from app.services.message_contract import canonical_reply_text, reply_text_hash
 from app.models.base import utcnow
+
+
+WORKER_CLIENT_ROOT = Path(__file__).resolve().parents[2] / "worker-client"
+if str(WORKER_CLIENT_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKER_CLIENT_ROOT))
+
+from chejin_worker_client.pre_send_checkpoint import (
+    checkpoint_binding_error as worker_checkpoint_binding_error,
+    compare_checkpoint_to_observations as worker_compare_checkpoint,
+)
+from chejin_worker_client.message_identity_commit import (
+    MessageCommitBasis,
+    committed_identity_record,
+)
+from chejin_worker_client.message_viewport_projection import (
+    boundary_tokens_for_observations,
+    normalized_business_message_sequence,
+)
 
 
 client = TestClient(app)
@@ -171,11 +193,33 @@ def _setup_bound_conversation() -> tuple[dict, dict]:
     return worker, binding
 
 
-def _ingest(worker: dict, conversation_id: str, dedupe_key: str, content: str) -> str:
-    return _ingest_with_role(worker, conversation_id, dedupe_key, content, "customer")
+def _ingest(
+    worker: dict,
+    conversation_id: str,
+    dedupe_key: str,
+    content: str,
+    *,
+    authoritative_frame_source: str = "final_read",
+) -> str:
+    return _ingest_with_role(
+        worker,
+        conversation_id,
+        dedupe_key,
+        content,
+        "customer",
+        authoritative_frame_source=authoritative_frame_source,
+    )
 
 
-def _ingest_with_role(worker: dict, conversation_id: str, dedupe_key: str, content: str, role: str) -> str:
+def _ingest_with_role(
+    worker: dict,
+    conversation_id: str,
+    dedupe_key: str,
+    content: str,
+    role: str,
+    *,
+    authoritative_frame_source: str = "final_read",
+) -> str:
     continuation: dict[str, str] = {}
     with SessionLocal() as db:
         binding = db.query(WechatSessionBinding).filter(WechatSessionBinding.conversation_id == conversation_id).one()
@@ -214,6 +258,58 @@ def _ingest_with_role(worker: dict, conversation_id: str, dedupe_key: str, conte
         }
     read_run_id = f"read-{dedupe_key}"
     observation_id = f"observation:{dedupe_key}"
+    worker_stable_id = (
+        "worker-message-"
+        + str(
+            int(
+                hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()[
+                    :12
+                ],
+                16,
+            )
+        )
+    )
+    observation = {
+        "schema_version": 3,
+        "observation_id": observation_id,
+        "row_kind": "text_bubble",
+        "sender_role": role,
+        "sender_role_source": "same_row_avatar",
+        "message_type": "text",
+        "voice_state": "not_voice",
+        "content_clean": content,
+        "_worker_stable_id": worker_stable_id,
+        "_worker_identity_scope": "committed",
+        "source_message": {
+            "id": dedupe_key,
+            "type": "text",
+            "sender_role": role,
+            "content": content,
+        },
+    }
+    commit_record = committed_identity_record(
+        worker_stable_id=worker_stable_id,
+        commit_basis=MessageCommitBasis.NEW_SUFFIX,
+        observation_id=observation_id,
+        sender_role=role,
+        message_type="text",
+        proof={
+            "alignment_status": "not_required",
+            "old_tail_fully_consumed": True,
+            "new_suffix_observation_id": observation_id,
+        },
+    )
+    observation["_worker_committed_message"] = commit_record
+    business_projection = normalized_business_message_sequence(
+        [observation],
+        message_viewport_bounds=None,
+    )[0]
+    strong_boundary_tokens = sorted(
+        boundary_tokens_for_observations(
+            [observation],
+            committed_only=True,
+        ).get(0, set())
+    )
     raw_payload = {
         "contract_version": 3,
         "contract_revision": contract_revision(),
@@ -222,22 +318,13 @@ def _ingest_with_role(worker: dict, conversation_id: str, dedupe_key: str, conte
         "source_message_key": dedupe_key,
         "dedupe_basis": {
             "source": "worker_cross_round_sequence",
-            "worker_stable_id": (
-                "worker-message-"
-                + str(int(hashlib.sha256(dedupe_key.encode("utf-8")).hexdigest()[:12], 16))
-            ),
+            "worker_stable_id": worker_stable_id,
         },
-        "observation": {
-            "schema_version": 3,
-            "observation_id": observation_id,
-            "row_kind": "text_bubble",
-            "sender_role": role,
-            "sender_role_source": "same_row_avatar",
-            "message_type": "text",
-            "voice_state": "not_voice",
-            "content_clean": content,
-            "source_message": {"id": dedupe_key, "type": "text", "sender_role": role, "content": content},
-        },
+        "observation": observation,
+        "business_projection": business_projection,
+        "strong_boundary_tokens": strong_boundary_tokens,
+        "message_identity_commit_record": commit_record,
+        "message_identity_runtime_evidence": {},
     }
     response = client.post(
         f"/api/workers/{worker['id']}/wechat/messages/ingest",
@@ -263,7 +350,7 @@ def _ingest_with_role(worker: dict, conversation_id: str, dedupe_key: str, conte
                     "flow_state": "completed",
                     "message_position": {
                         "screen_order": 1,
-                        "frame_source": "final_read",
+                        "frame_source": authoritative_frame_source,
                         "order_source": "observation_index_fallback",
                     },
                     "raw_payload": raw_payload,
@@ -273,7 +360,7 @@ def _ingest_with_role(worker: dict, conversation_id: str, dedupe_key: str, conte
                 "contract_revision": contract_revision(),
                 "contract_sha256": contract_sha256(),
                 "observation_schema_version": int(c2_contract_v3()["observation_schema_version"]),
-                "authoritative_frame_source": "final_read",
+                "authoritative_frame_source": authoritative_frame_source,
                 "observations": [raw_payload["observation"]],
                 "read_reason": authorization_read_reason,
                 "authorization_read_reason": authorization_read_reason,
@@ -815,7 +902,26 @@ def test_real_adapter_provider_hard_timeout_kills_isolated_process(monkeypatch, 
     monkeypatch.setattr(adapter, "_load_config", lambda: {"customer_service_brain": {"provider": "test", "model": "test", "api_key": "test-only"}})
     monkeypatch.setattr(adapter, "_load_brain", lambda: object())
     sleeper = tmp_path / "brain_sleeper.py"
-    sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    sleeper.write_text(
+        "import json, os, time\n"
+        "path = os.environ['CHEJIN_AI_PROGRESS_PATH']\n"
+        "event = {"
+        "'schema_version': 1, "
+        "'progress_id': os.environ['CHEJIN_AI_PROGRESS_ID'], "
+        "'stage': 'semantic_reviewer', "
+        "'route': 'primary', "
+        "'event': 'started', "
+        "'provider': 'openai', "
+        "'model': 'gpt-5.5', "
+        "'timeout_seconds': 45, "
+        "'call_id': 'timeout-call', "
+        "'occurred_at_unix_ms': 1}\n"
+        "with open(path, 'a', encoding='utf-8') as handle:\n"
+        "    handle.write(json.dumps(event) + '\\n')\n"
+        "    handle.flush()\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(adapter, "_provider_worker_script", sleeper)
     monkeypatch.setattr(
         "app.services.ai_adapter.get_settings",
@@ -832,6 +938,177 @@ def test_real_adapter_provider_hard_timeout_kills_isolated_process(monkeypatch, 
     assert time.monotonic() - started_at < 1.5
     assert exc.value.code == "AI_ENGINE_PROVIDER_TIMEOUT"
     assert exc.value.data["suggested_action"] == "retry_later"
+    assert exc.value.data["last_provider_progress"]["stage"] == "semantic_reviewer"
+    assert exc.value.data["last_provider_progress"]["event"] == "started"
+    assert exc.value.data["provider_progress"][0]["call_id"] == "timeout-call"
+
+
+def test_llm_total_budget_caps_fallback_to_remaining_time(monkeypatch):
+    omniauto_root = Path(__file__).resolve().parents[2] / "worker-client" / "omniauto-rpa"
+    if str(omniauto_root) not in sys.path:
+        sys.path.insert(0, str(omniauto_root))
+    llm_config = importlib.import_module(
+        "apps.wechat_ai_customer_service.llm_config"
+    )
+    calls: list[dict] = []
+
+    def fake_request_once_with_wall_timeout(**kwargs):
+        calls.append(dict(kwargs))
+        if len(calls) == 1:
+            time.sleep(0.12)
+            return {
+                "ok": False,
+                "status": 0,
+                "error": "llm_wall_timeout_after_0.1s",
+                "wall_timeout": True,
+            }
+        return {
+            "ok": True,
+            "status": 200,
+            "provider": "deepseek",
+            "model": "deepseek-chat",
+            "response_text": "{}",
+        }
+
+    monkeypatch.setattr(
+        llm_config,
+        "call_llm_request_once_with_wall_timeout",
+        fake_request_once_with_wall_timeout,
+    )
+    # Leave a real but bounded fallback slice.  The previous 60 ms margin was
+    # smaller than normal CI scheduler jitter and could expire before the
+    # second call even though the production budget logic was correct.
+    with llm_config.llm_total_time_budget(0.22):
+        result = llm_config.call_llm_request_with_failover(
+            provider="openai",
+            api_key="test-primary",
+            base_url="https://primary.invalid/v1",
+            model="gpt-test",
+            messages=[{"role": "user", "content": "test"}],
+            timeout=0.12,
+            wall_timeout=0.12,
+            fallback_timeout=0.12,
+            fallback_wall_timeout=0.12,
+            max_tokens=8,
+            config={
+                "LLM_FALLBACK_ENABLED": "1",
+                "LLM_FALLBACK_PROVIDER": "deepseek",
+                "LLM_FALLBACK_BASE_URL": "https://fallback.invalid/v1",
+                "LLM_FALLBACK_FLASH_MODEL": "deepseek-chat",
+                "LLM_FALLBACK_API_KEY": "test-fallback",
+            },
+        )
+
+    assert result["ok"] is True
+    assert len(calls) == 2
+    assert 0.05 <= float(calls[0]["wall_timeout"]) <= 0.12
+    assert 0.05 <= float(calls[1]["wall_timeout"]) < 0.11
+    assert float(calls[1]["timeout"]) <= float(calls[1]["wall_timeout"])
+    assert llm_config.llm_total_time_budget_remaining_seconds() is None
+
+
+def test_real_adapter_success_preserves_isolated_provider_progress(monkeypatch, tmp_path):
+    adapter = RealOmniAutoAIEngineAdapter()
+    worker = tmp_path / "brain_success.py"
+    worker.write_text(
+        "import json, os, sys\n"
+        "json.loads(sys.stdin.read())\n"
+        "path = os.environ['CHEJIN_AI_PROGRESS_PATH']\n"
+        "progress_id = os.environ['CHEJIN_AI_PROGRESS_ID']\n"
+        "events = [\n"
+        "  {'schema_version': 1, 'progress_id': progress_id, 'stage': 'brain_llm', 'route': 'primary', 'event': 'started', 'provider': 'openai', 'model': 'gpt-5.5', 'timeout_seconds': 150, 'call_id': 'success-call', 'occurred_at_unix_ms': 1, 'api_key': 'must-not-survive', 'prompt': 'must-not-survive'},\n"
+        "  {'schema_version': 1, 'progress_id': progress_id, 'stage': 'brain_llm', 'route': 'primary', 'event': 'finished', 'provider': 'openai', 'model': 'gpt-5.5', 'timeout_seconds': 150, 'call_id': 'success-call', 'occurred_at_unix_ms': 2, 'elapsed_ms': 25, 'result_class': 'succeeded', 'status': 200}\n"
+        "]\n"
+        "with open(path, 'a', encoding='utf-8') as handle:\n"
+        "    for event in events:\n"
+        "        handle.write(json.dumps(event) + '\\n')\n"
+        "    handle.flush()\n"
+        "sys.stdout.write(json.dumps({'ok': True, 'result': {'rule_name': 'test'}}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(adapter, "_provider_worker_script", worker)
+
+    result = adapter._run_brain_isolated(
+        config={"customer_service_brain": {}},
+        invocation={},
+        timeout_seconds=2.0,
+    )
+
+    assert result["rule_name"] == "test"
+    assert [item["event"] for item in result["provider_progress"]] == [
+        "started",
+        "finished",
+    ]
+    assert result["provider_progress"][-1]["result_class"] == "succeeded"
+    assert "api_key" not in str(result["provider_progress"]).lower()
+    assert "must-not-survive" not in str(result["provider_progress"])
+
+
+def test_real_provider_worker_records_runtime_and_workflow_boundaries(monkeypatch):
+    omniauto_root = (
+        Path(__file__).resolve().parents[2]
+        / "worker-client"
+        / "omniauto-rpa"
+    )
+    monkeypatch.setenv("C3_OMNIAUTO_ROOT", str(omniauto_root))
+    adapter = RealOmniAutoAIEngineAdapter()
+    config = {
+        "customer_service_brain": {
+            "enabled": True,
+            "mode": "brain_first",
+            "provider": "manual_json",
+            "brain_plan": {
+                "schema_version": 1,
+                "recommended_action": "send_reply",
+                "reply_segments": ["您好，请问您主要关注什么车型？"],
+                "confidence": 0.9,
+                "risk_flags": [],
+                "evidence_refs": [],
+                "facts_claimed": [],
+            },
+            "quality_verifier_enabled": False,
+            "semantic_reviewer_enabled": False,
+        }
+    }
+    invocation = {
+        "target_name": "CJPROGRESS",
+        "target_state": {},
+        "batch": [{"id": "message-1", "content": "你好"}],
+        "combined": "你好",
+        "decision": {},
+        "reply_text": "",
+        "intent_assist": {},
+        "rag_reply": {},
+        "llm_reply": {},
+        "product_knowledge": {},
+        "data_capture": {},
+        "raw_capture": {
+            "messages": [{"id": "message-1", "content": "你好"}],
+            "conversation": {
+                "conversation_id": "conv-progress",
+                "chat_type": "private",
+            },
+        },
+        "customer_profile": {},
+    }
+
+    result = adapter._run_brain_isolated(
+        config=config,
+        invocation=invocation,
+        timeout_seconds=5.0,
+    )
+
+    boundaries = [
+        (item["stage"], item["event"])
+        for item in result["provider_progress"]
+        if item.get("route") == "local"
+    ]
+    assert boundaries == [
+        ("runtime_import", "started"),
+        ("runtime_import", "finished"),
+        ("brain_workflow", "started"),
+        ("brain_workflow", "finished"),
+    ]
 
 
 def test_real_adapter_maps_brain_no_visible_provider_result_to_retry_later(monkeypatch):
@@ -1129,6 +1406,84 @@ def test_due_brain_retry_is_reclaimed_and_exhaustion_creates_handoff(monkeypatch
         assert db.query(HandoffEvent).filter(
             HandoffEvent.batch_id == batch["batch_id"]
         ).count() == 1
+
+
+def test_provider_timeout_progress_is_persisted_in_generation_history(
+    monkeypatch,
+    tmp_path,
+):
+    sleeper = tmp_path / "brain_persistence_timeout.py"
+    sleeper.write_text(
+        "import json, os, sys, time\n"
+        "json.loads(sys.stdin.read())\n"
+        "path = os.environ['CHEJIN_AI_PROGRESS_PATH']\n"
+        "event = {"
+        "'schema_version': 1, "
+        "'progress_id': os.environ['CHEJIN_AI_PROGRESS_ID'], "
+        "'stage': 'brain_llm', "
+        "'route': 'primary', "
+        "'event': 'started', "
+        "'provider': 'openai', "
+        "'model': 'gpt-5.5', "
+        "'timeout_seconds': 150, "
+        "'call_id': 'db-timeout-call', "
+        "'occurred_at_unix_ms': 1, "
+        "'api_key': 'must-not-survive', "
+        "'prompt': 'must-not-survive'}\n"
+        "with open(path, 'a', encoding='utf-8') as handle:\n"
+        "    handle.write(json.dumps(event) + '\\n')\n"
+        "    handle.flush()\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    adapter = RealOmniAutoAIEngineAdapter()
+    monkeypatch.setattr(adapter, "_provider_worker_script", sleeper)
+    monkeypatch.setattr(adapter, "_load_brain", lambda: object())
+    monkeypatch.setattr(
+        adapter,
+        "_load_config",
+        lambda: {
+            "customer_service_brain": {
+                "provider": "openai",
+                "model": "gpt-5.5",
+                "api_key": "test-only",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.ai_adapter.get_settings",
+        lambda: SimpleNamespace(c3_brain_provider_timeout_seconds=0.1),
+    )
+    monkeypatch.setattr(
+        c3_service,
+        "get_ai_engine_adapter",
+        lambda: adapter,
+    )
+    worker, binding = _setup_bound_conversation()
+    message_event_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-provider-progress-timeout",
+        "请推荐十万元左右的二手车",
+    )
+    batch_id = _collect(
+        binding["conversation_id"],
+        message_event_id,
+    )["batch_id"]
+
+    generated = _generate(batch_id)
+
+    assert generated["decision"] == "retry_later"
+    assert generated["error_code"] == "AI_ENGINE_PROVIDER_TIMEOUT"
+    with SessionLocal() as db:
+        row = db.get(MessageBatch, batch_id)
+        history = row.ai_response_snapshot["generation_attempt_history"]
+        provider_error = history[0]["response"]["raw_payload"]["provider_error"]
+        assert provider_error["provider_progress"][0]["call_id"] == "db-timeout-call"
+        assert provider_error["last_provider_progress"]["stage"] == "brain_llm"
+        assert provider_error["last_provider_progress"]["event"] == "started"
+        assert "api_key" not in str(provider_error).lower()
+        assert "must-not-survive" not in str(provider_error)
 
 
 def test_brain_retry_and_terminal_handoff_preserve_each_attempt_evidence(
@@ -1935,6 +2290,134 @@ def test_pending_reply_context_recovery_failure_closes_task_and_hands_off():
         assert handoff.status == "created"
 
 
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "C2_PRE_SEND_TEXT_CONTENT_UNREADABLE",
+        "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED",
+        "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED",
+        "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND",
+        "C2_PRE_SEND_VOICE_TARGET_AMBIGUOUS",
+        "C2_PRE_SEND_IMAGE_TARGET_NOT_FOUND",
+        "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS",
+        "C2_PRE_SEND_MESSAGE_VIEWPORT_CHANGED_AGAIN",
+        "C2_PRE_SEND_SYSTEM_CONTENT_UNREADABLE",
+        "C2_PRE_SEND_SYSTEM_CLASSIFICATION_UNRESOLVED",
+    ],
+)
+def test_exact_pre_send_reidentification_error_hands_off_once(error_code):
+    worker, binding = _setup_bound_conversation()
+    message_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        f"msg-{error_code.lower()}",
+        "发送前消息需要重新识别",
+    )
+    generated = _generate(_collect(binding["conversation_id"], message_id)["batch_id"])
+
+    failed = client.post(
+        f"/api/tasks/{generated['task_id']}/fail",
+        json={
+            "error_code": error_code,
+            "failure_step": "pre_send_refresh",
+            "failure_remark": "完整重识别一次后仍无法确认具体消息",
+        },
+        headers=_worker_headers(worker),
+    )
+
+    assert failed.status_code == 200
+    assert failed.json()["data"]["error_code"] == error_code
+    with SessionLocal() as db:
+        action = db.get(ReplyAction, generated["reply_action_id"])
+        batch = db.get(MessageBatch, generated["batch"]["id"])
+        handoffs = db.query(HandoffEvent).filter(
+            HandoffEvent.batch_id == batch.id,
+            HandoffEvent.handoff_reason_code == error_code,
+        ).all()
+        assert action.status == "cancelled"
+        assert batch.status == "handoff_created"
+        assert len(handoffs) == 1
+        task = db.get(Task, generated["task_id"])
+        assert task is not None
+        assert task.lease_owner_worker_id is None
+        assert task.lease_owner_client_instance_id is None
+        assert task.worker is not None
+        assert task.worker.running_status == "idle"
+        assert task.worker.current_task is None
+
+
+def test_pre_send_layout_invalid_cancels_reply_without_customer_handoff():
+    worker, binding = _setup_bound_conversation()
+    message_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-pre-send-layout-invalid",
+        "布局不可用时禁止猜测客户",
+    )
+    generated = _generate(_collect(binding["conversation_id"], message_id)["batch_id"])
+
+    failed = client.post(
+        f"/api/tasks/{generated['task_id']}/fail",
+        json={
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "failure_step": "pre_send_refresh",
+            "failure_remark": "无法建立合法消息视口",
+        },
+        headers=_worker_headers(worker),
+    )
+
+    assert failed.status_code == 200
+    assert failed.json()["data"]["error_code"] == "C2_PRE_SEND_LAYOUT_INVALID"
+    with SessionLocal() as db:
+        action = db.get(ReplyAction, generated["reply_action_id"])
+        batch = db.get(MessageBatch, generated["batch"]["id"])
+        assert action.status == "cancelled"
+        assert batch.status == "cancelled"
+        assert db.query(HandoffEvent).filter(
+            HandoffEvent.batch_id == batch.id
+        ).count() == 0
+
+
+def test_pre_send_checkpoint_invalid_cancels_reply_without_customer_handoff():
+    worker, binding = _setup_bound_conversation()
+    message_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-pre-send-checkpoint-invalid",
+        "checkpoint 无效时必须技术失败",
+    )
+    generated = _generate(
+        _collect(binding["conversation_id"], message_id)["batch_id"]
+    )
+
+    failed = client.post(
+        f"/api/tasks/{generated['task_id']}/fail",
+        json={
+            "error_code": "C2_PRE_SEND_FACT_CHECKPOINT_INVALID",
+            "failure_step": "pre_send_checkpoint",
+            "failure_remark": "checkpoint 缺失或绑定摘要矛盾",
+        },
+        headers=_worker_headers(worker),
+    )
+
+    assert failed.status_code == 200, failed.text
+    assert (
+        failed.json()["data"]["error_code"]
+        == "C2_PRE_SEND_FACT_CHECKPOINT_INVALID"
+    )
+    with SessionLocal() as db:
+        action = db.get(ReplyAction, generated["reply_action_id"])
+        batch = db.get(MessageBatch, generated["batch"]["id"])
+        assert action.status == "cancelled"
+        assert batch.status == "cancelled"
+        assert (
+            db.query(HandoffEvent)
+            .filter(HandoffEvent.batch_id == batch.id)
+            .count()
+            == 0
+        )
+
+
 def test_running_chat_reply_failure_cancels_unsent_action_and_batch():
     worker, binding = _setup_bound_conversation()
     message_id = _ingest(
@@ -2352,6 +2835,23 @@ def test_brain_provider_does_not_hold_batch_lock_and_stale_result_is_discarded(
                 decision="send_reply",
                 reply_text="这条旧回复不能发送",
                 guard_result="pass",
+                raw_payload={
+                    "omniauto_brain_result": {
+                        "provider_progress": [
+                            {
+                                "schema_version": 1,
+                                "progress_id": "stale-success-progress",
+                                "stage": "semantic_reviewer",
+                                "route": "primary",
+                                "event": "started",
+                            }
+                        ],
+                        "last_provider_progress": {
+                            "stage": "semantic_reviewer",
+                            "event": "started",
+                        },
+                    }
+                },
             )
 
     monkeypatch.setattr(
@@ -2367,6 +2867,122 @@ def test_brain_provider_does_not_hold_batch_lock_and_stale_result_is_discarded(
     with SessionLocal() as db:
         row = db.get(MessageBatch, batch["batch_id"])
         assert row.status == "superseded"
+        history = row.ai_response_snapshot["generation_attempt_history"]
+        stale_attempts = [item for item in history if item["attempt"] == 0]
+        assert len(stale_attempts) == 1
+        assert stale_attempts[0]["response"]["decision"] == "discarded_stale"
+        assert stale_attempts[0]["response"]["reply_text"] is None
+        assert "这条旧回复不能发送" not in str(stale_attempts[0])
+        assert stale_attempts[0]["response"]["raw_payload"][
+            "omniauto_brain_result"
+        ]["last_provider_progress"]["stage"] == "semantic_reviewer"
+        assert db.query(ReplyAction).filter(
+            ReplyAction.batch_id == batch["batch_id"]
+        ).count() == 0
+
+
+def test_hard_timeout_and_concurrent_supersede_persist_progress_without_reply(
+    monkeypatch,
+    tmp_path,
+):
+    worker, binding = _setup_bound_conversation()
+    message_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-c3-timeout-concurrent-supersede",
+        "模型审核期间又有新消息",
+    )
+    batch = _collect(binding["conversation_id"], message_id)
+    _reset_batch_to_generation_state(
+        batch["batch_id"],
+        status="collecting",
+        generation_attempt_count=2,
+    )
+
+    sleeper = tmp_path / "semantic_reviewer_timeout.py"
+    sleeper.write_text(
+        "import json, os, sys, time\n"
+        "json.loads(sys.stdin.read())\n"
+        "path = os.environ['CHEJIN_AI_PROGRESS_PATH']\n"
+        "event = {"
+        "'schema_version': 1, "
+        "'progress_id': os.environ['CHEJIN_AI_PROGRESS_ID'], "
+        "'stage': 'semantic_reviewer', "
+        "'route': 'primary', "
+        "'event': 'started', "
+        "'provider': 'openai', "
+        "'model': 'gpt-5.5', "
+        "'timeout_seconds': 45, "
+        "'call_id': 'stale-timeout-call', "
+        "'occurred_at_unix_ms': 1}\n"
+        "with open(path, 'a', encoding='utf-8') as handle:\n"
+        "    handle.write(json.dumps(event) + '\\n')\n"
+        "    handle.flush()\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    real_adapter = RealOmniAutoAIEngineAdapter()
+    monkeypatch.setattr(real_adapter, "_provider_worker_script", sleeper)
+    monkeypatch.setattr(real_adapter, "_load_brain", lambda: object())
+    monkeypatch.setattr(
+        real_adapter,
+        "_load_config",
+        lambda: {
+            "customer_service_brain": {
+                "provider": "openai",
+                "model": "gpt-5.5",
+                "api_key": "test-only",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.ai_adapter.get_settings",
+        lambda: SimpleNamespace(c3_brain_provider_timeout_seconds=0.1),
+    )
+
+    class ConcurrentSupersedingTimeoutAdapter:
+        def generate_reply_decision(self, **kwargs):
+            def supersede_batch() -> None:
+                time.sleep(0.15)
+                with SessionLocal() as other_db:
+                    row = other_db.get(MessageBatch, batch["batch_id"])
+                    row.status = "superseded"
+                    row.active = False
+                    row.error_code = "MESSAGE_BATCH_SUPERSEDED"
+                    row.ai_response_snapshot = {"superseded_marker": "keep"}
+                    other_db.commit()
+
+            thread = threading.Thread(target=supersede_batch)
+            thread.start()
+            try:
+                return real_adapter.generate_reply_decision(**kwargs)
+            finally:
+                thread.join(timeout=2.0)
+
+    monkeypatch.setattr(
+        c3_service,
+        "get_ai_engine_adapter",
+        lambda: ConcurrentSupersedingTimeoutAdapter(),
+    )
+    with SessionLocal() as db:
+        result = c3_service.generate_for_batch(db, batch_id=batch["batch_id"])
+        db.commit()
+
+    assert result["error_code"] == "MESSAGE_BATCH_GENERATION_CLAIM_STALE"
+    with SessionLocal() as db:
+        row = db.get(MessageBatch, batch["batch_id"])
+        assert row.status == "superseded"
+        assert row.active is False
+        assert row.error_code == "MESSAGE_BATCH_SUPERSEDED"
+        assert row.ai_response_snapshot["superseded_marker"] == "keep"
+        history = row.ai_response_snapshot["generation_attempt_history"]
+        timeout_attempts = [item for item in history if item["attempt"] == 2]
+        assert len(timeout_attempts) == 1
+        provider_error = timeout_attempts[0]["response"]["raw_payload"][
+            "provider_error"
+        ]
+        assert provider_error["last_provider_progress"]["stage"] == "semantic_reviewer"
+        assert provider_error["last_provider_progress"]["event"] == "started"
         assert db.query(ReplyAction).filter(
             ReplyAction.batch_id == batch["batch_id"]
         ).count() == 0
@@ -2580,6 +3196,305 @@ def test_claim_send_is_single_owner_and_sent_ack_is_idempotent():
     assert duplicated.status_code == 200
     assert duplicated.json()["data"]["duplicated"] is True
     assert duplicated.json()["data"]["error_code"] == "SEND_ACK_DUPLICATED"
+
+
+def test_pre_send_fact_checkpoint_is_frozen_in_batch_and_repeated_on_claim_send():
+    worker, binding = _setup_bound_conversation()
+    event_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-checkpoint-frozen-001",
+        "10万块钱的二手车有什么推荐的？",
+    )
+    generated = _generate(
+        _collect(binding["conversation_id"], event_id)["batch_id"]
+    )
+    batch_id = generated["batch"]["id"]
+    action_id = generated["reply_action_id"]
+    task_id = generated["task_id"]
+
+    status_response = client.get(
+        f"/api/workers/{worker['id']}/wechat/message-batches/{batch_id}",
+        headers=_worker_headers(worker),
+    )
+    assert status_response.status_code == 200, status_response.text
+    status = status_response.json()["data"]
+    checkpoint = status["pre_send_fact_checkpoint"]
+    checkpoint_binding = status["pre_send_fact_checkpoint_binding"]
+    assert checkpoint["checkpoint_revision"] == 5
+    assert checkpoint["conversation_id"] == binding["conversation_id"]
+    assert checkpoint["batch_id"] == batch_id
+    assert checkpoint["tail_complete"] is True
+    assert checkpoint["baseline_kind"] == "message_tail"
+    assert checkpoint["authoritative_frame_source"] == "final_read"
+    assert checkpoint["committed_tail"][-1]["message_type"] == "text"
+    assert checkpoint["committed_tail"][-1]["worker_stable_id"]
+    assert checkpoint_binding == {
+        "conversation_id": binding["conversation_id"],
+        "batch_id": batch_id,
+        "reply_action_id": action_id,
+        "checkpoint_digest": c3_service._canonical_sha256(checkpoint),
+    }
+
+    with SessionLocal() as db:
+        batch = db.get(MessageBatch, batch_id)
+        assert batch.ai_request_snapshot["pre_send_fact_checkpoint"] == checkpoint
+
+    claimed_task = client.post(
+        f"/api/tasks/{task_id}/claim",
+        json={
+            "worker_id": worker["id"],
+            "current_step": "chat_reply_claimed",
+            "claim_source": "c2_conversation_flow",
+            "conversation_id": binding["conversation_id"],
+        },
+        headers=_worker_headers(worker),
+    )
+    assert claimed_task.status_code == 200, claimed_task.text
+    claim_send = client.post(
+        f"/api/reply-actions/{action_id}/claim-send",
+        json={"task_id": task_id, "worker_id": worker["id"]},
+        headers=_task_lease_headers(worker, claimed_task),
+    )
+    assert claim_send.status_code == 200, claim_send.text
+    claim_data = claim_send.json()["data"]
+    assert claim_data["pre_send_fact_checkpoint"] == checkpoint
+    assert claim_data["pre_send_fact_checkpoint_binding"] == checkpoint_binding
+
+
+def test_pure_text_initial_read_freezes_the_authoritative_visible_tail():
+    worker, binding = _setup_bound_conversation()
+    event_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-checkpoint-initial-read-001",
+        "想看10万左右的SUV",
+        authoritative_frame_source="initial_read",
+    )
+
+    generated = _generate(
+        _collect(binding["conversation_id"], event_id)["batch_id"]
+    )
+    status = client.get(
+        (
+            f"/api/workers/{worker['id']}/wechat/message-batches/"
+            f"{generated['batch']['id']}"
+        ),
+        headers=_worker_headers(worker),
+    ).json()["data"]
+    checkpoint = status["pre_send_fact_checkpoint"]
+
+    assert checkpoint["tail_complete"] is True
+    assert checkpoint["baseline_kind"] == "message_tail"
+    assert checkpoint["authoritative_frame_source"] == "initial_read"
+    assert len(checkpoint["committed_tail"]) == 1
+    assert checkpoint["committed_tail"][0]["message_type"] == "text"
+    assert worker_checkpoint_binding_error(
+        checkpoint,
+        status["pre_send_fact_checkpoint_binding"],
+        conversation_id=binding["conversation_id"],
+        batch_id=generated["batch"]["id"],
+        reply_action_id=generated["reply_action_id"],
+    ) == ""
+    comparison = worker_compare_checkpoint(
+        checkpoint,
+        [
+            {
+                "observation_id": "fresh-initial-read-text",
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "想看10万左右的SUV",
+            }
+        ],
+        before_frame_id="checkpoint:backend-initial-read",
+        after_frame_id="frame:worker-pre-send",
+        current_tail_complete=True,
+    )
+    assert comparison["comparison_result"] == "checkpoint_equal"
+
+
+def test_friend_welcome_freezes_an_explicit_complete_empty_baseline():
+    worker, binding = _setup_bound_conversation()
+    with SessionLocal() as db:
+        conversation = db.get(Conversation, binding["conversation_id"])
+        conversation.status = "ai_active"
+        created = c3_service.create_control_message_batch(
+            db,
+            conversation_id=binding["conversation_id"],
+            trigger_type="friend_welcome",
+            trigger_key="friend_welcome",
+            trace_id="trace-welcome-checkpoint",
+        )
+        db.commit()
+        generated = c3_service.generate_for_batch(
+            db,
+            batch_id=created["batch_id"],
+        )
+        db.commit()
+
+    status = client.get(
+        (
+            f"/api/workers/{worker['id']}/wechat/message-batches/"
+            f"{generated['batch']['id']}"
+        ),
+        headers=_worker_headers(worker),
+    ).json()["data"]
+    checkpoint = status["pre_send_fact_checkpoint"]
+
+    assert checkpoint == {
+        "checkpoint_revision": 5,
+        "conversation_id": binding["conversation_id"],
+        "batch_id": generated["batch"]["id"],
+        "baseline_kind": "friend_welcome_empty",
+        "authoritative_frame_source": "control_empty",
+        "committed_tail": [],
+        "tail_complete": True,
+    }
+    binding_payload = status["pre_send_fact_checkpoint_binding"]
+    assert worker_checkpoint_binding_error(
+        checkpoint,
+        binding_payload,
+        conversation_id=binding["conversation_id"],
+        batch_id=generated["batch"]["id"],
+        reply_action_id=generated["reply_action_id"],
+    ) == ""
+    unchanged = worker_compare_checkpoint(
+        checkpoint,
+        [],
+        before_frame_id="checkpoint:backend-welcome",
+        after_frame_id="frame:worker-empty",
+        current_tail_complete=True,
+        current_empty_viewport_confirmed=True,
+    )
+    superseded = worker_compare_checkpoint(
+        checkpoint,
+        [
+            {
+                "observation_id": "first-customer-message",
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "content_clean": "想看10万左右的SUV",
+            }
+        ],
+        before_frame_id="checkpoint:backend-welcome",
+        after_frame_id="frame:worker-first-message",
+        current_tail_complete=True,
+    )
+    assert unchanged["comparison_result"] == "checkpoint_equal"
+    assert superseded["comparison_result"] == (
+        "checkpoint_unique_prefix_with_suffix"
+    )
+
+
+@pytest.mark.parametrize(
+    "authoritative_frame_source",
+    ["initial_read", "final_read"],
+)
+def test_checkpoint_tail_uses_latest_complete_frame_not_entire_long_history(
+    authoritative_frame_source,
+):
+    def message(index: int, content: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=f"event-{index}",
+            sender_role="customer",
+            message_type="text",
+            content=content,
+            raw_payload={
+                "dedupe_basis": {
+                    "worker_stable_id": f"worker-message-{index}"
+                }
+            },
+            evidence={},
+        )
+
+    first = message(1, "已移出当前完整尾部")
+    second = message(2, "当前可见的第一条")
+    third = message(3, "当前可见的第二条")
+    third.evidence = {
+        "authoritative_frame_source": authoritative_frame_source,
+        "observation_validation_errors": [],
+        "observations": [
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "_worker_stable_id": "worker-message-2",
+            },
+            {
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "message_type": "text",
+                "_worker_stable_id": "worker-message-3",
+            },
+        ],
+    }
+
+    projected = c3_service._checkpoint_tail_from_latest_complete_frame(
+        [first, second, third]
+    )
+
+    assert [item.id for item in projected] == ["event-2", "event-3"]
+
+
+def test_checkpoint_invalid_failed_ack_is_technical_and_creates_no_handoff():
+    worker, binding = _setup_bound_conversation()
+    event_id = _ingest(
+        worker,
+        binding["conversation_id"],
+        "msg-checkpoint-invalid-001",
+        "想了解 15 万 SUV",
+    )
+    generated = _generate(
+        _collect(binding["conversation_id"], event_id)["batch_id"]
+    )
+    task_id = generated["task_id"]
+    action_id = generated["reply_action_id"]
+
+    claimed_task = client.post(
+        f"/api/tasks/{task_id}/claim",
+        json={
+            "worker_id": worker["id"],
+            "current_step": "chat_reply_claimed",
+            "claim_source": "c2_conversation_flow",
+            "conversation_id": binding["conversation_id"],
+        },
+        headers=_worker_headers(worker),
+    )
+    assert claimed_task.status_code == 200, claimed_task.text
+    claim_send = client.post(
+        f"/api/reply-actions/{action_id}/claim-send",
+        json={"task_id": task_id, "worker_id": worker["id"]},
+        headers=_task_lease_headers(worker, claimed_task),
+    )
+    assert claim_send.status_code == 200, claim_send.text
+    send_data = claim_send.json()["data"]
+
+    ack = client.post(
+        f"/api/reply-actions/{action_id}/sent-ack",
+        json={
+            "send_token": send_data["send_token"],
+            "task_id": task_id,
+            "worker_id": worker["id"],
+            "client_instance_id": "client-c3",
+            "send_result": "failed",
+            "action_phase": "not_attempted",
+            "reply_text_hash": send_data["reply_text_hash"],
+            "error_code": "C2_PRE_SEND_FACT_CHECKPOINT_INVALID",
+            "remark": "checkpoint binding mismatch; zero wechat operation",
+        },
+        headers=_worker_headers(worker),
+    )
+    assert ack.status_code == 200, ack.text
+    assert ack.json()["data"]["task"]["status"] == "failed"
+    with SessionLocal() as db:
+        assert (
+            db.query(HandoffEvent)
+            .filter(HandoffEvent.batch_id == generated["batch"]["id"])
+            .count()
+            == 0
+        )
 
 
 def test_new_customer_message_during_sending_keeps_original_ack_valid():

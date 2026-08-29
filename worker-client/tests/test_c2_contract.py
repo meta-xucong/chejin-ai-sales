@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import ast
+from contextlib import redirect_stdout
+import io
 import inspect
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,11 +22,14 @@ from chejin_worker_client.c2_contract import (
     formal_image_failure_code,
     image_contract,
     observation_role_is_trusted,
+    sidecar_contract_error,
     temporary_capability_gate_codes,
+    validate_sequence_alignment_evidence,
     validate_slot_ledger_states,
 )
 from chejin_worker_client.config import ClientConfig
 from chejin_worker_client.api import ApiError
+from chejin_worker_client import message_viewport_projection as worker_projection
 from chejin_worker_client.transaction_outcomes import (
     FlowOutcomeAccumulator,
     classify_action_result,
@@ -46,6 +53,425 @@ from chejin_worker_client.wechat_c2 import (
 
 
 class C2ContractTests(unittest.TestCase):
+    def test_sequence_alignment_rejects_uat_shallow_business_continuity_shape(self):
+        """The 0.9.45 UAT payload reached HTTP with 21 nested errors."""
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "C2_SEQUENCE_ALIGNMENT_EVIDENCE_INVALID",
+        ):
+            validate_sequence_alignment_evidence(
+                {
+                    "pre_sequence_source": (
+                        "worker_business_viewport_continuity"
+                    ),
+                    "pre_frame_id": "",
+                    "post_frame_id": "",
+                    "alignment_status": "unique",
+                    "candidate_alignment_count": 1,
+                    "matched_pairs": [
+                        {"old_index": 0, "new_index": 0},
+                        {"old_index": 1, "new_index": 1},
+                        {"old_index": 2, "new_index": 2},
+                    ],
+                    "old_tail_fully_consumed": True,
+                    "new_suffix_observation_ids": [],
+                }
+            )
+
+    def test_sequence_alignment_validates_every_text_voice_image_pair(self):
+        evidence = validate_sequence_alignment_evidence(
+            {
+                "pre_sequence_source": "action_frame",
+                "pre_frame_id": "frame:mixed-before",
+                "post_frame_id": "frame:mixed-after",
+                "alignment_status": "unique",
+                "candidate_alignment_count": 1,
+                "matched_pairs": [
+                    {
+                        "identity_state": "committed",
+                        "worker_stable_id": "worker-message-1",
+                        "pre_observation_id": "text-before",
+                        "post_observation_id": "text-after",
+                        "pre_index": 0,
+                        "post_index": 0,
+                        "match_basis": "worker_business_viewport_continuity",
+                    },
+                    {
+                        "identity_state": "selected_action",
+                        "worker_stable_id": "worker-message-2",
+                        "pre_observation_id": "voice-before",
+                        "post_observation_id": "voice-after",
+                        "pre_index": 1,
+                        "post_index": 1,
+                        "match_basis": "confirmed_action",
+                    },
+                    {
+                        "identity_state": "committed",
+                        "worker_stable_id": "worker-message-3",
+                        "pre_observation_id": "image-before",
+                        "post_observation_id": "image-after",
+                        "pre_index": 2,
+                        "post_index": 2,
+                        "match_basis": "prior_confirmed_action",
+                    },
+                ],
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_ids": ["text-new-tail"],
+            }
+        )
+
+        self.assertEqual(len(evidence["matched_pairs"]), 3)
+        broken = json.loads(json.dumps(evidence))
+        del broken["matched_pairs"][1]["post_observation_id"]
+        with self.assertRaisesRegex(
+            ValueError,
+            "C2_SEQUENCE_ALIGNMENT_PAIR_INVALID",
+        ):
+            validate_sequence_alignment_evidence(broken)
+
+    def test_worker_projection_surface_exposes_business_rules_only(self):
+        self.assertTrue(
+            callable(worker_projection.normalized_business_message_sequence)
+        )
+        self.assertFalse(
+            hasattr(worker_projection, "normalized_message_viewport_sequence")
+        )
+
+    def _real_legacy_sidecar_identity_fixture(self):
+        omniauto_root = Path(__file__).resolve().parents[1] / "omniauto-rpa"
+        if str(omniauto_root) not in sys.path:
+            sys.path.insert(0, str(omniauto_root))
+
+        from apps.wechat_ai_customer_service.adapters import (  # noqa: PLC0415
+            wechat_win32_ocr_sidecar as sidecar,
+        )
+        from apps.wechat_ai_customer_service.wechat_message_envelope import (  # noqa: PLC0415
+            apply_message_envelope_to_record,
+            build_message_envelope,
+        )
+
+        record = {
+            "id": "win32_ocr:real-envelope-text",
+            "type": "text",
+            "sender_role": "customer",
+            "content": "测试消息",
+            "source_adapter": "win32_ocr",
+            "bubble_rect": {
+                "left": 100,
+                "top": 100,
+                "right": 240,
+                "bottom": 145,
+            },
+        }
+        envelope = build_message_envelope(
+            record,
+            source_adapter="win32_ocr",
+            conversation={
+                "target_name": "CJTEST01",
+                "conversation_type": "private",
+            },
+            ocr_items=[],
+            bubble_rect=record["bubble_rect"],
+        )
+        legacy_message = apply_message_envelope_to_record(record, envelope)
+        observations = sidecar.build_message_observations_v3(
+            [legacy_message]
+        )
+        raw_payload = {
+            "ok": True,
+            "observation_schema_version": (
+                sidecar.C2_OBSERVATION_SCHEMA_VERSION
+            ),
+            "messages": [legacy_message],
+            "observations": observations,
+            "frame_action_binding": {
+                "reserved_worker_stable_id": "worker-message-1",
+            },
+        }
+        return sidecar, legacy_message, raw_payload
+
+    def _assert_public_sidecar_identity_payload(self, payload):
+        self.assertNotIn("source_message_key", payload["messages"][0])
+        self.assertNotIn(
+            "source_message_key",
+            payload["messages"][0]["message_envelope"],
+        )
+        self.assertEqual(
+            payload["frame_action_binding"]["reserved_worker_stable_id"],
+            "worker-message-1",
+        )
+        self.assertEqual(sidecar_contract_error(payload), "")
+
+    def test_media_reservation_lifecycle_is_selected_action_only(self):
+        lifecycle = c2_contract_v3()[
+            "message_identity_lifecycle_contract"
+        ]
+        self.assertEqual(
+            lifecycle["media_reservation_scope"],
+            "selected_current_action_only",
+        )
+        self.assertEqual(
+            lifecycle["unselected_media_state"],
+            (
+                "frame_local_unselected_without_action_id_reserved_id_or_"
+                "action_journal"
+            ),
+        )
+        self.assertTrue(lifecycle["bulk_media_reservation_forbidden"])
+        self.assertEqual(
+            lifecycle["media_ui_action_priority"],
+            "voice_then_image",
+        )
+        self.assertEqual(
+            lifecycle["new_voice_during_image_phase"],
+            (
+                "finish_current_image_terminal_then_return_to_voice_before_"
+                "selecting_next_image"
+            ),
+        )
+        self.assertEqual(
+            lifecycle["final_ingest_order"],
+            (
+                "authoritative_final_frame_screen_order_independent_of_"
+                "media_ui_action_order"
+            ),
+        )
+
+    def test_sidecar_cannot_return_worker_owned_message_identity(self):
+        base_observation = {
+            "schema_version": 3,
+            "observation_id": "win32_ocr:voice-1",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "source_message": {
+                "id": "win32_ocr:voice-1",
+                "source_adapter": "win32_ocr",
+                "native_source_message_id": "",
+            },
+        }
+        base_payload = {
+            "observation_schema_version": 3,
+            "observations": [base_observation],
+        }
+        self.assertEqual(sidecar_contract_error(base_payload), "")
+
+        for field in c2_contract_v3()[
+            "frame_action_binding_contract"
+        ]["sidecar_must_not_return"]:
+            with self.subTest(field=field, location="observation"):
+                payload = {
+                    **base_payload,
+                    "observations": [
+                        {**base_observation, field: "forbidden"}
+                    ],
+                }
+                self.assertEqual(
+                    sidecar_contract_error(payload),
+                    "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+                )
+            with self.subTest(field=field, location="source_message"):
+                payload = {
+                    **base_payload,
+                    "observations": [
+                        {
+                            **base_observation,
+                            "source_message": {
+                                **base_observation["source_message"],
+                                field: "forbidden",
+                            },
+                        }
+                    ],
+                }
+                self.assertEqual(
+                    sidecar_contract_error(payload),
+                    "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+                )
+            with self.subTest(field=field, location="selected_action"):
+                payload = {
+                    **base_payload,
+                    "selected_voice_observation": {
+                        "observation_id": "win32_ocr:voice-1",
+                        field: "forbidden",
+                    },
+                }
+                self.assertEqual(
+                    sidecar_contract_error(payload),
+                    "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+                )
+            with self.subTest(field=field, location="legacy_messages"):
+                payload = {
+                    **base_payload,
+                    "messages": [
+                        {
+                            "id": "legacy-message-1",
+                            "message_envelope": {field: "forbidden"},
+                        }
+                    ],
+                }
+                self.assertEqual(
+                    sidecar_contract_error(payload),
+                    "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+                )
+
+        allowed_action_evidence = {
+            **base_observation,
+            "frame_action_binding": {
+                "reserved_worker_stable_id": "worker-message-1",
+                "selected_action_token": "token-1",
+            },
+        }
+        self.assertEqual(
+            sidecar_contract_error(
+                {**base_payload, "observations": [allowed_action_evidence]}
+            ),
+            "",
+        )
+
+    def test_real_legacy_message_envelope_is_sanitized_before_worker_contract(self):
+        sidecar, legacy_message, raw_payload = (
+            self._real_legacy_sidecar_identity_fixture()
+        )
+
+        self.assertIn("source_message_key", legacy_message)
+        self.assertIn(
+            "source_message_key",
+            legacy_message["message_envelope"],
+        )
+        self.assertEqual(
+            sidecar_contract_error(raw_payload),
+            "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+        )
+
+        with patch.object(sidecar, "run_action", return_value=raw_payload):
+            public_payload = sidecar.run_sidecar_cli(["messages"])
+
+        self._assert_public_sidecar_identity_payload(public_payload)
+
+    def test_worker_rejects_duplicate_sidecar_observation_id(self):
+        observation = {
+            "schema_version": 3,
+            "observation_id": "voice-duplicate-id",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "anchor_aliases": ["voice-structural:duplicate-id"],
+        }
+        self.assertEqual(
+            sidecar_contract_error(
+                {
+                    "observation_schema_version": 3,
+                    "observations": [observation, dict(observation)],
+                }
+            ),
+            "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+        )
+
+    def test_worker_rejects_duplicate_explicit_stable_voice_anchor(self):
+        common = {
+            "schema_version": 3,
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_anchor_structural_key": "voice-structural:shared",
+        }
+        self.assertEqual(
+            sidecar_contract_error(
+                {
+                    "observation_schema_version": 3,
+                    "observations": [
+                        {
+                            **common,
+                            "observation_id": "voice-upper",
+                            "voice_anchor_stable_key": "voice-stable:duplicate",
+                        },
+                        {
+                            **common,
+                            "observation_id": "voice-lower",
+                            "source_message": {
+                                "voice_anchor_stable_key": (
+                                    "voice-stable:duplicate"
+                                )
+                            },
+                        },
+                    ],
+                }
+            ),
+            "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+        )
+
+    def test_daemon_entry_sanitizes_legacy_message_identity(self):
+        sidecar, _, raw_payload = self._real_legacy_sidecar_identity_fixture()
+        daemon_input = io.StringIO(
+            '{"action":"messages"}\n{"action":"exit"}\n'
+        )
+        daemon_output = io.StringIO()
+
+        with (
+            patch.object(sidecar, "run_action", return_value=raw_payload),
+            patch.object(sidecar.sys, "stdin", daemon_input),
+            redirect_stdout(daemon_output),
+        ):
+            exit_code = sidecar.run_daemon_loop()
+
+        output_lines = daemon_output.getvalue().splitlines()
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(output_lines), 2)
+        self._assert_public_sidecar_identity_payload(
+            json.loads(output_lines[0])
+        )
+        self.assertEqual(
+            json.loads(output_lines[1]),
+            {"ok": True, "state": "daemon_exit"},
+        )
+
+    def test_legacy_main_entry_sanitizes_legacy_message_identity(self):
+        sidecar, _, raw_payload = self._real_legacy_sidecar_identity_fixture()
+        cli_output = io.StringIO()
+
+        with (
+            patch.object(sidecar, "run_action", return_value=raw_payload),
+            patch.object(sidecar.sys, "argv", ["sidecar", "messages"]),
+            redirect_stdout(cli_output),
+        ):
+            exit_code = sidecar.main()
+
+        self.assertEqual(exit_code, 0)
+        self._assert_public_sidecar_identity_payload(
+            json.loads(cli_output.getvalue())
+        )
+
+    def test_frozen_windows_entry_sanitizes_legacy_message_identity(self):
+        sidecar, _, raw_payload = self._real_legacy_sidecar_identity_fixture()
+        from chejin_worker_client import main as frozen_entry  # noqa: PLC0415
+
+        cli_output = io.StringIO()
+        with (
+            patch.object(sidecar, "run_action", return_value=raw_payload),
+            patch.object(
+                frozen_entry.sys,
+                "_MEIPASS",
+                tempfile.gettempdir(),
+                create=True,
+            ),
+            redirect_stdout(cli_output),
+        ):
+            exit_code = frozen_entry.run_bundled_omniauto_sidecar(
+                ["messages"]
+            )
+
+        self.assertEqual(exit_code, 0)
+        self._assert_public_sidecar_identity_payload(
+            json.loads(cli_output.getvalue())
+        )
+
     def test_performance_fast_path_flags_can_be_disabled_independently(self):
         env_names = [
             "CHEJIN_TASK_SAFE_WAKE_ENABLED",
@@ -78,7 +504,27 @@ class C2ContractTests(unittest.TestCase):
 
     def test_slot_ledger_contract_separates_fact_scope_from_delivery(self):
         schema = c2_contract_v3()["slot_ledger_state_schema"]
-        self.assertEqual(c2_contract_v3()["contract_revision"], "0.9.20")
+        self.assertEqual(c2_contract_v3()["contract_revision"], "0.9.48")
+        self.assertIn(
+            "anchor_aliases",
+            c2_contract_v3()["message_limits"][
+                "observation_transport_fields"
+            ],
+        )
+        viewport_contract = c2_contract_v3()[
+            "pre_send_message_viewport_contract"
+        ]
+        self.assertTrue(viewport_contract["raw_rgb_hash_forbidden"])
+        self.assertTrue(
+            viewport_contract["full_screen_hash_fallback_forbidden"]
+        )
+        self.assertEqual(
+            viewport_contract["maximum_full_reidentification_count"],
+            1,
+        )
+        startup_layout = c2_contract_v3()["startup_layout_calibration_contract"]
+        self.assertIn("full_calibrated_input_bounds", startup_layout["input_click_surface_rule"])
+        self.assertIn("excludes_the_bottom_toolbar", startup_layout["input_text_detection_rule"])
         performance = c2_contract_v3()["performance_fast_path_contract"]
         self.assertTrue(performance["business_semantics_unchanged"])
         self.assertEqual(
@@ -103,6 +549,50 @@ class C2ContractTests(unittest.TestCase):
         )
         self.assertIn("sidebar pixel digest", performance["locate_reuse_rule"])
         self.assertIn("0.9.10 full path", performance["fallback_rule"])
+        self.assertIn(
+            "exact persisted screenshot",
+            performance["pre_send_same_frame_full_ocr_rule"],
+        )
+        self.assertIn(
+            "decoded pixel sha256",
+            performance["pre_send_same_frame_binding_rule"],
+        )
+        self.assertIn(
+            "full-window OCR",
+            performance["sidebar_search_safety_rule"],
+        )
+        self.assertIn(
+            "controlled only by the three declared CHEJIN flags",
+            performance["formal_flag_rule"],
+        )
+        legacy_recovery = c2_contract_v3()[
+            "legacy_media_upgrade_recovery_contract"
+        ]
+        self.assertTrue(
+            legacy_recovery[
+                "applies_only_to_records_before_first_0_9_31_cutover"
+            ]
+        )
+        self.assertEqual(
+            legacy_recovery["settlement_endpoint"],
+            "POST /api/workers/{worker_id}/legacy-media-recovery/settle",
+        )
+        self.assertIn(
+            "silent_running_permanent_pull_block",
+            legacy_recovery["forbidden_behaviors"],
+        )
+        self.assertIn(
+            "backend terminal confirmation",
+            legacy_recovery["backend_confirmation_rule"],
+        )
+        self.assertIn(
+            "HTTP 4xx",
+            legacy_recovery["permanent_failure_rule"],
+        )
+        self.assertIn(
+            "manual_review_required",
+            legacy_recovery["permanent_failure_rule"],
+        )
         location_recovery = c2_contract_v3()[
             "target_location_recovery_contract"
         ]
@@ -145,15 +635,15 @@ class C2ContractTests(unittest.TestCase):
             alignment["provisional_media_identity_rule"],
         )
         self.assertIn(
-            "adjacent_action_frames",
+            "actual_result_of_the_current_single_physical_action",
             alignment["confirmed_action_continuity_rule"],
         )
         self.assertIn(
-            "stable_image_fingerprint",
+            "actual_image_bytes_sha256",
             alignment["confirmed_image_action_rule"],
         )
         self.assertIn(
-            "persisted_confirmed_receipt",
+            "persisted_complete_actual_action_receipt",
             alignment["image_identity_commit_gate"],
         )
         self.assertIn(
@@ -161,9 +651,62 @@ class C2ContractTests(unittest.TestCase):
             alignment["image_identity_consumer_gate"],
         )
         self.assertIn(
-            "idempotent_empty_message_gate",
+            "technical_failed",
             alignment["image_identity_failure_behavior"],
         )
+        self.assertIn(
+            "zero_handoff",
+            alignment["image_identity_failure_behavior"],
+        )
+        image_slot = alignment["image_flow_action_slot_contract"]
+        self.assertEqual(image_slot["owner"], "worker")
+        self.assertEqual(
+            image_slot["required_fields"],
+            [
+                "read_run_id",
+                "action_plan_revision",
+                "selected_sequence_ordinal",
+                "pre_action_business_projection_digest",
+            ],
+        )
+        self.assertFalse(image_slot["durable_message_identity"])
+        self.assertIn(
+            "full_authoritative_frame",
+            image_slot["post_action_reread_rule"],
+        )
+        self.assertIn(
+            "compare_business_viewport_continuity",
+            image_slot["continuity_rule"],
+        )
+        self.assertIn(
+            "unique_viewport_slide_with_tail_append",
+            image_slot["continuity_rule"],
+        )
+        self.assertNotIn(
+            "head_slide",
+            image_slot["forbidden_continuity_relations"],
+        )
+        self.assertIn("worker_faulted", image_slot["failure_rule"])
+        self.assertEqual(
+            c2_contract_v3()["pre_send_fact_checkpoint_contract"][
+                "checkpoint_revision"
+            ],
+            5,
+        )
+        technical_gate = c2_contract_v3()["message_identity_contract"][
+            "media_action_technical_failure_gate"
+        ]
+        self.assertEqual(
+            set(technical_gate["error_codes"]),
+            {
+                "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                "C2_VOICE_RESULT_AMBIGUOUS",
+            },
+        )
+        self.assertFalse(technical_gate["passive_reread_allowed"])
+        self.assertFalse(technical_gate["handoff_allowed"])
+        self.assertFalse(technical_gate["feishu_allowed"])
         self.assertIn(
             "without_restoring_unproven_weak_media",
             alignment["recent_ai_boundary_rule"],
@@ -187,7 +730,14 @@ class C2ContractTests(unittest.TestCase):
         )
         self.assertEqual(
             identity_contract["frame_local_action_inputs"],
-            ["physical_anchor"],
+            [
+                "physical_anchor",
+                "selected_action_token",
+                "pre_frame_id",
+                "selected_pre_observation_id",
+                "selected_target_fingerprint",
+                "candidate_group_count",
+            ],
         )
         self.assertNotIn(
             "physical_anchor",
@@ -224,9 +774,9 @@ class C2ContractTests(unittest.TestCase):
         self.assertEqual(
             voice_binding["confirmed_candidate_count"], 1
         )
-        self.assertIn(
-            "continuous_target_tracking",
+        self.assertEqual(
             voice_binding["confirmed_methods"],
+            ["actual_action_result"],
         )
         for field in (
             "voice_action_stage",
@@ -239,6 +789,7 @@ class C2ContractTests(unittest.TestCase):
             "selected_target_fingerprint",
             "tracking_frame_ids",
             "tracking_edges",
+            "action_result_receipt",
             "confirmed_action_mapping",
         ):
             self.assertIn(
@@ -246,8 +797,8 @@ class C2ContractTests(unittest.TestCase):
                 voice_binding["required_response_fields"],
             )
         self.assertIn(
-            "at_least_three_real_capture_frame_ids",
-            voice_binding["continuous_tracking_rule"],
+            "one_physical_action_count",
+            voice_binding["actual_action_result_rule"],
         )
         self.assertIn(
             "slot_ledger_states",

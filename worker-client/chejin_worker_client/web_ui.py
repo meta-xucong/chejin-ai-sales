@@ -358,7 +358,6 @@ class WorkerWebWindow(QMainWindow):
             return
         geometry = probe_payload.get("geometry")
         if not isinstance(geometry, dict):
-            self._startup_position_attempted = True
             return
         try:
             center = QPoint(
@@ -389,7 +388,6 @@ class WorkerWebWindow(QMainWindow):
             screen_bounds = None
         if screen_bounds is None:
             return
-        self._startup_position_attempted = True
         position = position_to_right_of_wechat(
             probe_payload,
             window_size=(WINDOW_WIDTH, WINDOW_HEIGHT),
@@ -399,6 +397,7 @@ class WorkerWebWindow(QMainWindow):
         if position is None:
             return
         self.move(*position)
+        self._startup_position_attempted = True
 
     def _wire_signals(self) -> None:
         self.profile_signal.connect(self.on_profile)
@@ -497,6 +496,8 @@ class WorkerWebWindow(QMainWindow):
             return "bind"
         if self.active_page in {"settings", "schedule-settings", "logs"}:
             return self.active_page
+        if self.binding.run_status == "faulted":
+            return "automation-unavailable"
         if self.connection_status == "offline":
             has_local_process = bool(
                 self.current_task
@@ -557,7 +558,13 @@ class WorkerWebWindow(QMainWindow):
         profile = self.profile
         offline = self.connection_status == "offline"
         schedule_active = self.is_accept_schedule_active()
-        receive_state = "接单中" if run_status == "running" and schedule_active else "暂停接单"
+        receive_state = (
+            "客户端故障"
+            if run_status == "faulted"
+            else "接单中"
+            if run_status == "running" and schedule_active
+            else "暂停接单"
+        )
         return {
             "workerId": self.binding.worker_id if self.binding else "",
             "workerToken": self.binding.worker_token if self.binding else "",
@@ -565,7 +572,13 @@ class WorkerWebWindow(QMainWindow):
             "schedule": dict(self.accept_schedule),
             "status": {
                 "sellerName": self._seller_name(profile),
-                "receiveState": "离线" if offline else receive_state,
+                "receiveState": (
+                    "客户端故障"
+                    if run_status == "faulted"
+                    else "离线"
+                    if offline
+                    else receive_state
+                ),
                 "connectionState": "连接异常" if offline else "连接正常",
                 "lastHeartbeat": _format_time(profile.last_heartbeat_at if profile else None),
                 "automationState": "可用" if profile and profile.rpa_component_status == "ready" else "不可用",
@@ -608,6 +621,15 @@ class WorkerWebWindow(QMainWindow):
 
     def _task_model_for_screen(self, task: Task | None, offline: bool, run_status: str) -> dict[str, str]:
         model = _task_model(task)
+        if run_status == "faulted":
+            model["statusText"] = "客户端故障"
+            model["metaText"] = (
+                "本地已停止领取新任务；后端故障状态未同步时会自动重试，"
+                "但不会降级显示为普通暂停。"
+                if self.runner.run_status_sync_error
+                else "客户端发生技术故障，已停止领取新任务。"
+            )
+            return model
         if self.runner.run_status_sync_error and run_status == "paused":
             model["statusText"] = "暂停接单 · 同步失败"
             model["metaText"] = (
@@ -822,6 +844,10 @@ class WorkerWebWindow(QMainWindow):
 
     def set_accepting(self, accepting: bool) -> None:
         if not self.binding:
+            return
+        if accepting and self.binding.run_status == "faulted":
+            self.notice = "客户端处于故障状态，本次运行禁止继续接单。"
+            self._publish()
             return
         next_status = "running" if accepting else "paused"
         self.runner.set_run_status(next_status)

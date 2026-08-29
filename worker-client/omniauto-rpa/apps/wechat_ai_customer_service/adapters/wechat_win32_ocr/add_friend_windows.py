@@ -34,12 +34,8 @@ from apps.wechat_ai_customer_service.adapters.add_friend_diagnostics import (
 )
 from apps.wechat_ai_customer_service.adapters.add_friend_flow_events import add_friend_entry_click_events_from_payload
 from apps.wechat_ai_customer_service.adapters.add_friend_layout import (
-    find_sidebar_search_anchor_item as layout_find_anchor,
-    plus_entry_safe_bounds,
     plus_entry_target as layout_plus_entry_target,
     semantic_invite_form_targets,
-    windows_1080p_reference_plus_point,
-    windows_plus_point,
 )
 from apps.wechat_ai_customer_service.adapters.add_friend_locator import (
     LOCATOR_RESULT_FIELDS,
@@ -61,8 +57,11 @@ from apps.wechat_ai_customer_service.adapters.add_friend_payloads import (
 from apps.wechat_ai_customer_service.adapters.add_friend_pacing import pacing_metadata, pacing_range
 from apps.wechat_ai_customer_service.adapters.add_friend_result_mapping import (
     ERROR_ACCOUNT_RESTRICTED,
+    ERROR_ADD_CONTACT_ENTRY_NOT_FOUND,
+    ERROR_INVITE_CONFIRM_CLICK_FAILED,
     ERROR_INVITE_FIELD_VERIFICATION_FAILED,
     ERROR_PHONE_NOT_FOUND,
+    ERROR_PLUS_ENTRY_NOT_FOUND,
     ERROR_WECHAT_WINDOW_NOT_READY,
     RESULT_ALREADY_FRIEND,
     RESULT_INVITE_SENT,
@@ -76,15 +75,12 @@ from apps.wechat_ai_customer_service.adapters.add_friend_routes import (
 from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr.env_config import env_flag
 from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr.geometry import (
     bounded_int,
-    chat_header_cutoff_y,
     clamp_point_to_bounds,
-    input_text_region_bounds,
     point_in_bounds,
-    search_box_point_for_geometry,
-    session_split_x,
 )
 from apps.wechat_ai_customer_service.adapters.add_friend_layout import invite_form_field_verification
 from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import device_profile as win32_ocr_device_profile
+from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout as win32_ocr_window_layout
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
@@ -143,6 +139,117 @@ WECHAT_LOGIN_OR_SECURITY_BLOCK_TOKENS = (
 )
 
 
+def _layout_bounds(layout_snapshot: dict[str, Any] | None, name: str) -> list[int]:
+    if not isinstance(layout_snapshot, dict):
+        return []
+    value = layout_snapshot.get(name)
+    if not (isinstance(value, list) and len(value) == 4):
+        return []
+    bounds = [int(value[0]), int(value[1]), int(value[2]), int(value[3])]
+    if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+        return []
+    return bounds
+
+
+def _layout_for_image(image: Image.Image | None) -> dict[str, Any] | None:
+    if image is None:
+        return None
+    getter = getattr(_ops(), "layout_snapshot_for_image", None)
+    if not callable(getter):
+        return None
+    value = getter(image)
+    return value if isinstance(value, dict) else None
+
+
+def _reusable_frame_seed(
+    hwnd: int,
+    screenshot: Image.Image,
+    screenshot_path: str,
+    ocr_items: list[dict[str, Any]],
+    *,
+    annotated_path: str = "",
+) -> dict[str, Any]:
+    """Keep one live frame private while adjacent steps consume its evidence."""
+    snapshot = _layout_for_image(screenshot) or {}
+    return {
+        "hwnd": int(hwnd or 0),
+        "screenshot": screenshot,
+        "screenshot_path": str(screenshot_path or ""),
+        "annotated_path": str(annotated_path or ""),
+        "ocr_items": list(ocr_items or []),
+        "layout_snapshot": snapshot,
+        "layout_snapshot_id": str(snapshot.get("layout_snapshot_id") or ""),
+        "frame_id": str(snapshot.get("frame_id") or ""),
+    }
+
+
+def _valid_reusable_frame_seed(
+    hwnd: int,
+    seed: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Accept a seed only while HWND, frame and current layout identity agree."""
+    if not isinstance(seed, dict) or seed.get("screenshot") is None:
+        return None
+    if int(seed.get("hwnd") or 0) != int(hwnd or 0):
+        return None
+    snapshot = seed.get("layout_snapshot")
+    if not isinstance(snapshot, dict):
+        return None
+    snapshot_id = str(snapshot.get("layout_snapshot_id") or "")
+    frame_id = str(snapshot.get("frame_id") or "")
+    if (
+        not snapshot_id
+        or not frame_id
+        or snapshot_id != str(seed.get("layout_snapshot_id") or "")
+        or frame_id != str(seed.get("frame_id") or "")
+        or bool(snapshot.get("invalidated"))
+        or not bool(snapshot.get("valid"))
+    ):
+        return None
+    metadata = _ops().layout_snapshot_metadata(hwnd)
+    current = metadata.get("snapshot") if isinstance(metadata, dict) else None
+    if not isinstance(current, dict):
+        return None
+    if (
+        str(current.get("layout_snapshot_id") or "") != snapshot_id
+        or str(current.get("frame_id") or "") != frame_id
+        or bool(current.get("invalidated"))
+        or not bool(current.get("valid"))
+    ):
+        return None
+    return seed
+
+
+def add_friend_action_surface_bounds(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
+) -> list[int]:
+    """Return the current window's proven action surface, never a ratio fallback."""
+    width, height = image_size
+    if width <= 0 or height <= 0 or not isinstance(layout_snapshot, dict):
+        return []
+    if not bool(layout_snapshot.get("executable")):
+        return []
+    surface = _layout_bounds(layout_snapshot, "surface_bounds")
+    if surface:
+        return surface
+    regions = [
+        _layout_bounds(layout_snapshot, "chat_header_bounds"),
+        _layout_bounds(layout_snapshot, "message_viewport_bounds"),
+        _layout_bounds(layout_snapshot, "input_bounds"),
+    ]
+    regions = [bounds for bounds in regions if bounds]
+    if not regions:
+        return []
+    return [
+        max(0, min(bounds[0] for bounds in regions)),
+        max(0, min(bounds[1] for bounds in regions)),
+        min(width, max(bounds[2] for bounds in regions)),
+        min(height, max(bounds[3] for bounds in regions)),
+    ]
+
+
 def add_friend_ocr_compact(text: Any) -> str:
     return mapped_compact_ocr_text(text)
 
@@ -157,18 +264,22 @@ def add_friend_blocking_prompt_region(
     *,
     geometry: dict[str, Any] | None = None,
     image_size: tuple[int, int] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     width = int((image_size or (0, 0))[0] or (geometry or {}).get("width") or 0)
     height = int((image_size or (0, 0))[1] or (geometry or {}).get("height") or 0)
     if width <= 0 or height <= 0:
         return {"region": "unknown", "sidebar_noise": False, "width": width, "height": height}
     center_x, center_y = add_friend_item_center(item)
-    split_x = session_split_x(width)
-    nav_right = max(64, min(92, int(width * 0.075)))
-    search_bottom = max(112, min(148, int(height * 0.16)))
-    sidebar_noise = nav_right < center_x < split_x and center_y > search_bottom
+    session_list = _layout_bounds(layout_snapshot, "session_list_bounds")
+    sidebar_noise = bool(session_list and point_in_bounds(center_x, center_y, session_list))
     return {
-        "region": "sidebar_session_list" if sidebar_noise else add_friend_region_for_point(center_x, center_y, (width, height)),
+        "region": "sidebar_session_list" if sidebar_noise else add_friend_region_for_point(
+            center_x,
+            center_y,
+            (width, height),
+            layout_snapshot=layout_snapshot,
+        ),
         "sidebar_noise": sidebar_noise,
         "width": width,
         "height": height,
@@ -179,6 +290,7 @@ def add_friend_login_or_security_block(
     *,
     geometry: dict[str, Any] | None = None,
     image_size: tuple[int, int] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     text = add_friend_surface_text(ocr_items)
     matched_items: list[dict[str, Any]] = []
@@ -189,7 +301,12 @@ def add_friend_login_or_security_block(
         item_tokens = [token for token in WECHAT_LOGIN_OR_SECURITY_BLOCK_TOKENS if add_friend_text_has_any(item_text, (token,))]
         if not item_tokens:
             continue
-        region = add_friend_blocking_prompt_region(item, geometry=geometry, image_size=image_size)
+        region = add_friend_blocking_prompt_region(
+            item,
+            geometry=geometry,
+            image_size=image_size,
+            layout_snapshot=layout_snapshot,
+        )
         matched_items.append({"text": item_text, "tokens": item_tokens, "region": region})
     matched = sorted({token for item in matched_items for token in item.get("tokens", [])})
     if not matched:
@@ -244,80 +361,57 @@ def add_friend_login_or_security_block(
 def add_friend_item_center(item: dict[str, Any]) -> tuple[int, int]:
     return int(float(item.get("center_x") or 0)), int(float(item.get("center_y") or 0))
 
-def add_friend_zone_bounds(image_size: tuple[int, int]) -> list[dict[str, Any]]:
-    width, height = image_size
-    split_x = session_split_x(width)
-    nav_right = max(64, min(92, int(width * 0.075)))
-    search_bottom = max(112, min(148, int(height * 0.16)))
-    header_bottom = chat_header_cutoff_y(height) + max(32, int(height * 0.045))
-    input_left, input_top, input_right, input_bottom = input_text_region_bounds({"width": width, "height": height})
-    main_bottom = max(header_bottom + 40, min(height, input_top))
+def add_friend_zone_bounds(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    del image_size
+    names = (
+        ("left_nav_bounds", "left_nav", "#2563eb"),
+        ("sidebar_header_bounds", "sidebar_header", "#059669"),
+        ("session_list_bounds", "session_list", "#ca8a04"),
+        ("chat_header_bounds", "chat_header", "#7c3aed"),
+        ("message_viewport_bounds", "message_viewport", "#dc2626"),
+        ("input_bounds", "input_area", "#0891b2"),
+        ("surface_bounds", "action_surface", "#7c3aed"),
+    )
     return [
-        {"name": "left_nav", "label": "left_nav", "bounds": [0, 0, nav_right, height], "color": "#2563eb"},
-        {"name": "sidebar_search", "label": "sidebar_search", "bounds": [nav_right, 0, split_x, search_bottom], "color": "#059669"},
-        {"name": "session_list", "label": "session_list", "bounds": [nav_right, search_bottom, split_x, height], "color": "#ca8a04"},
-        {"name": "main_header", "label": "main_header", "bounds": [split_x, 0, width, header_bottom], "color": "#7c3aed"},
-        {"name": "main_content", "label": "main_content", "bounds": [split_x, header_bottom, width, main_bottom], "color": "#dc2626"},
-        {"name": "input_area", "label": "input_area", "bounds": [input_left, input_top, input_right, input_bottom], "color": "#0891b2"},
+        {"name": label, "label": label, "bounds": bounds, "color": color}
+        for key, label, color in names
+        if (bounds := _layout_bounds(layout_snapshot, key))
     ]
 
-def add_friend_region_for_point(x: int, y: int, image_size: tuple[int, int]) -> str:
-    width, height = image_size
-    split_x = session_split_x(width)
-    nav_right = max(64, min(92, int(width * 0.075)))
-    search_bottom = max(112, min(148, int(height * 0.16)))
-    header_bottom = chat_header_cutoff_y(height) + max(32, int(height * 0.045))
-    input_left, input_top, input_right, input_bottom = input_text_region_bounds({"width": width, "height": height})
-    if point_in_bounds(x, y, [input_left, input_top, input_right, input_bottom]):
-        return "input_area"
-    if x <= nav_right:
-        return "left_nav"
-    if x < split_x:
-        if y <= search_bottom:
-            return "sidebar_search"
-        return "session_list"
-    if y <= header_bottom:
-        return "main_header"
-    if y >= input_top:
-        return "right_bottom"
-    return "main_content"
+def add_friend_region_for_point(
+    x: int,
+    y: int,
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> str:
+    del image_size
+    for key, label in (
+        ("input_bounds", "input_area"),
+        ("left_nav_bounds", "left_nav"),
+        ("sidebar_header_bounds", "sidebar_header"),
+        ("session_list_bounds", "session_list"),
+        ("chat_header_bounds", "chat_header"),
+        ("message_viewport_bounds", "message_viewport"),
+        ("surface_bounds", "action_surface"),
+    ):
+        bounds = _layout_bounds(layout_snapshot, key)
+        if bounds and point_in_bounds(x, y, bounds):
+            return label
+    return "unresolved"
 
-def add_friend_region_for_item(item: dict[str, Any], image_size: tuple[int, int]) -> str:
+def add_friend_region_for_item(
+    item: dict[str, Any],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> str:
     center_x, center_y = add_friend_item_center(item)
-    return add_friend_region_for_point(center_x, center_y, image_size)
-
-def add_friend_windows_1080p_reference_plus_button_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    """Windows 1920x1080-oriented plus-entry reference kept from the incoming PR.
-
-    On Windows WeChat this can land in the right conversation pane because the
-    sidebar split and search-row layout differ. Keep it for comparison only.
-    """
-    return windows_1080p_reference_plus_point(
-        geometry,
-        split_x_fn=session_split_x,
-        search_box_point_fn=search_box_point_for_geometry,
-    )
-
-def add_friend_windows_plus_button_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    """Windows WeChat plus-entry point beside the sidebar search box."""
-    return windows_plus_point(
-        geometry,
-        split_x_fn=session_split_x,
-        search_box_point_fn=search_box_point_for_geometry,
-    )
-
-def add_friend_plus_button_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    return add_friend_windows_plus_button_point_for_geometry(geometry)
-
-def add_friend_plus_entry_safe_bounds(image_size: tuple[int, int]) -> list[int]:
-    from apps.wechat_ai_customer_service.adapters.add_friend_layout import plus_entry_safe_bounds
-
-    return plus_entry_safe_bounds(image_size, split_x_fn=session_split_x)
-
-def find_sidebar_search_anchor_item(ocr_items: list[dict[str, Any]], image_size: tuple[int, int]) -> dict[str, Any] | None:
-    from apps.wechat_ai_customer_service.adapters.add_friend_layout import find_sidebar_search_anchor_item as layout_find_anchor
-
-    return layout_find_anchor(ocr_items, image_size, split_x_fn=session_split_x)
+    return add_friend_region_for_point(center_x, center_y, image_size, layout_snapshot=layout_snapshot)
 
 def add_friend_plus_entry_target(
     geometry: dict[str, Any],
@@ -326,17 +420,134 @@ def add_friend_plus_entry_target(
     *,
     screenshot: Any | None = None,
     route_kind: str = "windows",
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return layout_plus_entry_target(
+    dynamic_bounds = None
+    snapshot_id = ""
+    snapshot_executable = False
+    if isinstance(layout_snapshot, dict):
+        snapshot_id = str(layout_snapshot.get("layout_snapshot_id") or "")
+        snapshot_executable = bool(layout_snapshot.get("executable") and snapshot_id)
+        candidate_bounds = layout_snapshot.get("sidebar_header_bounds")
+        if snapshot_executable and isinstance(candidate_bounds, list) and len(candidate_bounds) >= 4:
+            dynamic_bounds = [int(value) for value in candidate_bounds[:4]]
+    selected_search_anchors = [
+        anchor
+        for anchor in ((layout_snapshot or {}).get("anchors") or [])
+        if isinstance(anchor, dict)
+        and str(anchor.get("name") or "") == "sidebar_search_anchor"
+        and isinstance(anchor.get("bounds"), list)
+        and len(anchor.get("bounds") or []) >= 4
+    ]
+    search_anchor_bounds = (
+        [int(value) for value in selected_search_anchors[0]["bounds"][:4]]
+        if len(selected_search_anchors) == 1
+        else None
+    )
+    target = layout_plus_entry_target(
         geometry,
         image_size,
-        ocr_items or [],
         screenshot=screenshot,
         route_kind=route_kind,
-        split_x_fn=session_split_x,
-        search_box_point_fn=search_box_point_for_geometry,
-        region_for_point_fn=add_friend_region_for_point,
+        dynamic_sidebar_header_bounds=dynamic_bounds,
+        search_anchor_bounds=search_anchor_bounds,
     )
+    mapped_reference: dict[str, Any] = {}
+    try:
+        mapped_reference = win32_ocr_window_layout.map_reference_region_point(
+            layout_snapshot or {},
+            "plus_entry",
+        )
+    except win32_ocr_window_layout.LayoutSnapshotError:
+        mapped_reference = {}
+    if mapped_reference and search_anchor_bounds:
+        mapped_point = list(mapped_reference["image_point"])
+        mapped_bounds = list(mapped_reference["region_bounds"])
+        search_top = int(search_anchor_bounds[1])
+        search_bottom = int(search_anchor_bounds[3])
+        mapped_point[1] = int((search_top + search_bottom) / 2)
+        mapped_bounds[1] = max(int(mapped_bounds[1]), search_top)
+        mapped_bounds[3] = min(int(mapped_bounds[3]), search_bottom)
+        target["point"] = mapped_point
+        target["x"] = int(mapped_point[0])
+        target["y"] = int(mapped_point[1])
+        target["bounds"] = mapped_bounds
+        target["click_bounds"] = mapped_bounds
+        target["strategy"] = "gray_v0_9_20_region_reference_map"
+        target["source"] = "startup_calibration_region_map"
+        target["executable"] = True
+    elif mapped_reference:
+        target["point"] = [0, 0]
+        target["x"] = 0
+        target["y"] = 0
+        target["bounds"] = list(mapped_reference["region_bounds"])
+        target["click_bounds"] = list(mapped_reference["region_bounds"])
+        target["selected_reason"] = "sidebar_search_anchor_missing"
+        target["source"] = "startup_calibration_search_anchor_missing"
+        target["executable"] = False
+    layout_bounds = {
+        name: list(layout_snapshot.get(name) or [])
+        for name in (
+            "left_nav_bounds",
+            "sidebar_bounds",
+            "sidebar_header_bounds",
+            "session_list_bounds",
+            "chat_header_bounds",
+            "message_viewport_bounds",
+            "input_bounds",
+            "surface_bounds",
+        )
+        if isinstance(layout_snapshot, dict) and isinstance(layout_snapshot.get(name), list)
+    }
+    target_metadata = dict(target.get("metadata") or {})
+    target_metadata.update(
+        {
+            "layout_snapshot_id": snapshot_id,
+            "calibration_id": str((layout_snapshot or {}).get("calibration_id") or ""),
+            "frame_id": str((layout_snapshot or {}).get("frame_id") or ""),
+            "hwnd": int((layout_snapshot or {}).get("hwnd") or 0),
+            "capture_mode": str((layout_snapshot or {}).get("capture_mode") or ""),
+            "actual_resolution": [
+                int((layout_snapshot or {}).get("image_width") or image_size[0]),
+                int((layout_snapshot or {}).get("image_height") or image_size[1]),
+            ],
+            "dpi_scale": float((layout_snapshot or {}).get("dpi_scale") or 0.0),
+            "window_rect": list((layout_snapshot or {}).get("window_rect") or []),
+            "client_rect": list((layout_snapshot or {}).get("client_rect") or []),
+            "client_screen_origin": list((layout_snapshot or {}).get("client_screen_origin") or []),
+            "capture_screen_origin": list((layout_snapshot or {}).get("capture_screen_origin") or []),
+            "dynamic_layout_bounds": layout_bounds,
+            "layout_confidence": float((layout_snapshot or {}).get("confidence") or 0.0),
+            "layout_conflicts": list((layout_snapshot or {}).get("conflicts") or []),
+            "final_click_point": list(target.get("point") or []) if bool(target.get("executable")) else [],
+            "reference_mapping": mapped_reference,
+            "plus_vertical_constraint_bounds": (
+                list(search_anchor_bounds)
+                if search_anchor_bounds
+                else None
+            ),
+            "startup_calibration": {
+                "calibration_id": str((layout_snapshot or {}).get("calibration_id") or ""),
+                "regions": {
+                    "left_nav": list((layout_snapshot or {}).get("left_nav_bounds") or []),
+                    "sidebar_search": list((layout_snapshot or {}).get("sidebar_header_bounds") or []),
+                    "session_list": list((layout_snapshot or {}).get("session_list_bounds") or []),
+                    "main_header": list((layout_snapshot or {}).get("chat_header_bounds") or []),
+                    "main_content": list((layout_snapshot or {}).get("message_viewport_bounds") or []),
+                    "toolbar": list((layout_snapshot or {}).get("toolbar_bounds") or []),
+                    "input": list((layout_snapshot or {}).get("input_bounds") or []),
+                },
+                "confidence": float((layout_snapshot or {}).get("confidence") or 0.0),
+                "conflicts": list((layout_snapshot or {}).get("conflicts") or []),
+            },
+        }
+    )
+    target["metadata"] = target_metadata
+    target["layout_snapshot_id"] = snapshot_id
+    target["executable"] = bool(target.get("executable") and snapshot_executable)
+    if not target["executable"]:
+        target_metadata["final_click_point"] = []
+    return target
 
 def normalize_point_for_add_friend_target(point: Any) -> list[int]:
     if isinstance(point, (list, tuple)) and len(point) >= 2:
@@ -629,14 +840,35 @@ def draw_add_friend_layout_calibration_annotation(
 def add_friend_popup_menu_bounds(
     image_size: tuple[int, int],
     *,
-    plus_screen_x: int,
-    plus_screen_y: int,
+    plus_image_x: int,
+    plus_image_y: int,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[int]:
-    width, height = image_size
-    left = max(0, int(plus_screen_x) - 86)
-    top = max(0, int(plus_screen_y) + 24)
-    right = min(width, int(plus_screen_x) + 132)
-    bottom = min(height, int(plus_screen_y) + 206)
+    # Preserve the 0.9.20 local popup recognizer. The only new input is the
+    # plus point found inside the current dynamic sidebar header.
+    snapshot = layout_snapshot or {}
+    if not bool(snapshot.get("executable")):
+        return []
+    surface_kind = str(snapshot.get("surface_kind") or "")
+    if surface_kind == "popup":
+        action_surface = _layout_bounds(snapshot, "surface_bounds")
+    else:
+        action_surface = _layout_bounds(snapshot, "sidebar_header_bounds")
+        if not action_surface or not point_in_bounds(
+            int(plus_image_x),
+            int(plus_image_y),
+            action_surface,
+        ):
+            return []
+    if not action_surface:
+        return []
+    width, height = [int(value or 0) for value in image_size[:2]]
+    left = max(0, int(plus_image_x) - 86)
+    top = max(0, int(plus_image_y) + 24)
+    right = min(width, int(plus_image_x) + 132)
+    bottom = min(height, int(plus_image_y) + 206)
+    if right <= left or bottom <= top:
+        return []
     return [left, top, right, bottom]
 
 def add_friend_menu_text_matches(text: str, tokens: tuple[str, ...]) -> bool:
@@ -681,18 +913,18 @@ def add_friend_expected_menu_target(
     *,
     name: str,
     label: str,
-    plus_screen_x: int,
-    plus_screen_y: int,
+    plus_image_x: int,
+    plus_image_y: int,
     y_offset: int,
     image_size: tuple[int, int],
 ) -> dict[str, Any]:
     width, height = image_size
-    target_x = bounded_int(plus_screen_x + 36, default=plus_screen_x + 36, minimum=0, maximum=max(0, width - 1))
-    target_y = bounded_int(plus_screen_y + y_offset, default=plus_screen_y + y_offset, minimum=0, maximum=max(0, height - 1))
+    target_x = bounded_int(plus_image_x + 36, default=plus_image_x + 36, minimum=0, maximum=max(0, width - 1))
+    target_y = bounded_int(plus_image_y + y_offset, default=plus_image_y + y_offset, minimum=0, maximum=max(0, height - 1))
     bounds = add_friend_expected_menu_click_bounds(
         image_size=image_size,
-        plus_screen_x=plus_screen_x,
-        plus_screen_y=plus_screen_y,
+        plus_image_x=plus_image_x,
+        plus_image_y=plus_image_y,
         y_offset=y_offset,
     )
     target = geometry_fallback_locator(
@@ -705,7 +937,7 @@ def add_friend_expected_menu_target(
         fallback_reason="ocr_menu_item_not_detected",
         risk="diagnostic_expected_popup_menu_item_center",
         source="expected_popup_geometry",
-        metadata={"image_size": [width, height], "plus_point": [plus_screen_x, plus_screen_y], "y_offset": y_offset},
+        metadata={"image_size": [width, height], "plus_point": [plus_image_x, plus_image_y], "y_offset": y_offset},
     )
     target["screen_x"] = target_x
     target["screen_y"] = target_y
@@ -732,22 +964,32 @@ def add_friend_popup_menu_item_click_bounds(item: dict[str, Any], popup_bounds: 
 def add_friend_expected_menu_click_bounds(
     *,
     image_size: tuple[int, int],
-    plus_screen_x: int,
-    plus_screen_y: int,
+    plus_image_x: int,
+    plus_image_y: int,
     y_offset: int,
 ) -> list[int]:
-    popup_bounds = add_friend_popup_menu_bounds(image_size, plus_screen_x=plus_screen_x, plus_screen_y=plus_screen_y)
+    # Diagnostic-only approximation used for annotations.  It is returned by
+    # geometry_fallback_locator (executable=False) and must never authorize a
+    # live click.
+    width, height = image_size
+    popup_bounds = [
+        max(0, int(plus_image_x) - 86),
+        max(0, int(plus_image_y) + 24),
+        min(width, int(plus_image_x) + 132),
+        min(height, int(plus_image_y) + 206),
+    ]
     left, top, right, bottom = [int(value) for value in popup_bounds[:4]]
-    center_y = bounded_int(plus_screen_y + y_offset, default=plus_screen_y + y_offset, minimum=top + 8, maximum=bottom - 8)
+    center_y = bounded_int(plus_image_y + y_offset, default=plus_image_y + y_offset, minimum=top + 8, maximum=bottom - 8)
     return [left + 10, max(top + 4, center_y - 22), right - 10, min(bottom - 4, center_y + 22)]
 
 def add_friend_menu_candidate_targets(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
     *,
-    plus_screen_x: int | None = None,
-    plus_screen_y: int | None = None,
+    plus_image_x: int | None = None,
+    plus_image_y: int | None = None,
     include_expected: bool = True,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     candidates = [
         ("add_friend_menu_entry", "Menu candidate: 添加朋友", ("添加朋友", "添加好友")),
@@ -755,11 +997,15 @@ def add_friend_menu_candidate_targets(
         ("scan_menu_entry", "Menu candidate: 扫一扫", ("扫一扫",)),
         ("new_note_menu_entry", "Menu candidate: 新建笔记", ("新建笔记",)),
     ]
-    popup_bounds = (
-        add_friend_popup_menu_bounds(image_size, plus_screen_x=int(plus_screen_x), plus_screen_y=int(plus_screen_y))
-        if plus_screen_x is not None and plus_screen_y is not None
-        else [0, 0, image_size[0], image_size[1]]
+    popup_bounds = add_friend_popup_menu_bounds(
+        image_size,
+        plus_image_x=int(plus_image_x or 0),
+        plus_image_y=int(plus_image_y or 0),
+        layout_snapshot=layout_snapshot,
     )
+    snapshot_id = str((layout_snapshot or {}).get("layout_snapshot_id") or "")
+    if not popup_bounds or not snapshot_id:
+        return []
     targets: list[dict[str, Any]] = []
     for name, label, tokens in candidates:
         item = find_add_friend_menu_item(ocr_items, tokens, image_size, popup_bounds=popup_bounds)
@@ -783,8 +1029,9 @@ def add_friend_menu_candidate_targets(
         target["raw_x"] = center_x
         target["raw_y"] = center_y
         target["item"] = add_friend_item_snapshot(item, image_size)
+        target["layout_snapshot_id"] = snapshot_id
         targets.append(target)
-    if include_expected and plus_screen_x is not None and plus_screen_y is not None:
+    if include_expected and plus_image_x is not None and plus_image_y is not None:
         existing = {str(target.get("name") or "") for target in targets}
         expected_offsets = [
             ("start_group_chat_menu_entry", "Expected popup center: 发起群聊", 60),
@@ -797,11 +1044,12 @@ def add_friend_menu_candidate_targets(
             expected = add_friend_expected_menu_target(
                 name=name,
                 label=label,
-                plus_screen_x=int(plus_screen_x),
-                plus_screen_y=int(plus_screen_y),
+                plus_image_x=int(plus_image_x),
+                plus_image_y=int(plus_image_y),
                 y_offset=y_offset,
                 image_size=image_size,
             )
+            expected["layout_snapshot_id"] = snapshot_id
             targets.append(expected)
     return targets
 
@@ -854,47 +1102,19 @@ def add_friend_target_by_name(targets: list[dict[str, Any]], name: str) -> dict[
             return target
     return None
 
-def add_friend_target_screen_point(target: dict[str, Any]) -> tuple[int, int]:
-    return int(target.get("click_screen_x", target.get("screen_x", target.get("x") or 0)) or 0), int(target.get("click_screen_y", target.get("screen_y", target.get("y") or 0)) or 0)
+def add_friend_page_search_region(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
+) -> list[int]:
+    return add_friend_action_surface_bounds(image_size, layout_snapshot=layout_snapshot)
 
-def add_click_screen_origin_to_targets(targets: list[dict[str, Any]], *, origin_x: int, origin_y: int) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for target in targets:
-        copied = dict(target)
-        copied["click_screen_x"] = int(origin_x) + int(copied.get("x") or 0)
-        copied["click_screen_y"] = int(origin_y) + int(copied.get("y") or 0)
-        bounds = copied.get("click_bounds")
-        if isinstance(bounds, list) and len(bounds) >= 4:
-            copied["click_screen_bounds"] = [
-                int(origin_x) + int(bounds[0]),
-                int(origin_y) + int(bounds[1]),
-                int(origin_x) + int(bounds[2]),
-                int(origin_y) + int(bounds[3]),
-            ]
-        result.append(copied)
-    return result
-
-def add_friend_page_search_region(image_size: tuple[int, int]) -> list[int]:
-    width, height = image_size
-    if width <= 560:
-        return [20, 54, max(21, width - 16), min(height - 16, 162)]
-    split_x = session_split_x(width)
-    left = max(split_x + 24, int(width * 0.38))
-    top = max(88, int(height * 0.10))
-    right = min(width - 24, max(left + 320, int(width * 0.86)))
-    bottom = min(height - 40, max(top + 190, int(height * 0.38)))
-    return [left, top, right, bottom]
-
-def add_friend_search_result_region(image_size: tuple[int, int]) -> list[int]:
-    width, height = image_size
-    if width <= 560:
-        return [20, 118, max(21, width - 16), max(160, height - 24)]
-    split_x = session_split_x(width)
-    left = max(split_x + 24, int(width * 0.36))
-    top = max(150, int(height * 0.18))
-    right = min(width - 24, max(left + 360, int(width * 0.90)))
-    bottom = min(height - 36, max(top + 320, int(height * 0.72)))
-    return [left, top, right, bottom]
+def add_friend_search_result_region(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
+) -> list[int]:
+    return add_friend_action_surface_bounds(image_size, layout_snapshot=layout_snapshot)
 
 def add_friend_phone_not_found_detected(ocr_items: list[dict[str, Any]]) -> dict[str, Any]:
     text = add_friend_surface_text(ocr_items)
@@ -919,7 +1139,13 @@ def add_friend_phone_not_found_detected(ocr_items: list[dict[str, Any]]) -> dict
 def add_friend_search_result_add_contact_target(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    surface_bounds = _layout_bounds(layout_snapshot, "surface_bounds")
+    snapshot_id = str((layout_snapshot or {}).get("layout_snapshot_id") or "")
+    if not surface_bounds or not snapshot_id or not bool((layout_snapshot or {}).get("executable")):
+        return None
     item = find_add_friend_action_item(
         ocr_items,
         ("添加到通讯录", "添加至通讯录", "添加通讯录", "添加朋友"),
@@ -957,37 +1183,53 @@ def add_friend_search_result_add_contact_target(
     target["raw_x"] = center_x
     target["raw_y"] = center_y
     target["item"] = add_friend_item_snapshot(item, image_size)
+    target["layout_snapshot_id"] = snapshot_id
     return target
 
 def add_friend_invite_form_targets(
     image_size: tuple[int, int],
     ocr_items: list[dict[str, Any]] | None = None,
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    return semantic_invite_form_targets(
+    surface_bounds = _layout_bounds(layout_snapshot, "surface_bounds")
+    if not surface_bounds or not bool((layout_snapshot or {}).get("executable")):
+        return {}
+    targets = semantic_invite_form_targets(
         image_size,
         ocr_items or [],
-        region_for_point_fn=add_friend_region_for_point,
+        region_for_point_fn=lambda x, y, size: add_friend_region_for_point(
+            x,
+            y,
+            size,
+            layout_snapshot=layout_snapshot,
+        ),
     )
+    snapshot_id = str((layout_snapshot or {}).get("layout_snapshot_id") or "")
+    if not snapshot_id:
+        return {}
+    for target in targets.values():
+        target["layout_snapshot_id"] = snapshot_id
+    return targets
 
 def find_add_friend_page_search_targets(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
     screenshot: Image.Image | None = None,
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    search_region = add_friend_page_search_region(image_size)
+    layout_snapshot = layout_snapshot or _layout_for_image(screenshot)
+    search_region = add_friend_page_search_region(image_size, layout_snapshot=layout_snapshot)
+    if not search_region:
+        raise RuntimeError("WECHAT_UI_LAYOUT_UNRESOLVED:add_friend_search_surface")
     input_item = find_add_friend_search_placeholder_item(ocr_items, image_size, search_region=search_region)
     search_button = find_add_friend_search_button_item(ocr_items, image_size, search_region=search_region)
     visual_button = find_add_friend_search_button_by_visual(screenshot, image_size, search_region=search_region)
-    split_x = session_split_x(image_size[0])
-    small_add_friend_window = image_size[0] <= 560
-    fallback_input_x = int(image_size[0] * 0.38) if small_add_friend_window else max(split_x + 150, int(image_size[0] * 0.53))
-    fallback_input_y = 96 if small_add_friend_window else max(118, int(image_size[1] * 0.16))
     visual_button_bounds = visual_button.get("bounds") if isinstance(visual_button, dict) else None
     visual_button_left = int(visual_button_bounds[0]) if isinstance(visual_button_bounds, list) and len(visual_button_bounds) >= 4 else None
     if input_item is not None:
         input_x, input_y = add_friend_item_center(input_item)
-        if not small_add_friend_window:
-            input_x = max(split_x + 80, input_x)
         input_left = int(float(input_item.get("left") or input_x))
         input_top = int(float(input_item.get("top") or input_y))
         input_right = int(float(input_item.get("right") or input_x))
@@ -1007,7 +1249,7 @@ def find_add_friend_page_search_targets(
         input_target = ocr_item_locator(
             name="add_friend_search_input",
             label="Add friend page search input",
-            region=add_friend_region_for_point(input_x, input_y, image_size),
+            region=add_friend_region_for_point(input_x, input_y, image_size, layout_snapshot=layout_snapshot),
             bounds=input_bounds,
             point=[input_x, input_y],
             item=input_item,
@@ -1034,7 +1276,7 @@ def find_add_friend_page_search_targets(
         input_target = geometry_fallback_locator(
             name="add_friend_search_input",
             label="Add friend page search input from visual search button anchor",
-            region=add_friend_region_for_point(input_x, input_y, image_size),
+            region=add_friend_region_for_point(input_x, input_y, image_size, layout_snapshot=layout_snapshot),
             bounds=input_bounds,
             point=[input_x, input_y],
             selected_reason="visual search button detected; input is the adjacent left field",
@@ -1051,34 +1293,7 @@ def find_add_friend_page_search_targets(
         input_target["locator"] = {field: input_target.get(field) for field in LOCATOR_RESULT_FIELDS}
         input_target["item"] = None
     else:
-        input_x, input_y = fallback_input_x, fallback_input_y
-        if small_add_friend_window:
-            input_bounds = [32, 72, max(120, min(image_size[0] - 126, 292)), 122]
-            input_x, input_y = clamp_point_to_bounds(
-                bounded_int(input_x, default=158, minimum=input_bounds[0] + 20, maximum=input_bounds[2] - 20),
-                bounded_int(input_y, default=96, minimum=input_bounds[1] + 8, maximum=input_bounds[3] - 8),
-                input_bounds,
-            )
-        else:
-            input_bounds = [
-                max(split_x + 48, input_x - 140),
-                max(search_region[1], input_y - 24),
-                min(image_size[0] - 80, input_x + 170),
-                min(search_region[3], input_y + 24),
-            ]
-        input_target = geometry_fallback_locator(
-            name="add_friend_search_input",
-            label="Add friend page search input",
-            region=add_friend_region_for_point(input_x, input_y, image_size),
-            bounds=input_bounds,
-            point=[input_x, input_y],
-            selected_reason="last-resort fixed search input point from window geometry",
-            fallback_reason="search_input_ocr_not_detected",
-            risk="HIGH_RISK_FIXED_FALLBACK: type query only after exact OCR verification",
-            source="fallback_search_input_geometry",
-            metadata={"image_size": [image_size[0], image_size[1]], "search_region": search_region},
-        )
-        input_target["item"] = None
+        raise RuntimeError("WECHAT_UI_LAYOUT_UNRESOLVED:add_friend_search_input")
     if search_button is not None:
         button_x, button_y = add_friend_item_center(search_button)
         if abs(button_x - input_x) < 80:
@@ -1096,7 +1311,7 @@ def find_add_friend_page_search_targets(
         button_target = ocr_item_locator(
             name="add_friend_search_button",
             label="Add friend page search button",
-            region=add_friend_region_for_point(button_x, button_y, image_size),
+            region=add_friend_region_for_point(button_x, button_y, image_size, layout_snapshot=layout_snapshot),
             bounds=button_bounds,
             point=[button_x, button_y],
             item=search_button,
@@ -1116,7 +1331,7 @@ def find_add_friend_page_search_targets(
         button_target = geometry_fallback_locator(
             name="add_friend_search_button",
             label="Add friend page search button visual target",
-            region=add_friend_region_for_point(button_x, button_y, image_size),
+            region=add_friend_region_for_point(button_x, button_y, image_size, layout_snapshot=layout_snapshot),
             bounds=button_bounds,
             point=[button_x, button_y],
             selected_reason="visual green search button detected",
@@ -1133,34 +1348,7 @@ def find_add_friend_page_search_targets(
         button_target["locator"] = {field: button_target.get(field) for field in LOCATOR_RESULT_FIELDS}
         button_target["item"] = None
     else:
-        if small_add_friend_window:
-            button_bounds = [max(input_target["click_bounds"][2] + 4, image_size[0] - 118), 72, max(input_target["click_bounds"][2] + 44, image_size[0] - 30), 122]
-            button_x, button_y = clamp_point_to_bounds(
-                int((button_bounds[0] + button_bounds[2]) / 2),
-                input_y,
-                button_bounds,
-            )
-        else:
-            button_x, button_y = min(image_size[0] - 38, input_x + 230), input_y
-            button_bounds = [
-                max(search_region[0], button_x - 42),
-                max(search_region[1], button_y - 24),
-                min(image_size[0] - 12, button_x + 42),
-                min(search_region[3], button_y + 24),
-            ]
-        button_target = geometry_fallback_locator(
-            name="add_friend_search_button",
-            label="Add friend page search button",
-            region=add_friend_region_for_point(button_x, button_y, image_size),
-            bounds=button_bounds,
-            point=[button_x, button_y],
-            selected_reason="last-resort fixed search button point to the right of search input",
-            fallback_reason="search_button_ocr_not_detected",
-            risk="HIGH_RISK_FIXED_FALLBACK: click only after exact query verification",
-            source="fallback_search_button_geometry",
-            metadata={"image_size": [image_size[0], image_size[1]], "search_region": search_region},
-        )
-        button_target["item"] = None
+        raise RuntimeError("WECHAT_UI_LAYOUT_UNRESOLVED:add_friend_search_button")
     return {
         "search_region": search_region,
         "input": input_target,
@@ -1272,8 +1460,13 @@ def add_friend_query_visible_in_items(query: str, ocr_items: list[dict[str, Any]
         "reason": reason,
     }
 
-def add_friend_search_input_empty_in_items(ocr_items: list[dict[str, Any]], image_size: tuple[int, int]) -> dict[str, Any]:
-    search_region = add_friend_page_search_region(image_size)
+def add_friend_search_input_empty_in_items(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    search_region = add_friend_page_search_region(image_size, layout_snapshot=layout_snapshot)
     placeholder = find_add_friend_search_placeholder_item(ocr_items, image_size, search_region=search_region)
     surface = add_friend_surface_text(ocr_items)
     digit_sequences = re.findall(r"\d{5,20}", surface)
@@ -1303,6 +1496,8 @@ def add_friend_dialog_surface_detected(ocr_items: list[dict[str, Any]]) -> dict[
 def add_friend_residual_dialog_close_target(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Return the safe close target for a proven residual add-friend dialog.
 
@@ -1311,9 +1506,19 @@ def add_friend_residual_dialog_close_target(
     deliberately ignored to avoid closing the main WeChat window.
     """
     width, height = image_size
-    if width < 240 or height < 180:
+    surface_bounds = _layout_bounds(layout_snapshot, "surface_bounds")
+    if (
+        width < 240
+        or height < 180
+        or not surface_bounds
+        or not bool((layout_snapshot or {}).get("executable"))
+        or str((layout_snapshot or {}).get("surface_kind") or "") != "popup"
+    ):
         return None
-    title_bottom = max(54, min(90, int(round(height * 0.12))))
+    surface_left, surface_top, surface_right, surface_bottom = surface_bounds
+    surface_width = surface_right - surface_left
+    surface_height = surface_bottom - surface_top
+    title_bottom = surface_top + max(54, min(90, int(round(surface_height * 0.12))))
     title_matches: list[dict[str, Any]] = []
     for item in ocr_items:
         compact = add_friend_ocr_compact(add_friend_item_text(item))
@@ -1324,21 +1529,22 @@ def add_friend_residual_dialog_close_target(
         confidence = 1.0 if confidence_value is None else float(confidence_value or 0.0)
         if confidence < 0.45:
             continue
-        if not (width * 0.20 <= center_x <= width * 0.80):
+        if not (surface_left + surface_width * 0.20 <= center_x <= surface_left + surface_width * 0.80):
             continue
-        if not (0 <= center_y <= title_bottom):
+        if not (surface_top <= center_y <= title_bottom):
             continue
         title_matches.append(item)
     if len(title_matches) != 1:
         return None
-    close_bounds = [max(0, width - 56), 6, max(1, width - 6), min(height - 1, 58)]
-    close_x = max(close_bounds[0], min(close_bounds[2], width - 27))
-    close_y = max(close_bounds[1], min(close_bounds[3], 29))
+    close_bounds = [max(surface_left, surface_right - 56), surface_top + 6, surface_right - 6, min(surface_bottom - 1, surface_top + 58)]
+    close_x = max(close_bounds[0], min(close_bounds[2], surface_right - 27))
+    close_y = max(close_bounds[1], min(close_bounds[3], surface_top + 29))
     return {
         "name": "post_confirm_add_friend_dialog_close",
         "x": close_x,
         "y": close_y,
         "click_bounds": close_bounds,
+        "layout_snapshot_id": str((layout_snapshot or {}).get("layout_snapshot_id") or ""),
         "title": add_friend_item_snapshot(title_matches[0], image_size),
         "reason": "exact_add_friend_title_in_top_title_bar",
     }
@@ -1346,6 +1552,8 @@ def add_friend_residual_dialog_close_target(
 
 def _known_add_friend_dialog_close_target(
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Return the title-bar close target for an already proven dialog HWND.
 
@@ -1358,19 +1566,28 @@ def _known_add_friend_dialog_close_target(
     """
 
     width, height = image_size
-    if width < 240 or height < 180:
+    surface_bounds = _layout_bounds(layout_snapshot, "surface_bounds")
+    if (
+        width < 240
+        or height < 180
+        or not surface_bounds
+        or not bool((layout_snapshot or {}).get("executable"))
+        or str((layout_snapshot or {}).get("surface_kind") or "") != "popup"
+    ):
         return None
+    surface_left, surface_top, surface_right, surface_bottom = surface_bounds
     close_bounds = [
-        max(0, width - 56),
-        6,
-        max(1, width - 6),
-        min(height - 1, 58),
+        max(surface_left, surface_right - 56),
+        surface_top + 6,
+        surface_right - 6,
+        min(surface_bottom - 1, surface_top + 58),
     ]
     return {
         "name": "post_confirm_add_friend_dialog_close",
-        "x": max(close_bounds[0], min(close_bounds[2], width - 27)),
-        "y": max(close_bounds[1], min(close_bounds[3], 29)),
+        "x": max(close_bounds[0], min(close_bounds[2], surface_right - 27)),
+        "y": max(close_bounds[1], min(close_bounds[3], surface_top + 29)),
         "click_bounds": close_bounds,
+        "layout_snapshot_id": str((layout_snapshot or {}).get("layout_snapshot_id") or ""),
         "reason": "previously_proven_add_friend_dialog_hwnd_still_visible",
     }
 
@@ -1391,12 +1608,15 @@ def close_proven_add_friend_dialog(
     """
 
     timings: list[dict[str, Any]] = []
+    layout_snapshot = _ops().layout_snapshot_for_image(current_shot)
     ocr_cleanup_target = add_friend_residual_dialog_close_target(
         current_items,
         current_shot.size,
+        layout_snapshot=layout_snapshot,
     )
     cleanup_target = ocr_cleanup_target or _known_add_friend_dialog_close_target(
-        current_shot.size
+        current_shot.size,
+        layout_snapshot=layout_snapshot,
     )
     cleanup: dict[str, Any] = {
         "detected": cleanup_target is not None,
@@ -1429,6 +1649,11 @@ def close_proven_add_friend_dialog(
         int(cleanup_target["y"]),
         bounds=list(cleanup_target["click_bounds"]),
         action_name=action_name,
+        expected_snapshot_id=str(
+            cleanup_target.get("layout_snapshot_id")
+            or (_ops().layout_snapshot_metadata(int(hwnd)).get('snapshot') or {}).get('layout_snapshot_id')
+            or ''
+        ),
     )
     timings.append(
         {
@@ -1485,6 +1710,7 @@ def close_proven_add_friend_dialog(
             int(hwnd),
             artifact_dir=str(output_dir),
             label=verify_label,
+            popup_window=True,
         )
         cleanup_items = _ops().run_ocr_on_screen_region(
             cleanup_shot,
@@ -1493,6 +1719,7 @@ def close_proven_add_friend_dialog(
         residual_target = add_friend_residual_dialog_close_target(
             cleanup_items,
             cleanup_shot.size,
+            layout_snapshot=_ops().layout_snapshot_for_image(cleanup_shot),
         )
         cleanup.update(
             {
@@ -1565,8 +1792,23 @@ def add_friend_failure_payload(
         "evidence": evidence or {},
     }
 
-def add_friend_main_entry_surface_evidence(ocr_items: list[dict[str, Any]], image_size: tuple[int, int]) -> dict[str, Any]:
-    search_anchor = find_sidebar_search_anchor_item(ocr_items, image_size)
+def add_friend_main_entry_surface_evidence(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    header_bounds = _layout_bounds(layout_snapshot or {}, "sidebar_header_bounds")
+    search_anchor = next(
+        (
+            item
+            for item in (ocr_items or [])
+            if "搜索" in add_friend_ocr_compact(item.get("text"))
+            and header_bounds
+            and point_in_bounds(*add_friend_item_center(item), header_bounds)
+        ),
+        None,
+    )
     if search_anchor is not None:
         return {
             "ok": True,
@@ -1606,7 +1848,11 @@ def click_add_contact_entry_from_search_result(hwnd: int, output_dir: Path, *, r
         annotated = draw_add_friend_screen_annotation(result_shot, ocr_items=result_items, targets=[], output_path=annotated_path, window_rect=None)
         payload = add_friend_phone_not_found_payload(query=query, not_found=not_found, screenshot_path=result_path, annotated_path=annotated, ocr_items=add_friend_ocr_snapshots(result_items, result_shot.size))
         return payload
-    target = add_friend_search_result_add_contact_target(result_items, result_shot.size)
+    target = add_friend_search_result_add_contact_target(
+        result_items,
+        result_shot.size,
+        layout_snapshot=_layout_for_image(result_shot),
+    )
     annotated_before_path = output_dir / 'add_friend_search_result_add_contact_before_click_annotated.png'
     annotated_before = draw_add_friend_screen_annotation(result_shot, ocr_items=result_items, targets=[target] if target else [], output_path=annotated_before_path, window_rect=None)
     if target is None:
@@ -1648,44 +1894,70 @@ def click_add_contact_entry_from_search_result(hwnd: int, output_dir: Path, *, r
     pause_seconds = _ops().add_friend_paced_pause('critical_click', reason='before_add_contact_entry_click')
     timings.append({'name': 'before_add_contact_entry_click_pause', 'seconds': round(pause_seconds, 3)})
     click_started_at = time.perf_counter()
-    click_result = _ops().human_window_image_click_in_bounds(hwnd, int(target.get('x') or 0), int(target.get('y') or 0), bounds=list(target.get('click_bounds') or []), action_name='add_contact_entry_click')
+    click_result = _ops().human_window_image_click_in_bounds(hwnd, int(target.get('x') or 0), int(target.get('y') or 0), bounds=list(target.get('click_bounds') or []), action_name='add_contact_entry_click', expected_snapshot_id=str(target.get('layout_snapshot_id') or (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''))
     timings.append({'name': 'add_contact_entry_click', 'seconds': round(time.perf_counter() - click_started_at, 3), 'result': click_result})
+    if not click_result.get('ok'):
+        return add_friend_failed_result(state='add_contact_entry_click_failed', error_code=ERROR_ADD_CONTACT_ENTRY_NOT_FOUND, current_step='searching_contact', click=click_result, timings=timings)
     pause_seconds = _ops().add_friend_paced_pause('verify', reason='after_add_contact_entry_click_before_capture')
     timings.append({'name': 'after_add_contact_entry_click_before_capture_pause', 'seconds': round(pause_seconds, 3)})
     invite_probe = _ops().wait_for_add_friend_invite_form_window(exclude_hwnds={int(hwnd or 0)}, output_dir=output_dir)
+    invite_frame_seed = invite_probe.pop('_frame_seed', None)
     invite_hwnd = int(invite_probe.get('hwnd') or 0) if invite_probe.get('ok') else 0
     evidence_hwnd = invite_hwnd or hwnd
-    after_shot, after_path = _ops().capture_wechat_window_visible_screen(evidence_hwnd, artifact_dir=str(output_dir), label='add_contact_entry_after_click_window')
-    after_items = _ops().run_ocr_on_screen_region(after_shot, [0, 0, after_shot.size[0], after_shot.size[1]])
+    reusable_invite_frame = _valid_reusable_frame_seed(evidence_hwnd, invite_frame_seed)
+    if reusable_invite_frame is None:
+        after_shot, after_path = _ops().capture_wechat_window_visible_screen(evidence_hwnd, artifact_dir=str(output_dir), label='add_contact_entry_after_click_window', popup_window=True)
+        after_items = _ops().run_ocr_on_screen_region(after_shot, [0, 0, after_shot.size[0], after_shot.size[1]])
+        invite_frame_seed = _reusable_frame_seed(
+            evidence_hwnd,
+            after_shot,
+            after_path,
+            after_items,
+        )
+    else:
+        after_shot = reusable_invite_frame['screenshot']
+        after_path = str(reusable_invite_frame.get('screenshot_path') or '')
+        after_items = list(reusable_invite_frame.get('ocr_items') or [])
     after_annotated_path = output_dir / 'add_contact_entry_after_click_window_annotated.png'
-    after_targets = list(add_friend_invite_form_targets(after_shot.size, after_items).values()) if invite_hwnd else []
+    after_targets = list(add_friend_invite_form_targets(
+        after_shot.size,
+        after_items,
+        layout_snapshot=_layout_for_image(after_shot),
+    ).values()) if invite_hwnd else []
     after_annotated = draw_add_friend_screen_annotation(after_shot, ocr_items=after_items, targets=after_targets, output_path=after_annotated_path, window_rect=None)
     if not invite_hwnd:
         return add_friend_invite_form_window_not_found_payload(phone=query, before={'screenshot_path': result_path, 'annotated_path': annotated_before, 'targets': [target], 'ocr_items': add_friend_ocr_snapshots(result_items, result_shot.size)}, click=click_result, after={'screenshot_path': after_path, 'annotated_path': after_annotated, 'ocr_items': add_friend_ocr_snapshots(after_items, after_shot.size)}, invite_form_probe=invite_probe, timings=timings)
-    invite_result = fill_add_friend_invite_form_and_confirm(invite_hwnd, output_dir, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, action_journal_path=action_journal_path, parent_dialog_hwnd=hwnd)
+    invite_result = fill_add_friend_invite_form_and_confirm(invite_hwnd, output_dir, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, action_journal_path=action_journal_path, parent_dialog_hwnd=hwnd, frame_seed=invite_frame_seed)
     invite_timings = list(invite_result.get('timings') or []) if isinstance(invite_result, dict) else []
     timings.extend(invite_timings)
     return {'ok': bool(invite_result.get('ok')), 'state': str(invite_result.get('state') or 'add_contact_entry_clicked'), 'query': query, 'task_status': str(invite_result.get('task_status') or 'running'), 'result_code': str(invite_result.get('result_code') or ''), 'error_code': str(invite_result.get('error_code') or ''), 'current_step': str(invite_result.get('current_step') or 'invite_confirm_clicked'), 'server_report_payload': invite_result.get('server_report_payload'), 'before': {'screenshot_path': result_path, 'annotated_path': annotated_before, 'targets': [target], 'ocr_items': add_friend_ocr_snapshots(result_items, result_shot.size)}, 'click': click_result, 'after': {'screenshot_path': after_path, 'annotated_path': after_annotated, 'ocr_items': add_friend_ocr_snapshots(after_items, after_shot.size), 'targets': after_targets}, 'invite_form_probe': invite_probe, 'invite_form': invite_result, 'timings': timings}
 
 
-def paste_invite_form_text(hwnd: int, target: dict[str, Any], text: str, *, action_name: str) -> dict[str, Any]:
+def paste_invite_form_text(
+    hwnd: int,
+    target: dict[str, Any],
+    text: str,
+    *,
+    action_name: str,
+    preserve_layout_snapshot: bool = False,
+) -> dict[str, Any]:
     clean = str(text or '')
     if not clean:
         return {'ok': True, 'skipped': True, 'reason': 'empty_text', 'action': make_action_result(action_id=action_name, action_type=ACTION_COMPOSITE_INPUT, status='skipped', method='click_ctrl_a_backspace_clipboard_paste', target=target, text=clean, metadata={'reason': 'empty_text'})}
     bounds = list(target.get('click_bounds') or [])
     if len(bounds) < 4:
         return {'ok': False, 'reason': 'target_missing_click_bounds', 'target': target, 'action': make_action_result(action_id=action_name, action_type=ACTION_COMPOSITE_INPUT, status='failed', method='click_ctrl_a_backspace_clipboard_paste', target=target, text=clean, error='target_missing_click_bounds')}
-    click_result = _ops().human_window_image_click_in_bounds(hwnd, int(target.get('x') or 0), int(target.get('y') or 0), bounds=bounds, action_name=f'{action_name}_click')
+    click_result = _ops().human_window_image_click_in_bounds(hwnd, int(target.get('x') or 0), int(target.get('y') or 0), bounds=bounds, action_name=f'{action_name}_click', expected_snapshot_id=str(target.get('layout_snapshot_id') or (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''), preserve_layout_snapshot=preserve_layout_snapshot)
     if not click_result.get('ok'):
         return {'ok': False, 'reason': 'field_click_failed', 'method': 'click_ctrl_a_backspace_clipboard_paste', 'text_length': len(clean), 'click': click_result, 'target': target, 'action': make_action_result(action_id=action_name, action_type=ACTION_COMPOSITE_INPUT, status='failed', method='click_ctrl_a_backspace_clipboard_paste', target=target, text=clean, error=str(click_result.get('reason') or click_result.get('error') or 'field_click_failed'), result={'click': click_result, 'aborted_before_keyboard_input': True})}
     _ops().add_friend_paced_pause('input', reason=f'after_{action_name}_click_before_select_all')
-    _ops().hotkey(win32con.VK_CONTROL, ord('A'))
+    _ops().hotkey(win32con.VK_CONTROL, ord('A'), invalidate_layout=not preserve_layout_snapshot)
     _ops().add_friend_paced_pause('input', reason=f'after_{action_name}_select_all_before_backspace')
-    _ops().key_press(win32con.VK_BACK)
+    _ops().key_press(win32con.VK_BACK, invalidate_layout=not preserve_layout_snapshot)
     _ops().add_friend_paced_pause('input', reason=f'after_{action_name}_clear_before_clipboard')
     _ops().clipboard_copy(clean)
     _ops().add_friend_paced_pause('input', reason=f'after_{action_name}_clipboard_copy_before_paste')
-    _ops().hotkey(win32con.VK_CONTROL, ord('V'))
+    _ops().hotkey(win32con.VK_CONTROL, ord('V'), invalidate_layout=not preserve_layout_snapshot)
     _ops().add_friend_paced_pause('input', reason=f'after_{action_name}_paste')
     return {'ok': bool(click_result.get('ok')), 'method': 'click_ctrl_a_backspace_clipboard_paste', 'text_length': len(clean), 'click': click_result, 'action': make_action_result(action_id=action_name, action_type=ACTION_COMPOSITE_INPUT, status='completed' if bool(click_result.get('ok')) else 'failed', method='click_ctrl_a_backspace_clipboard_paste', target=target, text=clean, result={'click': click_result})}
 
@@ -1703,6 +1975,7 @@ def capture_invite_form_field_review(
         hwnd,
         artifact_dir=str(output_dir),
         label=label,
+        popup_window=True,
     )
     ocr_started_at = time.perf_counter()
     ocr_items = _ops().run_ocr_on_screen_region(
@@ -1710,7 +1983,11 @@ def capture_invite_form_field_review(
         [0, 0, shot.size[0], shot.size[1]],
     )
     ocr_seconds = round(time.perf_counter() - ocr_started_at, 3)
-    targets_map = add_friend_invite_form_targets(shot.size, ocr_items)
+    targets_map = add_friend_invite_form_targets(
+        shot.size,
+        ocr_items,
+        layout_snapshot=_layout_for_image(shot),
+    )
     targets = list(targets_map.values())
     greeting_bounds = list(
         (targets_map.get('invite_greeting_textarea') or {}).get('bounds') or []
@@ -1749,7 +2026,7 @@ def capture_invite_form_field_review(
     }
 
 
-def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, verify_message: str, remark_name: str, remark_code: str, action_journal_path: str='', parent_dialog_hwnd: int=0) -> dict[str, Any]:
+def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, verify_message: str, remark_name: str, remark_code: str, action_journal_path: str='', parent_dialog_hwnd: int=0, frame_seed: dict[str, Any] | None=None) -> dict[str, Any]:
     clean_verify_message = str(verify_message or '').strip()
     clean_remark_name = str(remark_name or '').strip()
     clean_remark_code = str(remark_code or '').strip()
@@ -1757,16 +2034,37 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
     timings: list[dict[str, Any]] = []
     pause_seconds = _ops().add_friend_paced_pause('verify', reason='before_invite_form_capture')
     timings.append({'name': 'before_invite_form_capture_pause', 'seconds': round(pause_seconds, 3)})
-    before_shot, before_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_invite_form_before_fill_window')
+    reusable_form_frame = _valid_reusable_frame_seed(hwnd, frame_seed)
+    if reusable_form_frame is None:
+        before_shot, before_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_invite_form_before_fill_window', popup_window=True)
+        seeded_before_items: list[dict[str, Any]] = []
+    else:
+        before_shot = reusable_form_frame['screenshot']
+        before_path = str(reusable_form_frame.get('screenshot_path') or '')
+        seeded_before_items = list(reusable_form_frame.get('ocr_items') or [])
     before_ocr_started_at = time.perf_counter()
-    before_items = _ops().run_ocr_on_screen_region(before_shot, [0, 0, before_shot.size[0], before_shot.size[1]])
+    before_items = seeded_before_items or _ops().run_ocr_on_screen_region(before_shot, [0, 0, before_shot.size[0], before_shot.size[1]])
     timings.append({'name': 'invite_form_before_fill_ocr', 'seconds': round(time.perf_counter() - before_ocr_started_at, 3), 'ocr_count': len(before_items)})
-    before_targets_map = add_friend_invite_form_targets(before_shot.size, before_items)
+    before_targets_map = add_friend_invite_form_targets(
+        before_shot.size,
+        before_items,
+        layout_snapshot=_layout_for_image(before_shot),
+    )
     before_targets = list(before_targets_map.values())
     before_annotated_path = output_dir / 'add_friend_invite_form_before_fill_window_annotated.png'
     before_annotated = draw_add_friend_screen_annotation(before_shot, ocr_items=before_items, targets=before_targets, output_path=before_annotated_path, window_rect=None)
+    required_before_targets = {'invite_greeting_textarea', 'invite_remark_input'}
+    if not required_before_targets.issubset(before_targets_map):
+        return {
+            'ok': False,
+            'state': 'layout_unresolved',
+            'task_status': 'failed',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+            'current_step': 'invite_form_before_fill',
+            'timings': timings,
+        }
     greeting_started_at = time.perf_counter()
-    greeting_result = _ops().paste_invite_form_text(hwnd, before_targets_map['invite_greeting_textarea'], clean_verify_message, action_name='invite_greeting')
+    greeting_result = _ops().paste_invite_form_text(hwnd, before_targets_map['invite_greeting_textarea'], clean_verify_message, action_name='invite_greeting', preserve_layout_snapshot=True)
     timings.append({'name': 'fill_invite_greeting_text', 'seconds': round(time.perf_counter() - greeting_started_at, 3), 'result': greeting_result})
     remark_started_at = time.perf_counter()
     remark_result = _ops().paste_invite_form_text(hwnd, before_targets_map['invite_remark_input'], clean_remark_name, action_name='invite_remark')
@@ -1796,11 +2094,14 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
                 field_review['targets_map']['invite_greeting_textarea'],
                 clean_verify_message,
                 action_name='invite_greeting_retry',
+                preserve_layout_snapshot=True,
             )
             fill_retry_attempts.append({
                 'field': 'verify_message',
                 'result': retry_result,
             })
+            if retry_result.get('ok'):
+                greeting_result = retry_result
             timings.append({
                 'name': 'retry_invite_greeting_text',
                 'seconds': round(time.perf_counter() - retry_started_at, 3),
@@ -1809,6 +2110,15 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
         remark_check = initial_field_verification.get('remark_name') or {}
         code_check = initial_field_verification.get('remark_code') or {}
         if not remark_check.get('ok') or not code_check.get('ok'):
+            if 'invite_remark_input' not in field_review['targets_map']:
+                return {
+                    'ok': False,
+                    'state': 'layout_unresolved',
+                    'task_status': 'failed',
+                    'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+                    'current_step': 'invite_form_before_remark_retry',
+                    'timings': timings,
+                }
             retry_started_at = time.perf_counter()
             retry_result = _ops().paste_invite_form_text(
                 hwnd,
@@ -1820,6 +2130,8 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
                 'field': 'remark_name',
                 'result': retry_result,
             })
+            if retry_result.get('ok'):
+                remark_result = retry_result
             timings.append({
                 'name': 'retry_invite_remark_text',
                 'seconds': round(time.perf_counter() - retry_started_at, 3),
@@ -1867,7 +2179,16 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
         )
         and bool((field_verification.get('remark_code') or {}).get('ok')),
     }
-    if not field_verification.get('ok'):
+    if not {'invite_greeting_textarea', 'invite_remark_input', 'invite_confirm_button'}.issubset(filled_targets_map):
+        return {
+            'ok': False,
+            'state': 'layout_unresolved',
+            'task_status': 'failed',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+            'current_step': 'invite_form_before_confirm',
+            'timings': timings,
+        }
+    if not field_verification.get('ok') or not greeting_result.get('ok') or not remark_result.get('ok'):
         final_status = mapped_add_friend_failed_result(state='invite_field_verification_failed', error_code=ERROR_INVITE_FIELD_VERIFICATION_FAILED, current_step='invite_fields_review', field_verification=field_verification)
         timings.append({'name': 'invite_field_verification_gate', 'seconds': 0.0, 'result': field_verification})
         return {'ok': False, 'state': str(final_status.get('state') or 'invite_field_verification_failed'), 'task_status': str(final_status.get('task_status') or 'failed'), 'result_code': str(final_status.get('result_code') or ''), 'error_code': str(final_status.get('error_code') or ERROR_INVITE_FIELD_VERIFICATION_FAILED), 'current_step': str(final_status.get('current_step') or 'invite_fields_review'), 'verify_message': clean_verify_message, 'remark_name': clean_remark_name, 'remark_code': clean_remark_code, 'remark_code_valid': remark_code_valid, 'legacy_remark_fallback': False, 'validation_errors': [], 'before': {'screenshot_path': before_path, 'annotated_path': before_annotated, 'targets': before_targets, 'ocr_items': add_friend_ocr_snapshots(before_items, before_shot.size)}, 'filled': {'screenshot_path': filled_path, 'annotated_path': filled_annotated, 'targets': filled_targets, 'ocr_items': add_friend_ocr_snapshots(filled_items, filled_shot.size), 'initial_field_verification': initial_field_verification, 'field_verification': field_verification, 'retry_attempts': fill_retry_attempts}, 'after': {'screenshot_path': '', 'annotated_path': '', 'ocr_items': [], 'final_status': final_status, 'skipped': True, 'reason': 'field_verification_failed_before_confirm'}, 'greeting': greeting_result, 'remark_fill': remark_result, 'field_verification': field_verification, 'fill_retry_attempts': fill_retry_attempts, 'confirm': {'ok': False, 'skipped': True, 'reason': 'field_verification_failed_before_confirm'}, 'server_report_payload': final_status.get('server_report_payload') or {'task.status': 'failed', 'task.error_code': ERROR_INVITE_FIELD_VERIFICATION_FAILED, 'task.current_step': 'invite_fields_review'}, 'timings': timings}
@@ -1881,8 +2202,10 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
         )
     confirm_started_at = time.perf_counter()
     confirm_target = filled_targets_map['invite_confirm_button']
-    confirm_result = _ops().human_window_image_click_in_bounds(hwnd, int(confirm_target.get('x') or 0), int(confirm_target.get('y') or 0), bounds=list(confirm_target.get('click_bounds') or []), action_name='invite_confirm_button_click')
+    confirm_result = _ops().human_window_image_click_in_bounds(hwnd, int(confirm_target.get('x') or 0), int(confirm_target.get('y') or 0), bounds=list(confirm_target.get('click_bounds') or []), action_name='invite_confirm_button_click', expected_snapshot_id=str(confirm_target.get('layout_snapshot_id') or (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''))
     timings.append({'name': 'invite_confirm_button_click', 'seconds': round(time.perf_counter() - confirm_started_at, 3), 'result': confirm_result})
+    if not confirm_result.get('ok'):
+        return add_friend_failed_result(state='invite_confirm_click_failed', error_code=ERROR_INVITE_CONFIRM_CLICK_FAILED, current_step='invite_confirming', click=confirm_result, timings=timings)
     if action_journal_path and confirm_result.get('ok'):
         _ops().write_action_phase_journal(
             action_journal_path,
@@ -1907,7 +2230,7 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
     is_window_fn = getattr(getattr(_ops(), 'win32gui', None), 'IsWindow', None)
     parent_window_exists = bool(is_window_fn(parent_dialog_hwnd)) if callable(is_window_fn) and parent_dialog_hwnd else bool(parent_dialog_hwnd)
     post_confirm_hwnd = int(parent_dialog_hwnd) if confirm_result.get('ok') and parent_window_exists else int(hwnd)
-    after_shot, after_path = _ops().capture_wechat_window_visible_screen(post_confirm_hwnd, artifact_dir=str(output_dir), label='add_friend_invite_form_after_confirm_window')
+    after_shot, after_path = _ops().capture_wechat_window_visible_screen(post_confirm_hwnd, artifact_dir=str(output_dir), label='add_friend_invite_form_after_confirm_window', popup_window=True)
     after_items = _ops().run_ocr_on_screen_region(after_shot, [0, 0, after_shot.size[0], after_shot.size[1]])
     final_status = classify_add_friend_after_confirm_surface(after_items, after_shot.size, confirm_ok=bool(confirm_result.get('ok')))
     result_ok = bool(final_status.get('ok'))
@@ -2032,8 +2355,16 @@ def wait_for_add_friend_dialog_window(*, exclude_hwnd: int, output_dir: Path, ti
             if not candidate_hwnd:
                 continue
             try:
-                screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(candidate_hwnd, artifact_dir=str(output_dir), label='add_friend_dialog_window_candidate')
-                region = add_friend_page_search_region(screenshot.size)
+                screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(candidate_hwnd, artifact_dir=str(output_dir), label='add_friend_dialog_window_candidate', popup_window=True)
+                snapshot = _layout_for_image(screenshot)
+                region = add_friend_page_search_region(screenshot.size, layout_snapshot=snapshot)
+                if not region:
+                    attempts.append({
+                        'hwnd': candidate_hwnd,
+                        'window': item,
+                        'reason': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+                    })
+                    continue
                 ocr_started_at = time.perf_counter()
                 ocr_items = _ops().run_ocr_on_screen_region(screenshot, region)
                 detection = add_friend_dialog_surface_detected(ocr_items)
@@ -2042,7 +2373,25 @@ def wait_for_add_friend_dialog_window(*, exclude_hwnd: int, output_dir: Path, ti
                 attempt = {'hwnd': candidate_hwnd, 'window': item, 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'ocr_region': region, 'ocr_seconds': round(time.perf_counter() - ocr_started_at, 3), 'ocr_count': len(ocr_items), 'detection': detection, 'geometry': _ops().get_window_geometry(candidate_hwnd)}
                 attempts.append(attempt)
                 if detection.get('detected'):
-                    return {'ok': True, 'hwnd': candidate_hwnd, 'window': item, 'geometry': attempt['geometry'], 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size), 'detection': detection, 'attempts': attempts, 'seconds': round(time.perf_counter() - started, 3)}
+                    return {
+                        'ok': True,
+                        'hwnd': candidate_hwnd,
+                        'window': item,
+                        'geometry': attempt['geometry'],
+                        'screenshot_path': screenshot_path,
+                        'annotated_path': annotated,
+                        'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size),
+                        'detection': detection,
+                        'attempts': attempts,
+                        'seconds': round(time.perf_counter() - started, 3),
+                        '_frame_seed': _reusable_frame_seed(
+                            candidate_hwnd,
+                            screenshot,
+                            screenshot_path,
+                            ocr_items,
+                            annotated_path=annotated,
+                        ),
+                    }
             except Exception as exc:
                 attempts.append({'hwnd': candidate_hwnd, 'window': item, 'error': repr(exc)})
         _ops().humanized_action_sleep(240, 520)
@@ -2080,16 +2429,44 @@ def wait_for_add_friend_invite_form_window(*, exclude_hwnds: set[int], output_di
             if not candidate_hwnd:
                 continue
             try:
-                screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(candidate_hwnd, artifact_dir=str(output_dir), label='add_friend_invite_form_window_candidate')
+                screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(candidate_hwnd, artifact_dir=str(output_dir), label='add_friend_invite_form_window_candidate', popup_window=True)
                 ocr_started_at = time.perf_counter()
                 ocr_items = _ops().run_ocr_on_screen_region(screenshot, [0, 0, screenshot.size[0], screenshot.size[1]])
                 detection = add_friend_invite_form_surface_detected(ocr_items)
                 annotated_path = output_dir / f'add_friend_invite_form_window_candidate_{candidate_hwnd}_annotated.png'
-                annotated = draw_add_friend_screen_annotation(screenshot, ocr_items=ocr_items, targets=list(add_friend_invite_form_targets(screenshot.size, ocr_items).values()), output_path=annotated_path, window_rect=None)
+                annotated = draw_add_friend_screen_annotation(
+                    screenshot,
+                    ocr_items=ocr_items,
+                    targets=list(add_friend_invite_form_targets(
+                        screenshot.size,
+                        ocr_items,
+                        layout_snapshot=_layout_for_image(screenshot),
+                    ).values()),
+                    output_path=annotated_path,
+                    window_rect=None,
+                )
                 attempt = {'hwnd': candidate_hwnd, 'window': item, 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'ocr_seconds': round(time.perf_counter() - ocr_started_at, 3), 'ocr_count': len(ocr_items), 'detection': detection, 'geometry': _ops().get_window_geometry(candidate_hwnd)}
                 attempts.append(attempt)
                 if detection.get('detected'):
-                    return {'ok': True, 'hwnd': candidate_hwnd, 'window': item, 'geometry': attempt['geometry'], 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size), 'detection': detection, 'attempts': attempts, 'seconds': round(time.perf_counter() - started, 3)}
+                    return {
+                        'ok': True,
+                        'hwnd': candidate_hwnd,
+                        'window': item,
+                        'geometry': attempt['geometry'],
+                        'screenshot_path': screenshot_path,
+                        'annotated_path': annotated,
+                        'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size),
+                        'detection': detection,
+                        'attempts': attempts,
+                        'seconds': round(time.perf_counter() - started, 3),
+                        '_frame_seed': _reusable_frame_seed(
+                            candidate_hwnd,
+                            screenshot,
+                            screenshot_path,
+                            ocr_items,
+                            annotated_path=annotated,
+                        ),
+                    }
             except Exception as exc:
                 attempts.append({'hwnd': candidate_hwnd, 'window': item, 'error': repr(exc)})
         _ops().humanized_action_sleep(240, 520)
@@ -2103,37 +2480,60 @@ def click_add_friend_menu_entry_and_capture(hwnd: int, output_dir: Path, *, menu
     if str(target.get('source') or '') != 'ocr_popup_menu_item':
         return {'clicked': False, 'reason': 'add_friend_menu_entry_requires_ocr_confirmation', 'target': target}
     click_bounds = target.get('click_bounds')
-    screen_bounds = target.get('click_screen_bounds')
-    if not (isinstance(click_bounds, list) and len(click_bounds) >= 4 and isinstance(screen_bounds, list) and (len(screen_bounds) >= 4)):
+    if not (isinstance(click_bounds, list) and len(click_bounds) >= 4):
         return {'clicked': False, 'reason': 'add_friend_menu_entry_missing_click_bounds', 'target': target}
     target_x = int(target.get('x') or 0)
     target_y = int(target.get('y') or 0)
     if not point_in_bounds(target_x, target_y, click_bounds):
         return {'clicked': False, 'reason': 'add_friend_menu_entry_target_outside_click_bounds', 'target': target, 'click_bounds': click_bounds}
-    screen_x, screen_y = add_friend_target_screen_point(target)
-    if not point_in_bounds(screen_x, screen_y, screen_bounds):
-        screen_x, screen_y = clamp_point_to_bounds(screen_x, screen_y, screen_bounds)
+    layout_snapshot_id = str(target.get('layout_snapshot_id') or '')
     timings: list[dict[str, Any]] = []
     pause_seconds = _ops().add_friend_paced_pause('critical_click', reason='before_add_friend_menu_hover')
     timings.append({'name': 'before_add_friend_menu_hover_pause', 'seconds': round(pause_seconds, 3)})
     hover_started_at = time.perf_counter()
-    hover_result = _ops().human_screen_hover(screen_x, screen_y, action_name='add_friend_menu_entry_hover')
+    hover_result = _ops().human_window_image_hover(
+        hwnd,
+        target_x,
+        target_y,
+        expected_snapshot_id=layout_snapshot_id,
+    )
     timings.append({'name': 'add_friend_menu_entry_hover', 'seconds': round(time.perf_counter() - hover_started_at, 3), 'result': hover_result})
     pause_seconds = _ops().add_friend_paced_pause('critical_click', reason='after_add_friend_menu_hover_before_click')
     timings.append({'name': 'after_add_friend_menu_hover_before_click_pause', 'seconds': round(pause_seconds, 3)})
     click_started_at = time.perf_counter()
-    click_result = _ops().human_screen_click_in_bounds(screen_x, screen_y, bounds=screen_bounds, action_name='add_friend_menu_entry_click')
+    click_result = _ops().human_window_image_click_in_bounds(
+        hwnd,
+        target_x,
+        target_y,
+        bounds=list(click_bounds),
+        action_name='add_friend_menu_entry_click',
+        expected_snapshot_id=layout_snapshot_id,
+    )
     timings.append({'name': 'add_friend_menu_entry_click', 'seconds': round(time.perf_counter() - click_started_at, 3), 'result': click_result})
+    if not click_result.get('ok'):
+        return {'clicked': False, 'menu_clicked': False, 'next_hwnd': 0, 'reason': 'add_friend_menu_entry_click_failed', 'target': target, 'hover': hover_result, 'click': click_result, 'timings': timings}
     pause_seconds = _ops().add_friend_paced_pause('verify', reason='after_add_friend_menu_click_before_screen_capture')
     timings.append({'name': 'after_add_friend_menu_click_before_screen_capture_pause', 'seconds': round(pause_seconds, 3)})
     dialog_probe = _ops().wait_for_add_friend_dialog_window(exclude_hwnd=hwnd, output_dir=output_dir)
+    dialog_frame_seed = dialog_probe.pop('_frame_seed', None)
     next_hwnd = int(dialog_probe.get('hwnd') or 0) if dialog_probe.get('ok') else 0
     evidence_hwnd = next_hwnd or hwnd
     capture_error = ''
     dialog_handle_invalid = False
     try:
         geometry = _ops().get_window_geometry(evidence_hwnd)
-        screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(evidence_hwnd, artifact_dir=str(output_dir), label='add_friend_menu_entry_after_click_window')
+        reusable_dialog_frame = _valid_reusable_frame_seed(evidence_hwnd, dialog_frame_seed)
+        if reusable_dialog_frame is None:
+            screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(evidence_hwnd, artifact_dir=str(output_dir), label='add_friend_menu_entry_after_click_window', popup_window=True)
+            dialog_frame_seed = _reusable_frame_seed(
+                evidence_hwnd,
+                screenshot,
+                screenshot_path,
+                [],
+            )
+        else:
+            screenshot = reusable_dialog_frame['screenshot']
+            screenshot_path = str(reusable_dialog_frame.get('screenshot_path') or '')
     except Exception as exc:
         capture_error = repr(exc)
         if evidence_hwnd == hwnd:
@@ -2153,38 +2553,76 @@ def click_add_friend_menu_entry_and_capture(hwnd: int, output_dir: Path, *, menu
         local_target['annotation_x'] = 0
         local_target['annotation_y'] = 0
     annotated = draw_add_friend_screen_annotation(screenshot, ocr_items=ocr_items, targets=[] if evidence_hwnd != hwnd else [target], output_path=annotated_path, window_rect=None)
-    return {'clicked': bool(click_result.get('ok')) and bool(dialog_probe.get('ok')) and (not dialog_handle_invalid), 'menu_clicked': bool(click_result.get('ok')), 'next_hwnd': next_hwnd, 'dialog_window': dialog_probe, 'reason': 'add_friend_dialog_window_handle_invalid_after_menu_click' if dialog_handle_invalid else 'add_friend_dialog_window_ready' if dialog_probe.get('ok') else 'add_friend_dialog_window_not_found_after_menu_click', 'target': target, 'hover': hover_result, 'click': click_result, 'timings': timings, 'error': capture_error, 'geometry': geometry, 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'readiness': readiness, 'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size)}
+    return {'clicked': bool(click_result.get('ok')) and bool(dialog_probe.get('ok')) and (not dialog_handle_invalid), 'menu_clicked': bool(click_result.get('ok')), 'next_hwnd': next_hwnd, 'dialog_window': dialog_probe, 'reason': 'add_friend_dialog_window_handle_invalid_after_menu_click' if dialog_handle_invalid else 'add_friend_dialog_window_ready' if dialog_probe.get('ok') else 'add_friend_dialog_window_not_found_after_menu_click', 'target': target, 'hover': hover_result, 'click': click_result, 'timings': timings, 'error': capture_error, 'geometry': geometry, 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'readiness': readiness, 'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size), '_next_frame_seed': dialog_frame_seed}
 
 
-def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str, verify_message: str='', remark_name: str='', remark_code: str='', action_journal_path: str='') -> dict[str, Any]:
+def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str, verify_message: str='', remark_name: str='', remark_code: str='', action_journal_path: str='', frame_seed: dict[str, Any] | None=None) -> dict[str, Any]:
     if not query:
         return {'ok': False, 'reason': 'empty_query'}
     timings: list[dict[str, Any]] = []
     geometry = _ops().get_window_geometry(hwnd)
-    page_shot, page_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_page_before_input_window')
-    search_region = add_friend_page_search_region(page_shot.size)
+    reusable_page_frame = _valid_reusable_frame_seed(hwnd, frame_seed)
+    if reusable_page_frame is None:
+        page_shot, page_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_page_before_input_window', popup_window=True)
+        seeded_page_items: list[dict[str, Any]] = []
+    else:
+        page_shot = reusable_page_frame['screenshot']
+        page_path = str(reusable_page_frame.get('screenshot_path') or '')
+        seeded_page_items = list(reusable_page_frame.get('ocr_items') or [])
+    page_layout = _layout_for_image(page_shot)
+    page_snapshot_id = str(
+        (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''
+    )
+    search_region = add_friend_page_search_region(page_shot.size, layout_snapshot=page_layout)
+    if not search_region:
+        return {'ok': False, 'state': 'layout_unresolved', 'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED', 'timings': timings}
     ocr_started_at = time.perf_counter()
-    page_items = _ops().run_ocr_on_screen_region(page_shot, search_region)
+    page_items = seeded_page_items or _ops().run_ocr_on_screen_region(page_shot, search_region)
     timings.append({'name': 'add_friend_page_search_region_ocr', 'seconds': round(time.perf_counter() - ocr_started_at, 3), 'bounds': search_region, 'ocr_count': len(page_items)})
-    search_targets = find_add_friend_page_search_targets(page_items, page_shot.size, screenshot=page_shot)
+    search_targets = find_add_friend_page_search_targets(
+        page_items,
+        page_shot.size,
+        screenshot=page_shot,
+        layout_snapshot=page_layout,
+    )
     targets = [search_targets['input'], search_targets['button']]
     page_annotated_path = output_dir / 'add_friend_page_before_input_window_annotated.png'
     page_annotated = draw_add_friend_screen_annotation(page_shot, ocr_items=page_items, targets=targets, output_path=page_annotated_path, window_rect=None)
     input_target = search_targets['input']
+    input_target['layout_snapshot_id'] = page_snapshot_id
+    search_targets['button']['layout_snapshot_id'] = page_snapshot_id
     input_click_started_at = time.perf_counter()
     input_bounds = input_target.get('click_bounds')
     if isinstance(input_bounds, list) and len(input_bounds) >= 4:
-        input_click_result = _ops().human_window_image_click_in_bounds(hwnd, int(input_target.get('x') or 0), int(input_target.get('y') or 0), bounds=input_bounds, action_name='add_friend_search_input_click')
+        input_click_result = _ops().human_window_image_click_in_bounds(hwnd, int(input_target.get('x') or 0), int(input_target.get('y') or 0), bounds=input_bounds, action_name='add_friend_search_input_click', expected_snapshot_id=page_snapshot_id)
     else:
-        _ops().human_window_image_click(hwnd, int(input_target.get('x') or 0), int(input_target.get('y') or 0))
-        input_click_result = {'ok': True, 'x': int(input_target.get('x') or 0), 'y': int(input_target.get('y') or 0), 'bounds': None}
+        return {
+            'ok': False,
+            'state': 'layout_unresolved',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+            'reason': 'add_friend_search_input_bounds_missing',
+            'timings': timings,
+        }
     timings.append({'name': 'add_friend_search_input_click', 'seconds': round(time.perf_counter() - input_click_started_at, 3), 'result': input_click_result})
+    if not bool(input_click_result.get('ok')):
+        return {
+            'ok': False,
+            'state': 'coordinate_mapping_invalid',
+            'error_code': str(input_click_result.get('error_code') or 'WECHAT_UI_COORDINATE_MAPPING_INVALID'),
+            'reason': 'add_friend_search_input_click_failed',
+            'click': input_click_result,
+            'timings': timings,
+        }
     pause_seconds = _ops().add_friend_human_pause(140, 360, reason='input:after_add_friend_search_input_click_before_typing')
     timings.append({'name': 'after_add_friend_search_input_click_before_typing_pause', 'seconds': round(pause_seconds, 3)})
     clear_started_at = time.perf_counter()
     search_x = int(input_target.get('x') or 0)
     search_y = int(input_target.get('y') or 0)
-    initial_empty = add_friend_search_input_empty_in_items(page_items, page_shot.size)
+    initial_empty = add_friend_search_input_empty_in_items(
+        page_items,
+        page_shot.size,
+        layout_snapshot=page_layout,
+    )
     clear_verify_payload: dict[str, Any] | None = None
     if initial_empty.get('ok'):
         clear_result = {'ok': True, 'method': 'skip_clear_placeholder_visible', 'empty_check': initial_empty}
@@ -2192,13 +2630,21 @@ def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str
         clear_result = _ops().clear_add_friend_sidebar_search_box(hwnd, search_x, search_y, target_hint=query)
     timings.append({'name': 'clear_add_friend_search_box', 'seconds': round(time.perf_counter() - clear_started_at, 3), 'result': clear_result})
     if not clear_result.get('ok'):
-        return {'ok': False, 'state': 'search_input_clear_failed', 'query': query, 'error_code': 'ADD_FRIEND_SEARCH_INPUT_CLEAR_FAILED', 'page': {'screenshot_path': page_path, 'annotated_path': page_annotated, 'ocr_items': add_friend_ocr_snapshots(page_items, page_shot.size), 'targets': targets, 'input_empty_before_clear': initial_empty}, 'clear_result': clear_result, 'timings': timings}
+        clear_error_code = str(clear_result.get('error_code') or '')
+        return {'ok': False, 'state': 'search_input_clear_failed', 'query': query, 'error_code': clear_error_code if clear_error_code.startswith('WECHAT_UI_') else 'ADD_FRIEND_SEARCH_INPUT_CLEAR_FAILED', 'page': {'screenshot_path': page_path, 'annotated_path': page_annotated, 'ocr_items': add_friend_ocr_snapshots(page_items, page_shot.size), 'targets': targets, 'input_empty_before_clear': initial_empty}, 'clear_result': clear_result, 'timings': timings}
     if not initial_empty.get('ok'):
         clear_verify_started_at = time.perf_counter()
-        clear_verify_shot, clear_verify_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_search_input_after_clear_window')
-        clear_verify_region = add_friend_page_search_region(clear_verify_shot.size)
+        clear_verify_shot, clear_verify_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_search_input_after_clear_window', popup_window=True)
+        clear_verify_layout = _layout_for_image(clear_verify_shot)
+        clear_verify_region = add_friend_page_search_region(clear_verify_shot.size, layout_snapshot=clear_verify_layout)
+        if not clear_verify_region:
+            return {'ok': False, 'state': 'layout_unresolved', 'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED', 'timings': timings}
         clear_verify_items = _ops().run_ocr_on_screen_region(clear_verify_shot, clear_verify_region)
-        clear_verify = add_friend_search_input_empty_in_items(clear_verify_items, clear_verify_shot.size)
+        clear_verify = add_friend_search_input_empty_in_items(
+            clear_verify_items,
+            clear_verify_shot.size,
+            layout_snapshot=clear_verify_layout,
+        )
         clear_verify_annotated_path = output_dir / 'add_friend_search_input_after_clear_window_annotated.png'
         clear_verify_annotated = draw_add_friend_screen_annotation(clear_verify_shot, ocr_items=clear_verify_items, targets=targets, output_path=clear_verify_annotated_path, window_rect=None)
         clear_verify_payload = {'screenshot_path': clear_verify_path, 'annotated_path': clear_verify_annotated, 'ocr_items': add_friend_ocr_snapshots(clear_verify_items, clear_verify_shot.size), 'verify': clear_verify}
@@ -2220,12 +2666,15 @@ def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str
         _ops().add_friend_wait_before_ocr('after_search_input_before_ocr')
         timings.append({'name': f'after_query_type_attempt_{attempt}_before_verify_pause', 'seconds': round(time.perf_counter() - wait_started_at, 3)})
         try:
-            latest_verify_shot, latest_verify_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label=f'add_friend_query_verify_attempt_{attempt}_window')
+            latest_verify_shot, latest_verify_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label=f'add_friend_query_verify_attempt_{attempt}_window', popup_window=True)
         except Exception as exc:
             latest_verify_result = {'ok': False, 'reason': 'dialog_handle_invalid_during_query_verify', 'error': repr(exc), 'attempt': attempt, 'hwnd': int(hwnd or 0)}
             input_attempts.append({'attempt': attempt, 'type_result': type_result, 'verify': latest_verify_result, 'screenshot_path': latest_verify_path, 'annotated_path': latest_verify_annotated})
             return {'ok': False, 'state': 'dialog_handle_invalid', 'task_status': 'failed', 'error_code': ERROR_WECHAT_WINDOW_NOT_READY, 'current_step': 'query_input_verify', 'server_report_payload': add_friend_server_report_payload(task_status='failed', error_code=ERROR_WECHAT_WINDOW_NOT_READY, current_step='query_input_verify'), 'query': query, 'geometry': geometry, 'page': {'screenshot_path': page_path, 'annotated_path': page_annotated, 'ocr_items': add_friend_ocr_snapshots(page_items, page_shot.size), 'targets': targets}, 'input_attempts': input_attempts, 'latest_verify': {'screenshot_path': latest_verify_path, 'annotated_path': latest_verify_annotated, 'ocr_items': add_friend_ocr_snapshots(latest_verify_items, latest_verify_shot.size), 'verify': latest_verify_result}, 'timings': timings}
-        verify_region = add_friend_page_search_region(latest_verify_shot.size)
+        latest_verify_layout = _layout_for_image(latest_verify_shot)
+        verify_region = add_friend_page_search_region(latest_verify_shot.size, layout_snapshot=latest_verify_layout)
+        if not verify_region:
+            return {'ok': False, 'state': 'layout_unresolved', 'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED', 'timings': timings}
         verify_ocr_started_at = time.perf_counter()
         latest_verify_items = _ops().run_ocr_on_screen_region(latest_verify_shot, verify_region)
         timings.append({'name': f'query_verify_region_ocr_attempt_{attempt}', 'seconds': round(time.perf_counter() - verify_ocr_started_at, 3), 'bounds': verify_region, 'ocr_count': len(latest_verify_items)})
@@ -2246,23 +2695,53 @@ def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str
             timings.append({'name': f'after_query_clear_attempt_{attempt}_pause', 'seconds': round(pause_seconds, 3)})
     if not verified:
         return {'ok': False, 'state': 'input_unconfirmed', 'query': query, 'page': {'screenshot_path': page_path, 'annotated_path': page_annotated, 'ocr_items': add_friend_ocr_snapshots(page_items, page_shot.size), 'targets': targets}, 'input_attempts': input_attempts, 'input_empty_before_clear': initial_empty, 'clear_result': clear_result, 'clear_verify': clear_verify_payload, 'latest_verify': {'screenshot_path': latest_verify_path, 'annotated_path': latest_verify_annotated, 'ocr_items': add_friend_ocr_snapshots(latest_verify_items, latest_verify_shot.size), 'verify': latest_verify_result}, 'timings': timings}
-    button_target = search_targets['button']
+    # The verified-query frame was captured after typing and no UI action has
+    # happened since. Reuse that exact HWND/frame/layout evidence to locate the
+    # Search button instead of taking another identical screenshot.
+    button_shot = latest_verify_shot
+    button_items = latest_verify_items
+    fresh_search_targets = find_add_friend_page_search_targets(
+        button_items,
+        button_shot.size,
+        screenshot=button_shot,
+        layout_snapshot=_layout_for_image(button_shot),
+    )
+    button_target = fresh_search_targets['button']
+    button_target['layout_snapshot_id'] = str(
+        (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''
+    )
     pause_seconds = _ops().add_friend_paced_pause('critical_click', reason='before_add_friend_search_button_click')
     timings.append({'name': 'before_add_friend_search_button_click_pause', 'seconds': round(pause_seconds, 3)})
     button_click_started_at = time.perf_counter()
     button_bounds = button_target.get('click_bounds')
     if isinstance(button_bounds, list) and len(button_bounds) >= 4:
-        button_click_result = _ops().human_window_image_click_in_bounds(hwnd, int(button_target.get('x') or 0), int(button_target.get('y') or 0), bounds=button_bounds, action_name='add_friend_search_button_click')
+        button_click_result = _ops().human_window_image_click_in_bounds(hwnd, int(button_target.get('x') or 0), int(button_target.get('y') or 0), bounds=button_bounds, action_name='add_friend_search_button_click', expected_snapshot_id=str(button_target.get('layout_snapshot_id') or page_snapshot_id))
     else:
-        _ops().human_window_image_click(hwnd, int(button_target.get('x') or 0), int(button_target.get('y') or 0))
-        button_click_result = {'ok': True, 'x': int(button_target.get('x') or 0), 'y': int(button_target.get('y') or 0), 'bounds': None}
+        return {
+            'ok': False,
+            'state': 'layout_unresolved',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+            'reason': 'add_friend_search_button_bounds_missing',
+            'timings': timings,
+        }
     timings.append({'name': 'add_friend_search_button_click', 'seconds': round(time.perf_counter() - button_click_started_at, 3), 'result': button_click_result})
+    if not bool(button_click_result.get('ok')):
+        return {
+            'ok': False,
+            'state': 'coordinate_mapping_invalid',
+            'error_code': str(button_click_result.get('error_code') or 'WECHAT_UI_COORDINATE_MAPPING_INVALID'),
+            'reason': 'add_friend_search_button_click_failed',
+            'click': button_click_result,
+            'timings': timings,
+        }
     pause_seconds = _ops().add_friend_paced_pause('verify', reason='after_add_friend_search_button_click_before_result_capture')
     timings.append({'name': 'after_add_friend_search_button_click_before_result_capture_pause', 'seconds': round(pause_seconds, 3)})
     settle_seconds = add_friend_wait_for_search_result_settle()
     timings.append({'name': 'after_add_friend_search_button_click_result_settle_wait', 'seconds': round(settle_seconds, 3)})
-    result_shot, result_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_search_result_window')
-    result_region = add_friend_search_result_region(result_shot.size)
+    result_shot, result_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_search_result_window', popup_window=True)
+    result_region = add_friend_search_result_region(result_shot.size, layout_snapshot=_layout_for_image(result_shot))
+    if not result_region:
+        return {'ok': False, 'state': 'layout_unresolved', 'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED', 'timings': timings}
     result_ocr_started_at = time.perf_counter()
     result_items = _ops().run_ocr_on_screen_region(result_shot, result_region)
     timings.append({'name': 'search_result_region_ocr', 'seconds': round(time.perf_counter() - result_ocr_started_at, 3), 'bounds': result_region, 'ocr_count': len(result_items)})
@@ -2289,7 +2768,7 @@ def write_add_friend_entry_click_review(output_dir: Path, payload: dict[str, Any
                     break
         target_meta = plus_target.get('metadata') if isinstance(plus_target.get('metadata'), dict) else {}
         if plus_target:
-            rows.append({'title': '01 微信窗口布局校准', 'purpose': '先划分微信窗口区域，再在左侧栏顶部右侧区域用图标形状识别 + 入口；旧坐标推算只保留为诊断参考。', 'expected': 'source=vision_plus_icon 且 executable=true；diagnostic_references 只能用于排查，不能作为点击点。', 'raw': before.get('screenshot_path'), 'annotated': before.get('annotated_path'), 'targets': [plus_target], 'detection': {'source': plus_target.get('source'), 'strategy': plus_target.get('strategy'), 'confidence': plus_target.get('confidence'), 'executable': plus_target.get('executable'), 'selected_reason': plus_target.get('selected_reason'), 'layout_calibration': target_meta.get('layout_calibration'), 'diagnostic_references': plus_target.get('diagnostic_references') or target_meta.get('diagnostic_references') or []}})
+            rows.append({'title': '01 微信启动布局标定', 'purpose': '使用启动标定得到的侧栏顶部操作行，将 gray-v0.9.20 的区域内参考点映射到当前“+”入口。', 'expected': 'source=startup_calibration_region_map 且 executable=true；点击后仍由 0.9.20 原菜单识别确认结果，搜索图标不得冒充“+”。', 'raw': before.get('screenshot_path'), 'annotated': before.get('annotated_path'), 'targets': [plus_target], 'detection': {'source': plus_target.get('source'), 'strategy': plus_target.get('strategy'), 'confidence': plus_target.get('confidence'), 'executable': plus_target.get('executable'), 'selected_reason': plus_target.get('selected_reason'), 'startup_calibration': target_meta.get('startup_calibration'), 'calibration_id': plus_target.get('calibration_id') or target_meta.get('calibration_id')}})
         rows.append({'title': '02 运行前屏幕标注', 'purpose': '检查 + 入口目标是否落在微信左侧栏顶部右侧区域；如果菜单本来已经打开，也会标注菜单项。', 'expected': '红色 T1 应落在视觉识别出的 + 上；不能点到搜索框、聊天区或 PowerShell。', 'raw': before.get('screenshot_path'), 'annotated': before.get('annotated_path'), 'targets': before.get('planned_targets') or [], 'detection': before.get('popup_detection')})
     for attempt in payload.get('click_attempts') or []:
         if not isinstance(attempt, dict):
@@ -2349,11 +2828,25 @@ def write_add_friend_entry_click_review(output_dir: Path, payload: dict[str, Any
     return write_step_event_report(output_dir=output_dir, json_name='add_friend_entry_click_review.json', html_name='add_friend_entry_click_review.html', title='add_friend 入口点击复核报告', description='本报告验证点击 +、点击“添加朋友”、输入手机号/微信号、点击搜索、点击“添加到通讯录”、填写申请表单并点击“确定”。', summary=summary, events=events)
 
 
-def add_friend_surface_readiness(screenshot: Image.Image, ocr_items: list[dict[str, Any]], geometry: dict[str, Any], *, stage: str, require_main_surface: bool | None=None) -> dict[str, Any]:
+def add_friend_surface_readiness(
+    screenshot: Image.Image,
+    ocr_items: list[dict[str, Any]],
+    geometry: dict[str, Any],
+    *,
+    stage: str,
+    require_main_surface: bool | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     blank_render = _ops().detect_blank_render(screenshot, ocr_items, geometry=geometry)
     shell_probe = _ops().auxiliary_wechat_shell_like(ocr_items, geometry=geometry)
     screenshot_size = getattr(screenshot, 'size', (int(geometry.get('width') or 0), int(geometry.get('height') or 0)))
-    blocking_prompt = add_friend_login_or_security_block(ocr_items, geometry=geometry, image_size=screenshot_size)
+    current_layout = layout_snapshot or _layout_for_image(screenshot)
+    blocking_prompt = add_friend_login_or_security_block(
+        ocr_items,
+        geometry=geometry,
+        image_size=screenshot_size,
+        layout_snapshot=current_layout,
+    )
     if blocking_prompt.get('detected'):
         return {'ok': False, 'error_code': blocking_prompt.get('error_code') or ERROR_WECHAT_WINDOW_NOT_READY, 'state': blocking_prompt.get('state') or 'wechat_window_not_ready', 'stage': stage, 'reason': blocking_prompt.get('reason') or 'wechat_login_or_security_prompt', 'blocking_prompt': blocking_prompt, 'render_probe': blank_render, 'shell_probe': shell_probe, 'ocr_count': len(ocr_items), 'ocr_texts': [item.get('text') for item in ocr_items[:20]]}
     if blank_render.get('detected'):
@@ -2362,7 +2855,11 @@ def add_friend_surface_readiness(screenshot: Image.Image, ocr_items: list[dict[s
         return {'ok': False, 'error_code': 'WECHAT_RENDER_NOT_READY', 'state': 'wechat_render_not_ready', 'stage': stage, 'reason': str(shell_probe.get('reason') or 'auxiliary_shell_window'), 'render_probe': blank_render, 'shell_probe': shell_probe, 'ocr_count': len(ocr_items), 'ocr_texts': [item.get('text') for item in ocr_items[:20]]}
     if len(ocr_items) <= 0:
         return {'ok': False, 'error_code': 'WECHAT_RENDER_NOT_READY', 'state': 'wechat_render_not_ready', 'stage': stage, 'reason': 'empty_ocr_surface', 'render_probe': blank_render, 'shell_probe': shell_probe, 'ocr_count': len(ocr_items), 'ocr_texts': []}
-    main_surface = add_friend_main_entry_surface_evidence(ocr_items, screenshot_size)
+    main_surface = add_friend_main_entry_surface_evidence(
+        ocr_items,
+        screenshot_size,
+        layout_snapshot=current_layout,
+    )
     main_surface_required = stage == 'calibration' if require_main_surface is None else bool(require_main_surface)
     if main_surface_required and (not main_surface.get('ok')):
         return {'ok': False, 'error_code': ERROR_WECHAT_WINDOW_NOT_READY, 'state': 'wechat_main_surface_not_ready', 'stage': stage, 'reason': str(main_surface.get('reason') or 'add_friend_entry_surface_not_confirmed'), 'main_surface': main_surface, 'render_probe': blank_render, 'shell_probe': shell_probe, 'ocr_count': len(ocr_items), 'ocr_texts': [item.get('text') for item in ocr_items[:20]]}
@@ -2395,20 +2892,91 @@ def add_friend_pre_click_main_window_readiness(hwnd: int, geometry: dict[str, An
     ocr_started_at = time.perf_counter()
     ocr_items = _ops().run_ocr_on_screen_region(screenshot, [0, 0, screenshot.size[0], screenshot.size[1]])
     ocr_seconds = round(time.perf_counter() - ocr_started_at, 3)
-    plus_target = add_friend_plus_entry_target(geometry, screenshot.size, ocr_items, screenshot=screenshot, route_kind='windows')
-    surface_readiness = _ops().add_friend_surface_readiness(screenshot, ocr_items, geometry, stage='formal_pre_click', require_main_surface=True)
+    layout_snapshot = _ops().finalize_add_friend_entry_layout_snapshot(
+        screenshot,
+        ocr_items,
+    )
+    plus_target = add_friend_plus_entry_target(
+        geometry,
+        screenshot.size,
+        ocr_items,
+        screenshot=screenshot,
+        route_kind='windows',
+        layout_snapshot=layout_snapshot,
+    )
+    surface_readiness = _ops().add_friend_surface_readiness(
+        screenshot,
+        ocr_items,
+        geometry,
+        stage='formal_pre_click',
+        require_main_surface=True,
+        layout_snapshot=layout_snapshot,
+    )
+    if surface_readiness.get('ok') and not plus_target.get('executable'):
+        surface_readiness = {
+            **surface_readiness,
+            'ok': False,
+            'state': 'plus_entry_not_found',
+            'error_code': ERROR_PLUS_ENTRY_NOT_FOUND,
+            'reason': str(plus_target.get('selected_reason') or 'plus_entry_not_found'),
+            'plus_target': plus_target,
+        }
     annotated_path = output_dir / 'add_friend_pre_click_main_window_annotated.png'
     annotated = draw_add_friend_screen_annotation(screenshot, ocr_items=ocr_items, targets=[plus_target], output_path=annotated_path, window_rect=None)
     decision = _ops().add_friend_pre_click_readiness_decision(focus_guard=focus_guard, surface_readiness=surface_readiness)
-    return {**decision, 'stage': 'formal_pre_click', 'focus_guard': focus_guard, 'screenshot_path': screenshot_path, 'annotated_path': annotated, 'ocr_count': len(ocr_items), 'ocr_seconds': ocr_seconds, 'planned_targets': [plus_target], 'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size), 'surface_readiness': surface_readiness}
+    return {
+        **decision,
+        'stage': 'formal_pre_click',
+        'focus_guard': focus_guard,
+        'screenshot_path': screenshot_path,
+        'annotated_path': annotated,
+        'ocr_count': len(ocr_items),
+        'ocr_seconds': ocr_seconds,
+        'planned_targets': [plus_target],
+        'ocr_items': add_friend_ocr_snapshots(ocr_items, screenshot.size),
+        'surface_readiness': surface_readiness,
+        '_frame_seed': _reusable_frame_seed(
+            hwnd,
+            screenshot,
+            screenshot_path,
+            ocr_items,
+            annotated_path=annotated,
+        ),
+    }
 
 
 def add_friend_calibration_payload(hwnd: int, probe: dict[str, Any], *, geometry: dict[str, Any], route: str, phone: str, wechat: str, verify_message: str, remark_name: str, remark_code: str, output_dir: Path) -> dict[str, Any]:
     screenshot, screenshot_path = _ops().capture_wechat_window_visible_screen(hwnd, artifact_dir=str(output_dir), label='add_friend_calibration_main_window')
     ocr_started_at = time.perf_counter()
     ocr_items = _ops().run_ocr_on_screen_region(screenshot, [0, 0, screenshot.size[0], screenshot.size[1]])
-    plus_target = add_friend_plus_entry_target(geometry, screenshot.size, ocr_items, screenshot=screenshot, route_kind='windows')
-    readiness = _ops().add_friend_surface_readiness(screenshot, ocr_items, geometry, stage='calibration')
+    layout_snapshot = _ops().finalize_add_friend_entry_layout_snapshot(
+        screenshot,
+        ocr_items,
+    )
+    plus_target = add_friend_plus_entry_target(
+        geometry,
+        screenshot.size,
+        ocr_items,
+        screenshot=screenshot,
+        route_kind='windows',
+        layout_snapshot=layout_snapshot,
+    )
+    readiness = _ops().add_friend_surface_readiness(
+        screenshot,
+        ocr_items,
+        geometry,
+        stage='calibration',
+        layout_snapshot=layout_snapshot,
+    )
+    if readiness.get('ok') and not plus_target.get('executable'):
+        readiness = {
+            **readiness,
+            'ok': False,
+            'state': 'plus_entry_not_found',
+            'error_code': ERROR_PLUS_ENTRY_NOT_FOUND,
+            'reason': str(plus_target.get('selected_reason') or 'plus_entry_not_found'),
+            'plus_target': plus_target,
+        }
     annotated_path = output_dir / 'add_friend_calibration_main_window_annotated.png'
     annotated = draw_add_friend_screen_annotation(screenshot, ocr_items=ocr_items, targets=[plus_target], output_path=annotated_path, window_rect=None)
     device_profile = _ops().add_friend_device_profile(hwnd, geometry=geometry, screenshot_size=screenshot.size, route=route)
@@ -2423,7 +2991,28 @@ def add_friend_calibration_payload(hwnd: int, probe: dict[str, Any], *, geometry
 def click_add_friend_ocr_item(hwnd: int, item: dict[str, Any]) -> None:
     x, y = add_friend_item_center(item)
     _ops().add_friend_human_pause(650, 1450, reason='before_mouse_click')
-    _ops().human_window_image_click(hwnd, x, y)
+    current_snapshot_id = str(
+        (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''
+    )
+    item_snapshot_id = str(item.get('layout_snapshot_id') or '')
+    if not item_snapshot_id or item_snapshot_id != current_snapshot_id:
+        raise RuntimeError('WECHAT_UI_LAYOUT_STALE:add_friend_ocr_item')
+    item_bounds = [
+        int(float(item.get('left') or 0)),
+        int(float(item.get('top') or 0)),
+        int(float(item.get('right') or 0)),
+        int(float(item.get('bottom') or 0)),
+    ]
+    click_result = _ops().human_window_image_click_in_bounds(
+        hwnd,
+        x,
+        y,
+        bounds=item_bounds,
+        action_name='add_friend_ocr_item_click',
+        expected_snapshot_id=item_snapshot_id,
+    )
+    if not click_result.get('ok'):
+        raise RuntimeError(str(click_result.get('reason') or click_result.get('error') or 'add_friend_ocr_item_click_failed'))
     _ops().add_friend_human_pause(900, 1900, reason='after_mouse_click')
 
 
@@ -2444,12 +3033,73 @@ def add_friend_wait_for_search_result_settle() -> float:
     return delay_ms / 1000.0
 
 
-def clear_add_friend_sidebar_search_box(hwnd: int, search_x: int, search_y: int, *, target_hint: str='') -> None:
-    """Clear the WeChat sidebar search box with slow serialized key actions."""
+def clear_add_friend_sidebar_search_box(hwnd: int, search_x: int, search_y: int, *, target_hint: str='') -> dict[str, Any]:
+    """Re-acquire and clear the add-friend search input on the current frame."""
+    del search_x, search_y, target_hint
     _ops().add_friend_human_pause(700, 1600, reason='before_search_clear_escape')
     _ops().key_press(win32con.VK_ESCAPE)
     _ops().add_friend_human_pause(900, 1800, reason='after_escape_before_search_click')
-    _ops().human_window_image_click(hwnd, search_x, search_y)
+    fresh_shot, _fresh_path = _ops().capture_wechat_window_visible_screen(
+        hwnd,
+        artifact_dir=None,
+        label='add_friend_search_clear_before_click',
+        popup_window=True,
+    )
+    fresh_layout = _layout_for_image(fresh_shot)
+    fresh_region = add_friend_page_search_region(
+        fresh_shot.size,
+        layout_snapshot=fresh_layout,
+    )
+    if not fresh_region:
+        return {
+            'ok': False,
+            'reason': 'add_friend_search_clear_layout_unresolved',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+        }
+    fresh_items = _ops().run_ocr_on_screen_region(fresh_shot, fresh_region)
+    try:
+        fresh_targets = find_add_friend_page_search_targets(
+            fresh_items,
+            fresh_shot.size,
+            screenshot=fresh_shot,
+            layout_snapshot=fresh_layout,
+        )
+    except RuntimeError as exc:
+        return {
+            'ok': False,
+            'reason': 'add_friend_search_clear_target_unresolved',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+            'error': repr(exc),
+        }
+    fresh_input = fresh_targets.get('input') if isinstance(fresh_targets, dict) else None
+    fresh_bounds = fresh_input.get('click_bounds') if isinstance(fresh_input, dict) else None
+    fresh_snapshot_id = str((fresh_layout or {}).get('layout_snapshot_id') or '')
+    if not (
+        isinstance(fresh_input, dict)
+        and isinstance(fresh_bounds, list)
+        and len(fresh_bounds) >= 4
+        and fresh_snapshot_id
+    ):
+        return {
+            'ok': False,
+            'reason': 'add_friend_search_clear_input_bounds_missing',
+            'error_code': 'WECHAT_UI_LAYOUT_UNRESOLVED',
+        }
+    click_result = _ops().human_window_image_click_in_bounds(
+        hwnd,
+        int(fresh_input.get('x') or 0),
+        int(fresh_input.get('y') or 0),
+        bounds=fresh_bounds,
+        action_name='add_friend_search_clear_input_click',
+        expected_snapshot_id=fresh_snapshot_id,
+    )
+    if not bool(click_result.get('ok')):
+        return {
+            'ok': False,
+            'reason': 'add_friend_search_clear_input_click_failed',
+            'error_code': str(click_result.get('error_code') or 'WECHAT_UI_COORDINATE_MAPPING_INVALID'),
+            'click': click_result,
+        }
     _ops().add_friend_human_pause(900, 1900, reason='after_search_click_before_clear_keys')
     default_backspaces = random.randint(1, 3)
     backspaces = bounded_int(os.getenv('WECHAT_WIN32_OCR_ADD_FRIEND_CLEAR_BACKSPACES'), default=default_backspaces, minimum=0, maximum=12)
@@ -2461,6 +3111,14 @@ def clear_add_friend_sidebar_search_box(hwnd: int, search_x: int, search_y: int,
         _ops().key_press(win32con.VK_DELETE)
         _ops().add_friend_human_pause(150, 460, reason=f'clear_delete_{idx + 1}')
     _ops().add_friend_human_pause(700, 1500, reason='after_search_clear_keys')
+    return {
+        'ok': True,
+        'method': 'reacquired_current_frame_search_input',
+        'layout_snapshot_id': fresh_snapshot_id,
+        'click': click_result,
+        'backspaces': backspaces,
+        'deletes': deletes,
+    }
 
 
 def type_add_friend_phone_query_like_human(hwnd: int, query: str, *, key_press_func: Any | None=None, window_guard_func: Any | None=None) -> dict[str, Any]:
@@ -2516,7 +3174,37 @@ def paste_add_friend_text_at_item(hwnd: int, item: dict[str, Any], text: str, im
     click_x = bounded_int(base_x + x_offset, default=base_x + x_offset, minimum=base_x + 20, maximum=max(base_x + 20, width - 42))
     click_y = base_y
     _ops().add_friend_human_pause(700, 1600, reason='before_field_click')
-    _ops().human_window_image_click(hwnd, click_x, click_y)
+    current_snapshot_id = str(
+        (_ops().layout_snapshot_metadata(hwnd).get('snapshot') or {}).get('layout_snapshot_id') or ''
+    )
+    item_snapshot_id = str(item.get('layout_snapshot_id') or '')
+    if not item_snapshot_id or item_snapshot_id != current_snapshot_id:
+        return {
+            'ok': False,
+            'reason': 'add_friend_optional_field_layout_stale',
+            'error_code': 'WECHAT_UI_LAYOUT_STALE',
+        }
+    item_bounds = [
+        int(float(item.get('left') or 0)),
+        int(float(item.get('top') or 0)),
+        int(float(item.get('right') or 0)),
+        int(float(item.get('bottom') or 0)),
+    ]
+    click_result = _ops().human_window_image_click_in_bounds(
+        hwnd,
+        click_x,
+        click_y,
+        bounds=item_bounds,
+        action_name='add_friend_optional_field_click',
+        expected_snapshot_id=item_snapshot_id,
+    )
+    if not bool(click_result.get('ok')):
+        return {
+            'ok': False,
+            'reason': 'add_friend_optional_field_click_failed',
+            'error_code': str(click_result.get('error_code') or 'WECHAT_UI_COORDINATE_MAPPING_INVALID'),
+            'click': click_result,
+        }
     _ops().add_friend_human_pause(850, 1800, reason='after_field_click_before_keyboard')
     _ops().hotkey(win32con.VK_CONTROL, ord('A'))
     _ops().add_friend_human_pause(420, 1050, reason='after_select_all')
@@ -2599,6 +3287,7 @@ def add_friend_entry_click_plan_payload(hwnd: int, probe: dict[str, Any], *, rou
     if calibration_only:
         return _ops().add_friend_calibration_payload(hwnd, probe, geometry=geometry, route=route, phone=phone, wechat=wechat, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, output_dir=output_dir)
     pre_click_readiness = _ops().add_friend_pre_click_main_window_readiness(hwnd, geometry, route=route, output_dir=output_dir)
+    entry_frame_seed = pre_click_readiness.pop('_frame_seed', None)
     probe['add_friend_pre_click_main_window_readiness'] = pre_click_readiness
     if not pre_click_readiness.get('ok'):
         state = str(pre_click_readiness.get('state') or 'wechat_main_surface_not_ready')
@@ -2618,4 +3307,17 @@ def add_friend_entry_click_plan_payload(hwnd: int, probe: dict[str, Any], *, rou
         payload['review_path'] = _ops().write_add_friend_entry_click_review(output_dir, payload)
         Path(str(payload['plan_path'])).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
         return payload
-    return _ops().run_add_friend_entry_click_plan_flow(_ops(), hwnd, probe, phone=phone, wechat=wechat, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, artifact_dir=str(output_dir), route=route, action_journal_path=action_journal_path)
+    return _ops().run_add_friend_entry_click_plan_flow(
+        _ops(),
+        hwnd,
+        probe,
+        phone=phone,
+        wechat=wechat,
+        verify_message=verify_message,
+        remark_name=remark_name,
+        remark_code=remark_code,
+        artifact_dir=str(output_dir),
+        route=route,
+        action_journal_path=action_journal_path,
+        entry_frame_seed=entry_frame_seed,
+    )

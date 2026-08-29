@@ -15,12 +15,6 @@ from ..clipboard_payload import ephemeral_image_from_memory
 from ..ports import VisionHostPorts
 from .wechat import (
     find_copy_menu_item,
-    image_visual_fingerprint_distance,
-)
-from .visual_fingerprint import (
-    clipboard_payload_fingerprint,
-    crop_fingerprint,
-    fingerprints_match,
 )
 from .slot_identity import (
     match_image_slot as _bubble_match_evidence,
@@ -242,10 +236,10 @@ def _acquire_current_image_via_ports(
     action_phase = str(
         data.get("_prior_action_phase") or "not_attempted"
     )
-    retry_attempt = max(
-        0,
-        min(1, int(data.get("_clipboard_fingerprint_retry_attempt") or 0)),
-    )
+    # v0.9.35 permits one physical image action only. A copied bitmap whose
+    # result cannot be confirmed is journaled for recovery; it is never
+    # acquired again in the same or a nested transaction.
+    retry_attempt = 0
     terminal_result: dict[str, Any] | None = None
 
     def fail(reason: str, **extra: Any) -> dict[str, Any]:
@@ -276,12 +270,16 @@ def _acquire_current_image_via_ports(
     if sender_role not in {"customer", "self"}:
         return fail("image_sender_role_untrusted")
     expected_anchor = data.get("image_physical_anchor")
-    if not isinstance(expected_anchor, dict) or not str(
-        expected_anchor.get("bubble_visual_fingerprint") or ""
-    ).strip():
-        return fail("image_slot_identity_missing")
-    if _bounds(data.get("bubble_rect")) is None:
-        return fail("image_bubble_rect_missing")
+    if not isinstance(expected_anchor, dict):
+        expected_anchor = {}
+    try:
+        expected_business_screen_order = int(
+            data.get("expected_business_screen_order")
+        )
+    except (TypeError, ValueError):
+        return fail("image_action_policy_missing")
+    if expected_business_screen_order < 0:
+        return fail("image_action_policy_missing")
     side_filter = "all"
     if str(data.get("side_filter") or "all").strip().lower() not in {"customer", "self", "all"}:
         return fail("image_clipboard_side_filter_invalid")
@@ -380,7 +378,7 @@ def _acquire_current_image_via_ports(
             ]
             if not current_candidates:
                 return fail(
-                    "image_bubble_not_visible_after_refresh",
+                    "C2_PRE_SEND_IMAGE_TARGET_NOT_FOUND",
                     state="image_not_visible",
                 )
             match_evidence = _bubble_match_evidence(
@@ -388,26 +386,65 @@ def _acquire_current_image_via_ports(
                 expected_anchor=expected_anchor,
                 expected_role=sender_role,
                 expected_bounds=data.get("bubble_rect"),
+                expected_business_screen_order=(
+                    expected_business_screen_order
+                ),
             )
             if match_evidence.get("state") == "not_visible":
                 return fail(
-                    "image_bubble_not_visible_after_refresh",
+                    "C2_PRE_SEND_IMAGE_TARGET_NOT_FOUND",
                     state="image_not_visible",
                     transaction={
-                        "slot_identity_evidence": match_evidence,
+                        "current_frame_selection_evidence": match_evidence,
                     },
                 )
             bubble = dict(match_evidence.get("bubble") or {})
             if not bubble:
+                match_state = str(
+                    match_evidence.get("state") or ""
+                ).strip()
                 return fail(
-                    "C2_IMAGE_SLOT_RECONFIRM_FAILED",
-                    state="image_identity_failed",
+                    (
+                        "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED"
+                        if match_state == "role_mismatch"
+                        else "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS"
+                    ),
+                    state="image_target_selection_failed",
                     transaction={
-                        "slot_identity_evidence": match_evidence,
+                        "current_frame_selection_evidence": match_evidence,
                     },
                 )
             if _cancelled(data):
                 return fail("vision_cancelled")
+            action_frame_observations = [
+                dict(item)
+                for item in (frame.get("observations") or [])
+                if isinstance(item, dict)
+            ]
+            try:
+                actual_business_screen_order = int(
+                    bubble.get("_current_business_screen_order")
+                )
+            except (TypeError, ValueError):
+                return fail(
+                    "C2_IMAGE_SLOT_RECONFIRM_FAILED",
+                    state="image_target_selection_failed",
+                    transaction={
+                        "current_frame_selection_evidence": (
+                            match_evidence
+                        ),
+                    },
+                )
+            if not action_frame_observations:
+                return fail(
+                    "C2_IMAGE_SLOT_RECONFIRM_FAILED",
+                    state="image_target_selection_failed",
+                    transaction={
+                        "current_frame_selection_evidence": (
+                            match_evidence
+                        ),
+                    },
+                )
             # Message ownership is decided by C2's same-row avatar contract.
             # Vision geometry is used only to click the already-authorized slot.
             direction = sender_role
@@ -418,15 +455,6 @@ def _acquire_current_image_via_ports(
             ]
             if len(current_bounds) != 4 or _bounds(current_bounds) is None:
                 return fail("image_bubble_current_bounds_missing")
-            try:
-                expected_clipboard_fingerprint = crop_fingerprint(
-                    surface,
-                    current_bounds,
-                )
-            except Exception:
-                expected_clipboard_fingerprint = {}
-            if not expected_clipboard_fingerprint:
-                return fail("image_bubble_clipboard_fingerprint_missing")
             sequence_before = ports.clipboard.sequence_number()
             right_click_result = ports.ui_action.right_click(
                 int(anchor.get("x") or 0),
@@ -600,16 +628,15 @@ def _acquire_current_image_via_ports(
                 )
             action_phase = "trigger_attempted"
             screen_click(
-                origin_x + int(copy_geometry["x"]),
-                origin_y + int(copy_geometry["y"]),
-                bounds=[
-                    origin_x + local_bounds[0],
-                    origin_y + local_bounds[1],
-                    origin_x + local_bounds[2],
-                    origin_y + local_bounds[3],
-                ],
+                int(copy_geometry["x"]),
+                int(copy_geometry["y"]),
+                bounds=local_bounds,
             )
-            menu_opened = False
+            # A successful input injection does not prove that WeChat
+            # accepted the Copy command or closed its popup.  Keep the menu
+            # marked open until clipboard evidence confirms the action, so
+            # every no-progress/error exit performs the safe dismissal in
+            # ``finally``.
             if sequence_before is None:
                 return fail("clipboard_sequence_missing_before_copy")
             payload = None
@@ -706,56 +733,10 @@ def _acquire_current_image_via_ports(
                 payload.release()
                 acquired_payload = None
                 return fail("vision_cancelled")
-            actual_clipboard_fingerprint = clipboard_payload_fingerprint(
-                payload
-            )
-            clipboard_matches_target = fingerprints_match(
-                expected_clipboard_fingerprint,
-                actual_clipboard_fingerprint,
-            )
-            if not clipboard_matches_target:
-                payload.release()
-                acquired_payload = None
-                if retry_attempt < 1:
-                    retry_data = {
-                        **data,
-                        "_clipboard_fingerprint_retry_attempt": 1,
-                        "_prior_action_phase": "trigger_attempted",
-                    }
-                    retry_result = _acquire_current_image_via_ports(
-                        ports,
-                        retry_data,
-                        lease_already_held=True,
-                    )
-                    retry_transaction = (
-                        dict(retry_result.get("transaction") or {})
-                        if isinstance(retry_result, dict)
-                        else {}
-                    )
-                    retry_transaction[
-                        "clipboard_fingerprint_retry_count"
-                    ] = 1
-                    retry_transaction[
-                        "clipboard_fingerprint_first_attempt_mismatch"
-                    ] = True
-                    if isinstance(retry_result, dict):
-                        retry_result["transaction"] = retry_transaction
-                    return retry_result
-                return fail(
-                    "clipboard_image_fingerprint_mismatch",
-                    transaction={
-                        "status": "clipboard_rejected",
-                        "right_click_ok": True,
-                        "menu_copy_confirmed": True,
-                        "clipboard_sequence_changed": True,
-                        "clipboard_content_read": True,
-                        "clipboard_image_valid": True,
-                        "clipboard_image_matches_target": False,
-                    },
-                )
-            # Clearing is permitted only after the copied bitmap is proven to
-            # match the target slot. A stable but mismatched generation may
-            # belong to a concurrent user clipboard action.
+            # The new clipboard generation was produced after this verified
+            # menu action and stayed stable during the bitmap read.  That is
+            # the action result. A crop of the chat bubble is never compared
+            # with the copied bytes and never acts as image identity.
             owned_clipboard_sequence = int(sequence_after)
             clear_result = clear_owned_clipboard()
             if clear_result.get("ok") is not True:
@@ -777,7 +758,7 @@ def _acquire_current_image_via_ports(
                         "clipboard_sequence_changed": True,
                         "clipboard_content_read": True,
                         "clipboard_image_valid": True,
-                        "clipboard_image_matches_target": True,
+                        "clipboard_bound_to_action": True,
                         "clipboard_cleared": False,
                         "clipboard_clear_reason": str(
                             clear_result.get("reason") or ""
@@ -786,18 +767,21 @@ def _acquire_current_image_via_ports(
                 )
             image_sha256 = hashlib.sha256(bytes(payload.image_bytes)).hexdigest()
             visual_side = str(
-                (bubble.get("identity_match_evidence") or {}).get(
-                    "visual_side"
-                )
+                bubble.get("sender_role")
+                or bubble.get("sender")
                 or bubble.get("side")
                 or "unknown"
             ).strip().lower()
+            trigger_observation_id = str(
+                bubble.get("id") or bubble.get("message_id") or ""
+            ).strip()
             if callable(journal_update):
                 journal_update(
                     action_phase="confirmed",
                     business_state="clipboard_confirmed",
                     business_result_confirmed=False,
                 )
+            menu_opened = False
             payload_transferred = True
             return {
                 "ok": True,
@@ -820,7 +804,7 @@ def _acquire_current_image_via_ports(
                     "clipboard_sequence_changed": True,
                     "clipboard_content_read": True,
                     "clipboard_image_valid": True,
-                    "clipboard_image_matches_target": True,
+                    "clipboard_bound_to_action": True,
                     "clipboard_cleared": bool(
                         clear_result.get(
                             "cleared",
@@ -836,9 +820,20 @@ def _acquire_current_image_via_ports(
                         visual_side in {"customer", "self"}
                         and visual_side == direction
                     ),
-                    "slot_identity_confirmed": True,
-                    "slot_identity_evidence": dict(
-                        bubble.get("identity_match_evidence") or {}
+                    "current_frame_target_selected": True,
+                    "current_frame_selection_evidence": dict(
+                        bubble.get("current_frame_selection_evidence") or {}
+                    ),
+                    "physical_identity_inherited_from_prepare": False,
+                    "trigger_observation_id": trigger_observation_id,
+                    "trigger_business_screen_order": (
+                        actual_business_screen_order
+                    ),
+                    "action_frame_observations": (
+                        action_frame_observations
+                    ),
+                    "action_frame_layout_snapshot_id": str(
+                        frame.get("layout_snapshot_id") or ""
                     ),
                     "current_bubble_rect": list(bubble.get("bounds") or []),
                     "image_sha256": image_sha256,

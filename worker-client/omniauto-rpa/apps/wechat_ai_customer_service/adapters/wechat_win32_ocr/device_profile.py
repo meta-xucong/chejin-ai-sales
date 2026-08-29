@@ -18,6 +18,9 @@ def build_device_profile(
     screen: dict[str, Any] | None = None,
     virtual_screen: dict[str, Any] | None = None,
     monitors: list[dict[str, Any]] | None = None,
+    sidebar_bounds: list[int] | tuple[int, int, int, int] | None = None,
+    wechat_version: str = "",
+    window_structure: str = "",
     errors: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     profile: dict[str, Any] = {
@@ -31,6 +34,9 @@ def build_device_profile(
         "screen": dict(screen or {}),
         "virtual_screen": dict(virtual_screen or {}),
         "monitors": list(monitors or []),
+        "sidebar_bounds": list(sidebar_bounds or []),
+        "wechat_version": str(wechat_version or ""),
+        "window_structure": str(window_structure or ""),
     }
     profile["monitor_count"] = len(profile["monitors"])
     for key, value in dict(errors or {}).items():

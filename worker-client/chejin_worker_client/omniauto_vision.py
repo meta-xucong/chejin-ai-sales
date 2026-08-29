@@ -51,6 +51,10 @@ OMNIAUTO_ROOT = Path(__file__).resolve().parents[1] / "omniauto-rpa"
 if str(OMNIAUTO_ROOT) not in sys.path:
     sys.path.insert(0, str(OMNIAUTO_ROOT))
 
+from apps.wechat_ai_customer_service.adapters.message_viewport_projection import (
+    ordered_message_viewport_observations,
+)
+
 DEFAULT_VISION_PROVIDER = OFFICIAL_VISION_PROVIDER
 DEFAULT_VISION_BASE_URL = OFFICIAL_VISION_BASE_URL
 DEFAULT_VISION_MODEL = OFFICIAL_VISION_MODEL
@@ -285,6 +289,9 @@ class _VisionHostState:
         )
         self.hwnd = int(self.window_context.get("hwnd") or 0)
         self.window_context_validated = False
+        self.current_frame_hwnd = 0
+        self.current_layout_snapshot_id = ""
+        self.current_frame_screen_origin = [0, 0]
         self.trace_id = str(trace_id or "")
         self.started_at = time.perf_counter()
         self.events: list[dict[str, Any]] = []
@@ -453,6 +460,11 @@ class _WindowFrame:
                     or observation.get("roi_screenshot_path")
                 ),
             )
+            self.state.current_frame_hwnd = int(observation.get("menu_hwnd") or 0)
+            self.state.current_layout_snapshot_id = str(observation.get("layout_snapshot_id") or "")
+            self.state.current_frame_screen_origin = [
+                int(value) for value in list(observation.get("screen_origin") or [0, 0])[:2]
+            ]
             return {
                 "ok": True,
                 "image": observation.get("image"),
@@ -462,7 +474,9 @@ class _WindowFrame:
                 ),
                 "messages": [],
                 "time_markers": [],
-                "screen_origin": [0, 0],
+                "screen_origin": list(self.state.current_frame_screen_origin),
+                "frame_hwnd": self.state.current_frame_hwnd,
+                "layout_snapshot_id": self.state.current_layout_snapshot_id,
                 "menu_panel_bounds": list(
                     observation.get("menu_panel_bounds") or []
                 ),
@@ -600,11 +614,33 @@ class _WindowFrame:
         messages: list[dict[str, Any]] = []
         time_markers: list[dict[str, Any]] = []
         try:
+            layout_snapshot = (
+                capture_result.get("layout_snapshot")
+                if isinstance(capture_result.get("layout_snapshot"), dict)
+                else self.state.host.layout_snapshot_for_image(image)
+            )
+            message_viewport_bounds = (
+                list((layout_snapshot or {}).get("message_viewport_bounds") or [])
+                if isinstance(layout_snapshot, dict)
+                else []
+            )
+            if not bool((layout_snapshot or {}).get("executable")) or len(message_viewport_bounds) != 4:
+                image.close()
+                return {
+                    "ok": False,
+                    "reason": "C2_PRE_SEND_LAYOUT_INVALID",
+                    "reason_detail": "required_chat_layout_unavailable",
+                    "layout_evidence": dict(layout_snapshot or {}),
+                }
+            self.state.current_frame_hwnd = hwnd
+            self.state.current_layout_snapshot_id = str((layout_snapshot or {}).get("layout_snapshot_id") or "")
+            self.state.current_frame_screen_origin = list(screen_origin)
             messages = self.state.host.parse_messages_from_ocr(
                 ocr_items,
                 image.size,
                 target=str(context.get("remark_code") or context.get("target_name") or ""),
                 screenshot=image,
+                layout_snapshot=layout_snapshot,
             )
             from apps.wechat_ai_customer_service.optional_plugins.vision.capture.surface import (
                 observe_structural_image_messages,
@@ -622,7 +658,14 @@ class _WindowFrame:
                     or ""
                 ),
                 role_resolver=(
-                    self.state.host.message_row_avatar_role_details
+                    lambda current_image, bounds, image_size: (
+                        self.state.host.message_row_avatar_role_details(
+                            current_image,
+                            bounds,
+                            image_size,
+                            layout_snapshot=layout_snapshot,
+                        )
+                    )
                 ),
                 max_images=max(
                     1,
@@ -635,6 +678,7 @@ class _WindowFrame:
                         or 64
                     ),
                 ),
+                message_viewport_bounds=message_viewport_bounds,
             )
             messages.extend(image_messages)
 
@@ -655,7 +699,100 @@ class _WindowFrame:
                     str(item.get("id") or ""),
                 )
             )
-            time_markers = extract_chat_time_markers(ocr_items, image.size)
+            build_observations = getattr(
+                self.state.host,
+                "build_message_observations_v3",
+                None,
+            )
+            build_viewport_evidence = getattr(
+                self.state.host,
+                "build_message_viewport_change_evidence",
+                None,
+            )
+            build_business_guard = getattr(
+                self.state.host,
+                "build_send_context_guard",
+                None,
+            )
+            if not callable(build_observations) or not callable(
+                build_viewport_evidence
+            ) or not callable(build_business_guard):
+                image.close()
+                return {
+                    "ok": False,
+                    "reason": "C2_PRE_SEND_LAYOUT_INVALID",
+                    "reason_detail": "normalized_viewport_parser_missing",
+                }
+            normalized_observations = build_observations(messages)
+            geometry_evidence = build_viewport_evidence(
+                normalized_observations,
+                layout_evidence={
+                    "ok": True,
+                    "layout_snapshot_id": str(
+                        (layout_snapshot or {}).get("layout_snapshot_id")
+                        or ""
+                    ),
+                    "chat_header_bounds": list(
+                        (layout_snapshot or {}).get("chat_header_bounds")
+                        or []
+                    ),
+                    "message_viewport_bounds": message_viewport_bounds,
+                    "input_bounds": list(
+                        (layout_snapshot or {}).get("input_bounds") or []
+                    ),
+                },
+            )
+            viewport_change_evidence = build_business_guard(
+                normalized_observations,
+                layout_evidence={
+                    "ok": True,
+                    "layout_snapshot_id": str(
+                        (layout_snapshot or {}).get("layout_snapshot_id")
+                        or ""
+                    ),
+                    "chat_header_bounds": list(
+                        (layout_snapshot or {}).get("chat_header_bounds")
+                        or []
+                    ),
+                    "message_viewport_bounds": message_viewport_bounds,
+                    "input_bounds": list(
+                        (layout_snapshot or {}).get("input_bounds") or []
+                    ),
+                },
+            )
+            if viewport_change_evidence.get("ok") is not True:
+                image.close()
+                return {
+                    "ok": False,
+                    "reason": "C2_PRE_SEND_LAYOUT_INVALID",
+                    "reason_detail": str(
+                        viewport_change_evidence.get("reason")
+                        or "normalized_viewport_digest_unavailable"
+                    ),
+                    "layout_evidence": viewport_change_evidence,
+                }
+            business_order_by_id = {
+                str(item.get("observation_id") or "").strip(): screen_order
+                for screen_order, item in enumerate(
+                    ordered_message_viewport_observations(
+                        normalized_observations
+                    )
+                )
+                if str(item.get("observation_id") or "").strip()
+            }
+            for message in messages:
+                message_id = str(
+                    message.get("id") or message.get("message_id") or ""
+                ).strip()
+                if message_id in business_order_by_id:
+                    message["_current_business_screen_order"] = (
+                        business_order_by_id[message_id]
+                    )
+            time_markers = extract_chat_time_markers(
+                ocr_items,
+                image.size,
+                message_viewport_bounds=message_viewport_bounds,
+            )
         except Exception as exc:
             reason = "vision_window_message_parse_failed"
             reason_detail = _safe_exception_reason(exc, reason)
@@ -698,8 +835,21 @@ class _WindowFrame:
                 "image_size": image.size,
                 "ocr_items": ocr_items,
                 "messages": messages,
+                "observations": normalized_observations,
+                "message_viewport_change_evidence": (
+                    viewport_change_evidence
+                ),
+                "geometry_evidence": geometry_evidence,
+                "message_viewport_change_digest": str(
+                    viewport_change_evidence.get(
+                        "message_viewport_change_digest"
+                    )
+                    or ""
+                ),
                 "time_markers": time_markers,
                 "screen_origin": screen_origin,
+                "frame_hwnd": self.state.current_frame_hwnd,
+                "layout_snapshot_id": self.state.current_layout_snapshot_id,
             }
         except Exception as exc:
             reason = "vision_window_frame_finalize_failed"
@@ -751,6 +901,7 @@ class _UiAction:
             int(y),
             bounds=current_bounds,
             action_name="c2_vision_image_slot_context_right_click",
+            expected_snapshot_id=str(self.state.current_layout_snapshot_id or ""),
         )
         if not result.get("ok"):
             self.state.record(
@@ -785,12 +936,17 @@ class _UiAction:
 
     def click_screen(self, x: int, y: int, *, bounds: list[int]) -> None:
         started_at = time.perf_counter()
-        self.state.ensure_window()
-        result = self.state.host.human_screen_click_in_bounds(
+        frame_hwnd = int(self.state.current_frame_hwnd or 0)
+        snapshot_id = str(self.state.current_layout_snapshot_id or "")
+        if not frame_hwnd or not snapshot_id:
+            raise RuntimeError("WECHAT_UI_LAYOUT_UNRESOLVED")
+        result = self.state.host.human_window_image_click_in_bounds(
+            frame_hwnd,
             int(x),
             int(y),
             bounds=[int(value) for value in bounds[:4]],
             action_name="c2_vision_image_copy_menu_click",
+            expected_snapshot_id=snapshot_id,
         )
         if not result.get("ok"):
             self.state.record(
@@ -809,6 +965,10 @@ class _UiAction:
             bounds=bounds,
         )
         self.state.host.humanized_action_sleep(100, 220)
+
+    def click_frame(self, x: int, y: int, *, bounds: list[int]) -> None:
+        """Click a point in the currently captured popup frame."""
+        self.click_screen(x, y, bounds=bounds)
 
     def dismiss_menu_safely(self) -> None:
         started_at = time.perf_counter()
@@ -1034,11 +1194,17 @@ def process_image_slot(
     action_journal_path: str | Path | None = None,
     action_local_id: str = "",
     artifact_dir: str | None = None,
+    frame_action_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one authorized image slot through OmniAuto Vision in memory."""
 
     resolved_trace_id = str(trace_id or observation.get("observation_id") or "")
     normalized_action_local_id = str(action_local_id or "").strip()
+    normalized_frame_action_binding = (
+        dict(frame_action_binding)
+        if isinstance(frame_action_binding, dict)
+        else {}
+    )
 
     def journal_update(
         *,
@@ -1060,9 +1226,11 @@ def process_image_slot(
         state = str(result.get("state") or "").strip()
         completed = state == "completed"
         result["business_state"] = (
-            "completed" if completed else "failed"
+            "confirmed_result_pending_continuity"
+            if completed
+            else "technical_failed"
         )
-        result["business_result_confirmed"] = completed
+        result["business_result_confirmed"] = False
         if action_journal_path is None or not normalized_action_local_id:
             return result
         phase = str(
@@ -1122,16 +1290,56 @@ def process_image_slot(
             observation_id = str(
                 observation.get("observation_id") or ""
             ).strip()
-            image_anchor = (
-                observation.get("image_physical_anchor")
+            trigger_observation_id = str(
+                transaction.get("trigger_observation_id") or ""
+            ).strip()
+            action_frame_observations = [
+                dict(item)
+                for item in (
+                    transaction.get("action_frame_observations") or []
+                )
+                if isinstance(item, dict)
+            ]
+            image_sha256 = str(
+                transaction.get("image_sha256") or ""
+            ).strip().lower()
+            image_sha256_valid = bool(
+                len(image_sha256) == 64
+                and all(
+                    character in "0123456789abcdef"
+                    for character in image_sha256
+                )
+            )
+            expected_business_order = int(
+                normalized_frame_action_binding.get(
+                    "selected_business_screen_order"
+                )
+                or 0
+            )
+            trigger_business_order = transaction.get(
+                "trigger_business_screen_order"
+            )
+            selection_evidence = (
+                transaction.get("current_frame_selection_evidence")
                 if isinstance(
-                    observation.get("image_physical_anchor"), dict
+                    transaction.get("current_frame_selection_evidence"),
+                    dict,
                 )
                 else {}
             )
-            image_fingerprint = str(
-                image_anchor.get("bubble_visual_fingerprint") or ""
-            ).strip()
+            actual_action_rows = [
+                item
+                for item in action_frame_observations
+                if str(item.get("observation_id") or "").strip()
+                == trigger_observation_id
+                and str(item.get("row_kind") or "").strip().lower()
+                == "image_bubble"
+                and str(item.get("sender_role") or "").strip().lower()
+                == str(
+                    normalized_frame_action_binding.get("sender_role")
+                    or ""
+                ).strip().lower()
+            ]
             selected_rows = [
                 item
                 for item in (
@@ -1149,33 +1357,100 @@ def process_image_slot(
                 and str(item.get("pre_observation_id") or "").strip()
                 == observation_id
             ]
-            if (
+            receipt_confirmed = bool(
                 phase == "confirmed"
-                and transaction.get("slot_identity_confirmed") is True
+                and transaction.get("current_frame_target_selected") is True
+                and transaction.get(
+                    "physical_identity_inherited_from_prepare"
+                ) is False
                 and action_id
                 and reserved_id
                 and observation_id
-                and image_fingerprint
+                and trigger_observation_id
+                and image_sha256_valid
+                and isinstance(trigger_business_order, int)
+                and trigger_business_order >= 0
+                and selection_evidence.get("selection_policy")
+                == "worker_approved_current_business_occurrence"
+                and selection_evidence.get(
+                    "physical_identity_inherited_from_prepare"
+                )
+                is False
+                and selection_evidence.get(
+                    "current_business_screen_order"
+                )
+                == trigger_business_order
+                and len(actual_action_rows) == 1
                 and len(selected_rows) == 1
-            ):
-                terminal_payload["confirmed_action_mapping"] = {
+            )
+            if receipt_confirmed:
+                receipt = {
                     "canonical_action_id": action_id,
                     "reserved_worker_stable_id": reserved_id,
+                    "selected_action_token": str(
+                        normalized_frame_action_binding.get(
+                            "selected_action_token"
+                        )
+                        or ""
+                    ),
                     "pre_observation_id": observation_id,
-                    "post_observation_id": observation_id,
+                    "post_observation_id": trigger_observation_id,
+                    "trigger_observation_id": trigger_observation_id,
+                    "physical_identity_inherited_from_prepare": False,
+                    "result_screen_order": trigger_business_order,
                     "binding_confirmed": True,
+                    "image_sha256": image_sha256,
                 }
-                terminal_payload[
-                    "image_visual_fingerprint"
-                ] = image_fingerprint
+                result["_confirmed_image_action_receipt"] = dict(receipt)
+                terminal_payload["confirmed_action_mapping"] = {
+                    key: receipt[key]
+                    for key in (
+                        "canonical_action_id",
+                        "reserved_worker_stable_id",
+                        "selected_action_token",
+                        "pre_observation_id",
+                        "post_observation_id",
+                        "trigger_observation_id",
+                        "physical_identity_inherited_from_prepare",
+                        "result_screen_order",
+                        "binding_confirmed",
+                    )
+                }
+                terminal_payload["image_sha256"] = image_sha256
+                terminal_payload["action_frame_observations"] = (
+                    action_frame_observations
+                )
+                terminal_payload["action_frame_layout_snapshot_id"] = str(
+                    transaction.get("action_frame_layout_snapshot_id")
+                    or ""
+                )
+                terminal_payload["state"] = (
+                    "confirmed_result_pending_continuity"
+                )
+                terminal_payload["media_action_terminal"] = None
+            elif completed:
+                terminal_error_code = "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                terminal_payload.update(
+                    {
+                        "state": "technical_failed",
+                        "media_action_terminal": "technical_failed",
+                        "error_code": terminal_error_code,
+                        "reason_detail": (
+                            "confirmed_image_action_receipt_incomplete"
+                        ),
+                    }
+                )
+                result["business_state"] = "technical_failed"
             update_action_journal_item(
                 action_journal_path,
                 journal_item_id=normalized_action_local_id,
                 action_phase=phase,
-                business_state=result["business_state"],
-                business_result_confirmed=result[
-                    "business_result_confirmed"
-                ],
+                business_state=(
+                    "confirmed_result_pending_continuity"
+                    if receipt_confirmed
+                    else "technical_failed"
+                ),
+                business_result_confirmed=False,
                 error_code=terminal_error_code,
                 terminal_payload=terminal_payload,
             )
@@ -1203,6 +1478,146 @@ def process_image_slot(
                 "image_persisted": False,
             },
         })
+
+    if normalized_frame_action_binding:
+        journal_payload = (
+            read_action_journal(action_journal_path)
+            if action_journal_path is not None
+            else {}
+        )
+        prepare_evidence = (
+            journal_payload.get("prepare_evidence")
+            if isinstance(journal_payload.get("prepare_evidence"), dict)
+            else {}
+        )
+        persisted_binding = (
+            prepare_evidence.get("frame_action_binding")
+            if isinstance(
+                prepare_evidence.get("frame_action_binding"), dict
+            )
+            else {}
+        )
+        items = (
+            journal_payload.get("items")
+            if isinstance(journal_payload.get("items"), dict)
+            else {}
+        )
+        journal_item = (
+            items.get(normalized_action_local_id)
+            if isinstance(items.get(normalized_action_local_id), dict)
+            else {}
+        )
+        observation_id = str(
+            observation.get("observation_id") or ""
+        ).strip()
+        required_text = (
+            "selected_action_token",
+            "pre_frame_id",
+            "selected_pre_observation_id",
+        )
+        binding_invalid = bool(
+            action_journal_path is None
+            or not normalized_action_local_id
+            or int(
+                normalized_frame_action_binding.get("schema_version")
+                or 0
+            )
+            != 1
+            or normalized_frame_action_binding.get("status")
+            != "prepared"
+            or any(
+                not str(normalized_frame_action_binding.get(key) or "").strip()
+                for key in required_text
+            )
+            or str(
+                normalized_frame_action_binding.get(
+                    "selected_pre_observation_id"
+                )
+                or ""
+            ).strip()
+            != observation_id
+            or str(
+                normalized_frame_action_binding.get("message_type") or ""
+            ).strip().lower()
+            != "image"
+            or str(
+                normalized_frame_action_binding.get("sender_role") or ""
+            ).strip().lower()
+            != str(observation.get("sender_role") or "").strip().lower()
+            or normalized_frame_action_binding.get(
+                "physical_identity_inherited_from_prepare"
+            ) is not False
+            or str(
+                normalized_frame_action_binding.get("selection_policy")
+                or ""
+            ).strip()
+            != "worker_approved_current_business_occurrence"
+            or not isinstance(
+                normalized_frame_action_binding.get(
+                    "selected_business_screen_order"
+                ),
+                int,
+            )
+            or int(
+                normalized_frame_action_binding.get(
+                    "selected_business_screen_order"
+                )
+            )
+            < 0
+            or not isinstance(
+                normalized_frame_action_binding.get(
+                    "ordered_frame_observations"
+                ),
+                list,
+            )
+            or not normalized_frame_action_binding.get(
+                "ordered_frame_observations"
+            )
+            or persisted_binding != normalized_frame_action_binding
+            or str(journal_payload.get("action_kind") or "") != "image"
+            or not str(
+                journal_payload.get("canonical_action_id") or ""
+            ).strip()
+            or not str(
+                journal_payload.get("reserved_worker_stable_id") or ""
+            ).strip()
+            or str(journal_item.get("action_phase") or "not_attempted")
+            != "not_attempted"
+        )
+        if binding_invalid:
+            current_phase = str(
+                journal_item.get("action_phase") or "not_attempted"
+            ).strip()
+            return {
+                "state": "failed",
+                "reason": "C2_IMAGE_EXECUTE_CONTRACT_INVALID",
+                "action_phase": current_phase,
+                "business_state": (
+                    str(journal_item.get("business_state") or "failed")
+                    if current_phase != "not_attempted"
+                    else "not_attempted"
+                ),
+                "business_result_confirmed": False,
+                "ui_action_performed": False,
+                "diagnostics": {
+                    "schema_version": 1,
+                    "trace_id": resolved_trace_id,
+                    "total_duration_ms": 0,
+                    "events": [
+                        {
+                            "sequence": 1,
+                            "stage": "image_frame_action_binding",
+                            "status": "failed",
+                            "offset_ms": 0,
+                            "reason": (
+                                "C2_IMAGE_EXECUTE_CONTRACT_INVALID"
+                            ),
+                            "image_persisted": False,
+                        }
+                    ],
+                    "image_persisted": False,
+                },
+            }
 
     role = str(observation.get("sender_role") or "").strip().lower()
     role_source = str(
@@ -1310,9 +1725,7 @@ def process_image_slot(
             "failed",
             "vision_window_context_missing",
         )
-    if not isinstance(image_physical_anchor, dict) or not str(
-        image_physical_anchor.get("bubble_visual_fingerprint") or ""
-    ).strip():
+    if not isinstance(image_physical_anchor, dict):
         return early_result(
             "failed",
             "C2_IMAGE_SLOT_RECONFIRM_FAILED",
@@ -1371,6 +1784,28 @@ def process_image_slot(
                 "bubble_rect": bubble_rect,
                 "image_physical_anchor": dict(image_physical_anchor),
                 "message_id": str(observation.get("observation_id") or ""),
+                **(
+                    {
+                        "selected_action_token": str(
+                            normalized_frame_action_binding.get(
+                                "selected_action_token"
+                            )
+                            or ""
+                        ),
+                        "expected_business_screen_order": int(
+                            normalized_frame_action_binding.get(
+                                "selected_business_screen_order"
+                            )
+                        ),
+                    }
+                    if normalized_frame_action_binding
+                    else {}
+                ),
+                "c2_operation_phase": str(
+                    observation.get("_c2_operation_phase")
+                    or "authorized_read"
+                ),
+                "message_viewport_guard_required": True,
                 "customer_text": "客户发送了一张图片" if role == "customer" else "销售发送了一张图片",
                 "config": runtime_config,
                 "cancel_check": cancel_check,

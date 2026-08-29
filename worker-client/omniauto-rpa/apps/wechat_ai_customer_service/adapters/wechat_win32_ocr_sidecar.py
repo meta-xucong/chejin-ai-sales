@@ -2,9 +2,9 @@
 
 This adapter is designed as the primary transport because it relies only on
 the top-level Win32 window, screenshots, OCR, clipboard paste, and guarded
-click/input flows. It is the Windows adaptation of WeChat control. Windows 1920x1080
-WeChat has different UI geometry and should use a separate platform adapter
-rather than reusing these coordinates blindly.
+click/input flows. Every physical action uses a per-frame dynamic layout
+snapshot and the shared coordinate converter. No reference-resolution
+coordinate model is retained or allowed to authorize a physical click.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import argparse
 import ctypes
 from difflib import SequenceMatcher
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -79,6 +80,15 @@ from apps.wechat_ai_customer_service.adapters.add_friend_artifacts import (
     ADD_FRIEND_ENTRY_CLICK_PLAN_JSON,
     add_friend_route_artifact_root,
 )
+from apps.wechat_ai_customer_service.adapters.message_viewport_projection import (
+    MESSAGE_VIEWPORT_DIGEST_SCHEMA_VERSION,
+    SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION,
+    normalized_message_viewport_sequence as _shared_message_viewport_sequence,
+    normalized_business_message_sequence as _shared_business_message_sequence,
+    ordered_message_viewport_observations as _shared_ordered_message_viewport_observations,
+    stable_business_content_signature as _shared_business_content_signature,
+    business_media_state as _shared_business_media_state,
+)
 from apps.wechat_ai_customer_service.adapters.add_friend_contract import (
     normalize_add_friend_query,
     validate_add_friend_entry_click_contract,
@@ -95,15 +105,10 @@ from apps.wechat_ai_customer_service.adapters.add_friend_flow import (
 )
 from apps.wechat_ai_customer_service.adapters.add_friend_layout import (
     invite_form_field_verification,
-    plus_entry_target as layout_plus_entry_target,
     semantic_invite_form_targets,
-    windows_1080p_reference_plus_point,
-    windows_plus_point,
 )
 from apps.wechat_ai_customer_service.adapters.add_friend_locator import (
     LOCATOR_RESULT_FIELDS,
-    fixed_geometry_locator,
-    geometry_fallback_locator,
     make_locator_result,
     ocr_item_locator,
 )
@@ -164,6 +169,7 @@ from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_vis
 from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_metrics as win32_ocr_window_metrics
 from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import windowing as win32_ocr_windowing
 from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import add_friend_windows as win32_ocr_add_friend_windows
+from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout as win32_ocr_layout
 
 try:
     from rapidocr_onnxruntime import RapidOCR
@@ -175,8 +181,12 @@ except Exception as exc:  # pragma: no cover - OCR is only needed for live sidec
 
 DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX = 95
 OCR_MIN_CONFIDENCE = 0.45
-SIDECAR_BASE_ACTIONS = ("status", "capabilities", "sessions", "open-chat", "messages", "send", "recover-render", "voice-transcribe")
+SIDECAR_BASE_ACTIONS = ("status", "capabilities", "normalize-window", "calibration-status", "sessions", "open-chat", "messages", "send", "recover-render", "voice-transcribe")
 SIDECAR_ACTION_CHOICES = (*SIDECAR_BASE_ACTIONS, *ADD_FRIEND_ROUTES)
+PASSIVE_PROBE_ACTIONS = frozenset({"status", "capabilities", "calibration-status", "sessions"})
+ACTIVE_BUSINESS_ACTIONS = frozenset(
+    {"open-chat", "messages", "voice-transcribe", "recover-render", "send", *ADD_FRIEND_ROUTES}
+)
 SEND_GUARD_PATH = PROJECT_ROOT / "runtime" / "wechat_win32_ocr_send_guard.json"
 UI_ACTION_GUARD_PATH = PROJECT_ROOT / "runtime" / "wechat_win32_ocr_ui_action_guard.json"
 UI_ACTION_AUDIT_PATH = PROJECT_ROOT / "runtime" / "wechat_win32_ocr_ui_actions.jsonl"
@@ -184,13 +194,19 @@ _LAST_ACTIVATE_MONOTONIC_BY_HWND: dict[int, float] = {}
 _LAST_RPA_ACTION_STATE: dict[str, Any] = {}
 _LAST_OPEN_CHAT_TIMING: dict[str, Any] = {}
 _LAST_SESSION_ACTIVATION_TIMING: dict[str, Any] = {}
+_LAYOUT_SNAPSHOT_STORE = win32_ocr_layout.LayoutSnapshotStore()
+_LATEST_LAYOUT_SNAPSHOT_BY_HWND: dict[int, str] = {}
+_LAYOUT_SNAPSHOT_ID_BY_IMAGE_ID: dict[int, str] = {}
+_DPI_AWARENESS_STATUS: dict[str, Any] = {}
+STARTUP_CALIBRATION_PATH = Path(
+    os.getenv("CHEJIN_WECHAT_STARTUP_CALIBRATION_PATH")
+    or (PROJECT_ROOT / "runtime" / "wechat_startup_layout_calibration_v0.9.35.json")
+)
 RENDER_RECOVERY_GUARD_PATH = PROJECT_ROOT / "runtime" / "wechat_win32_ocr_render_recovery_guard.json"
 MIN_SEND_CLIENT_WIDTH = 700
 MIN_SEND_CLIENT_HEIGHT = 720
 LOGIN_WINDOW_MAX_WIDTH = 560
 LOGIN_WINDOW_MAX_HEIGHT = 680
-DEFAULT_SAFE_WINDOW_WIDTH = 980
-DEFAULT_SAFE_WINDOW_HEIGHT = 860
 MIN_SAFE_WINDOW_WIDTH = MIN_SEND_CLIENT_WIDTH
 MIN_SAFE_WINDOW_HEIGHT = MIN_SEND_CLIENT_HEIGHT
 MAX_SAFE_WINDOW_WIDTH = 2560
@@ -214,6 +230,7 @@ DEFAULT_UI_ACTION_NEAR_POINT_GAP_MS = 720
 DEFAULT_UI_ACTION_NEAR_POINT_SOFT_LIMIT = 2
 VOICE_TRANSCRIBE_TEXT_TOKENS = ("转文字", "语音转文字", "转为文字", "转写")
 VOICE_TRANSCRIBE_COLLAPSE_TEXT_TOKENS = ("收起文字", "收起")
+VOICE_TRANSCRIPT_EVIDENCE_MAX_READS = 24
 CHAT_INFO_PANEL_TEXT_TOKENS = ("查找聊天内容", "消息免打扰", "置顶聊天", "清空聊天记录")
 TEXT_MESSAGE_CONTEXT_MENU_TOKENS = ("复制", "放大阅读", "翻译", "搜一搜", "转发")
 AVATAR_CONTEXT_MENU_TOKENS = ("拍一拍",)
@@ -248,6 +265,38 @@ C2_SOURCE_MESSAGE_TRANSPORT_FIELDS = frozenset(
 C2_VOICE_ACTION_BINDING_CONTRACT = dict(
     _C2_GENERATED_SCHEMA["voice_action_binding_contract"]
 )
+C2_FRAME_ACTION_BINDING_CONTRACT = dict(
+    _C2_GENERATED_SCHEMA["frame_action_binding_contract"]
+)
+C2_SIDECAR_FORBIDDEN_MESSAGE_IDENTITY_FIELDS = frozenset(
+    str(value)
+    for value in C2_FRAME_ACTION_BINDING_CONTRACT[
+        "sidecar_must_not_return"
+    ]
+)
+
+
+def sanitize_sidecar_contract_output(value: Any) -> Any:
+    """Remove Worker-owned durable identity fields at the Sidecar boundary.
+
+    OmniAuto still builds a legacy ``messages`` projection for internal OCR
+    compatibility. That projection may contain its historical frame-local
+    ``source_message_key`` inside both the record and ``message_envelope``.
+    Those values are not business identities and must never cross the formal
+    Sidecar -> Worker boundary. Sanitize the complete JSON result so every
+    action route enforces the same ownership rule without weakening Worker's
+    contract validator.
+    """
+
+    if isinstance(value, dict):
+        return {
+            str(key): sanitize_sidecar_contract_output(child)
+            for key, child in value.items()
+            if str(key) not in C2_SIDECAR_FORBIDDEN_MESSAGE_IDENTITY_FIELDS
+        }
+    if isinstance(value, list):
+        return [sanitize_sidecar_contract_output(child) for child in value]
+    return value
 C2_FRAME_ACTION_BINDING_CONTAINER = str(
     C2_VOICE_ACTION_BINDING_CONTRACT["frame_binding_container"]
 )
@@ -306,7 +355,6 @@ DEFAULT_SEND_TRIGGER_MODE = win32_ocr_env.DEFAULT_SEND_TRIGGER_MODE
 DEFAULT_STRICT_SEND_FOCUS_GUARD = True
 DEFAULT_FOCUS_CLICK_FALLBACK = True
 DEFAULT_ALLOW_UNKNOWN_FOREGROUND_GUARD = True
-SEND_WINDOW_FOCUS_RECOVERY_DELAYS_SECONDS = (0.30, 0.70)
 INPUT_TEXT_DARK_RATIO_MIN = 0.0025
 INPUT_TEXT_SOFT_BLANK_DARK_RATIO_MAX = 0.035
 INPUT_TEXT_SOFT_BLANK_MEAN_MIN = 242.0
@@ -509,6 +557,7 @@ def main() -> int:
     parser.add_argument("--selected-pre-observation-id", default="")
     parser.add_argument("--selected-action-token", default="")
     parser.add_argument("--selected-target-fingerprint", default="")
+    parser.add_argument("--message-viewport-change-digest", default="")
     parser.add_argument("--target", help="Chat name for messages/send.")
     parser.add_argument("--session-key", default="", help="Internal session key for row-level RPA targeting.")
     parser.add_argument(
@@ -555,6 +604,22 @@ def main() -> int:
         help="Skip rate guard reservation for controlled loopback simulation only.",
     )
     parser.add_argument("--history-load-times", type=int, default=0, help="Scroll upward this many times before reading messages.")
+    parser.add_argument(
+        "--chat-fact-roi-ocr",
+        action="store_true",
+        help=(
+            "For one-frame C3 pre-send reads, OCR only the calibrated title, "
+            "message viewport and input regions of the captured frame."
+        ),
+    )
+    parser.add_argument(
+        "--same-frame-full-ocr-evidence",
+        default="",
+        help=(
+            "Authenticated JSON evidence for full OCR replay of the exact "
+            "persisted pre-send frame."
+        ),
+    )
     parser.add_argument("--history-mode", default="", help="History loading strategy, e.g. anchor_until_found.")
     parser.add_argument("--anchor-id", action="append", default=[], help="Message id anchor to stop bounded history search.")
     parser.add_argument("--anchor-content-key", action="append", default=[], help="Normalized customer message content key anchor.")
@@ -580,6 +645,7 @@ def main() -> int:
         payload = run_action(args)
     except Exception as exc:
         payload = exception_payload_for_sidecar(exc, state="win32_ocr_failed")
+    payload = sanitize_sidecar_contract_output(payload)
 
     logs = captured.getvalue().strip()
     if logs:
@@ -715,6 +781,7 @@ def try_activate_visible_candidate_from_equivalent_frame(
         hwnd=hwnd,
         geometry=geometry,
         screenshot_path=screenshot_path,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
     )
     sidebar_digest_equal = bool(
         str(current.get("sidebar_sha256") or "")
@@ -744,7 +811,7 @@ def try_activate_visible_candidate_from_equivalent_frame(
             target=clean_remark,
             exact=False,
             geometry=geometry,
-            default_click_x=session_click_x_for_geometry(geometry),
+            default_click_x=0,
             artifact_dir=artifact_dir,
         )
     except Exception as exc:
@@ -813,6 +880,7 @@ def locate_chat_target_for_c2(
     sidecar_run_id: str,
     failure_state: str,
     failure_error_code: str,
+    chat_fact_roi_ocr: bool = False,
 ) -> dict[str, Any]:
     clean_target = str(target or "").strip()
     clean_session_key = str(session_key or "").strip()
@@ -820,6 +888,7 @@ def locate_chat_target_for_c2(
     normalized_mode = str(target_mode or "").strip().lower() or "visible"
     visible_candidate = visible_session_candidate if isinstance(visible_session_candidate, dict) else {}
     targeting: dict[str, Any] = {}
+    chat_fact_seed: dict[str, Any] | None = None
     if visible_candidate.get("_parse_error"):
         targeting["visible_session_candidate_parse_error"] = visible_candidate.get("_parse_error")
         visible_candidate = {}
@@ -851,6 +920,10 @@ def locate_chat_target_for_c2(
         if not ok:
             payload["error_code"] = error_code or failure_error_code
             payload["error"] = error or "The target chat was not confirmed."
+        elif isinstance(chat_fact_seed, dict):
+            # Process-local only. run_action consumes this before JSON output
+            # so the exact frame can become the initial message snapshot.
+            payload["_chat_fact_seed"] = chat_fact_seed
         if artifact_dir and not payload.get("review_path"):
             try:
                 review_payload = {
@@ -894,6 +967,7 @@ def locate_chat_target_for_c2(
             remark_code=clean_remark_code,
             artifact_dir=artifact_dir,
             sidecar_run_id=sidecar_run_id,
+            expected_session_key=clean_session_key,
         )
         opened = bool(targeting.get("ok"))
         validation = targeting.get("validation") if isinstance(targeting.get("validation"), dict) else None
@@ -917,12 +991,85 @@ def locate_chat_target_for_c2(
 
     if normalized_mode == "current":
         validation_target = clean_remark_code or clean_target
-        validation = validate_active_send_target(
-            hwnd,
-            validation_target,
-            exact=False if clean_remark_code else bool(exact),
-            artifact_dir=artifact_dir,
-        )
+        validation_exact = False if clean_remark_code else bool(exact)
+        if chat_fact_roi_ocr and env_flag(
+            "CHEJIN_C3_PRE_SEND_ROI_REUSE_ENABLED",
+            default=True,
+        ):
+            current_shot, current_path = capture_wechat(
+                hwnd,
+                artifact_dir=artifact_dir,
+                label="current_chat_fact",
+            )
+            current_ocr_started = time.perf_counter()
+            current_items, current_plan = run_ocr_for_chat_fact_frame(
+                current_shot,
+                purpose="current_chat_fact",
+                source="locate_chat_target_for_c2",
+                enabled=True,
+            )
+            current_ocr_duration_ms = round(
+                (time.perf_counter() - current_ocr_started) * 1000
+            )
+            validation = validate_active_send_target(
+                hwnd,
+                validation_target,
+                exact=validation_exact,
+                artifact_dir=artifact_dir,
+                screenshot=current_shot,
+                ocr_items=current_items,
+                screenshot_path=current_path,
+            )
+            if (
+                not c2_target_activation_confirmed(validation)
+                and str(current_plan.get("source") or "")
+                == "chat_fact_roi"
+            ):
+                fallback_started = time.perf_counter()
+                current_items = run_ocr_traced(
+                    current_shot,
+                    "current_chat_fact_fallback_full",
+                    source="locate_chat_target_for_c2",
+                )
+                current_ocr_duration_ms += round(
+                    (time.perf_counter() - fallback_started) * 1000
+                )
+                current_plan = {
+                    "source": "full_fallback",
+                    "regions": ["full_frame"],
+                    "ocr_call_count": int(
+                        current_plan.get("ocr_call_count") or 0
+                    )
+                    + 1,
+                    "fallback_reason": "target_confirmation_insufficient",
+                }
+                validation = validate_active_send_target(
+                    hwnd,
+                    validation_target,
+                    exact=validation_exact,
+                    artifact_dir=artifact_dir,
+                    screenshot=current_shot,
+                    ocr_items=current_items,
+                    screenshot_path=current_path,
+                )
+            if c2_target_activation_confirmed(validation):
+                chat_fact_seed = {
+                    "screenshot": current_shot,
+                    "screenshot_path": current_path,
+                    "ocr_items": list(current_items),
+                    "ocr_plan": dict(current_plan),
+                    "ocr_call_count": int(
+                        current_plan.get("ocr_call_count") or 0
+                    ),
+                    "ocr_total_duration_ms": current_ocr_duration_ms,
+                }
+        else:
+            validation = validate_active_send_target(
+                hwnd,
+                validation_target,
+                exact=validation_exact,
+                artifact_dir=artifact_dir,
+            )
         if not c2_target_activation_confirmed(validation):
             admission_code, admission_error = c2_target_admission_error(validation, failure_error_code)
             return finish(
@@ -1014,6 +1161,10 @@ def locate_chat_target_for_c2(
             artifact_dir=artifact_dir,
             session_key=clean_session_key,
             semantic_target=clean_remark_code,
+            sidecar_run_id=sidecar_run_id,
+            allow_merged_remark_search=bool(
+                normalized_mode == "visible" and clean_remark_code
+            ),
         )
         validation = None
     initial_title_evidence = _LAST_OPEN_CHAT_TIMING.get("open_chat_initial_active_evidence")
@@ -1155,6 +1306,13 @@ def parse_visible_session_candidate_arg(raw: Any) -> dict[str, Any] | None:
 
 def run_action(args: argparse.Namespace) -> dict[str, Any]:
     action = str(args.action or "").strip().lower()
+    if action not in set(SIDECAR_ACTION_CHOICES):
+        return {
+            "ok": False,
+            "online": False,
+            "adapter": "win32_ocr",
+            "state": "unsupported_action",
+        }
     if action in ADD_FRIEND_ROUTES:
         validation = validate_add_friend_entry_click_contract(
             phone=str(args.phone or ""),
@@ -1181,8 +1339,22 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
             "state": "pywin32_unavailable",
             "error": _WIN32_IMPORT_ERROR,
         }
+    if action == "normalize-window":
+        dpi_awareness = ensure_dpi_awareness_status()
+        if not dpi_awareness.get("per_monitor_aware"):
+            failure = startup_calibration_failure_payload(
+                {
+                    "skipped": True,
+                    "reason": "per_monitor_dpi_awareness_not_verified",
+                },
+                {},
+                reason="per_monitor_dpi_awareness_not_verified",
+            )
+            failure["dpi_awareness"] = dpi_awareness
+            return failure
     passive_probe = use_passive_probe_mode(action)
-    probe = ensure_visible_wechat_window(interactive=not passive_probe)
+    active_business_action = action in ACTIVE_BUSINESS_ACTIONS
+    probe = ensure_visible_wechat_window(interactive=action == "normalize-window")
     if not probe.get("visible_main_windows"):
         if wechat_main_window_is_tray_hidden(probe):
             return {
@@ -1206,7 +1378,18 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
             "window_probe": probe,
             "error": "No visible WeChat main window was found.",
         }
-    window = select_primary_visible_main_window(probe)
+    if action == "normalize-window" and len(probe.get("visible_main_windows") or []) != 1:
+        return {
+            "ok": False,
+            "online": False,
+            "adapter": "win32_ocr",
+            "state": "window_normalization_failed",
+            "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+            "reason": "visible_main_window_not_unique",
+            "visible_main_count": len(probe.get("visible_main_windows") or []),
+            "window_probe": probe,
+        }
+    window = select_primary_visible_main_window(probe) or {}
     if not window:
         return {
             "ok": False,
@@ -1229,23 +1412,104 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     probe["passive_probe"] = passive_probe
-    if not passive_probe:
+    if active_business_action:
+        # Preserve the gray-v0.9.20 production entry order.  Activation is an
+        # entry action only; popup/menu HWNDs may legitimately become the
+        # foreground target later in the unchanged business transaction.
+        activate_window(hwnd)
+        probe["business_window_activation"] = {
+            "attempted": True,
+            "hwnd": hwnd,
+            "success_gate_added": False,
+        }
+        calibration_binding = calibrated_business_window_binding(
+            probe,
+            selected_window=window,
+        )
+        if not calibration_binding.get("ok"):
+            return startup_calibration_failure_payload(
+                probe,
+                calibration_binding.get("calibration") or {},
+                reason=str(
+                    calibration_binding.get("reason")
+                    or "startup_calibration_missing_or_stale"
+                ),
+            )
+    # v0.9.35 has exactly one geometry owner: the startup normalize action.
+    # C1-C4 must never move, resize, restore, or re-normalize the window.
+    if action == "normalize-window":
+        blocking_windows: list[dict[str, Any]] = []
+        for candidate in probe.get("visible_windows") or []:
+            candidate_hwnd = int(candidate.get("hwnd") or 0)
+            if not candidate_hwnd or candidate_hwnd == hwnd:
+                continue
+            try:
+                candidate_geometry = get_window_geometry(candidate_hwnd)
+            except Exception:
+                candidate_geometry = {}
+            if int(candidate_geometry.get("width") or 0) < 160 or int(candidate_geometry.get("height") or 0) < 80:
+                continue
+            blocking_windows.append(
+                {
+                    "hwnd": candidate_hwnd,
+                    "title": str(candidate.get("title") or ""),
+                    "class_name": str(candidate.get("class_name") or ""),
+                    "geometry": candidate_geometry,
+                }
+            )
+        if blocking_windows:
+            return {
+                "ok": False,
+                "online": True,
+                "adapter": "win32_ocr",
+                "state": "window_normalization_failed",
+                "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+                "reason": "blocking_wechat_popup_visible",
+                "blocking_windows": blocking_windows,
+                "window_probe": probe,
+            }
         foreground_blank_dismissal = dismiss_blank_foreground_window_before_activation(hwnd, artifact_dir=args.artifact_dir)
         if foreground_blank_dismissal.get("attempted"):
             probe["foreground_blank_dismissal"] = foreground_blank_dismissal
         activate_window(hwnd)
-        normalized_window = normalize_wechat_window(hwnd)
+        normalized_window = normalize_wechat_window(
+            hwnd,
+            allow_move=True,
+        )
         probe["window_normalization"] = normalized_window
+        if not normalized_window.get("ok") or not normalized_window.get("enabled", True):
+            return {
+                "ok": False,
+                "online": False,
+                "adapter": "win32_ocr",
+                "state": "window_normalization_failed",
+                "error_code": str(
+                    normalized_window.get("error_code")
+                    or win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED
+                ),
+                "reason": str(normalized_window.get("reason") or "window_normalization_failed"),
+                "window_probe": probe,
+            }
         if normalized_window.get("applied"):
             humanized_action_sleep(210, 330)
         quick_login_auto_enter = env_flag(
             "WECHAT_WIN32_OCR_QUICK_LOGIN_AUTO_ENTER",
             default=DEFAULT_QUICK_LOGIN_AUTO_ENTER,
         )
-        first_business_frame_has_full_health_gate = action == "open-chat" or (
+        geometry_only_normalization = action == "normalize-window"
+        first_business_frame_has_full_health_gate = action in ADD_FRIEND_ROUTES or action == "open-chat" or (
             action in {"messages", "voice-transcribe"} and bool(getattr(args, "target", ""))
         )
-        if first_business_frame_has_full_health_gate and not quick_login_auto_enter:
+        if geometry_only_normalization:
+            # Startup normalization owns geometry only. The immediately
+            # following status frame is the single source for login/render
+            # health, so do not capture the unchanged window twice here.
+            quick_login = {
+                "attempted": False,
+                "detected": False,
+                "reason": "deferred_to_status_probe",
+            }
+        elif first_business_frame_has_full_health_gate and not quick_login_auto_enter:
             # These actions all begin with a fresh full-frame OCR gate before
             # any click. Reuse that business frame for login/blank/shell checks
             # instead of taking an unchanged quick-login frame first.
@@ -1279,6 +1543,63 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
         humanized_action_sleep(35, 80)
     if action == "status":
         return status_payload(hwnd, probe, artifact_dir=args.artifact_dir)
+    if action == "calibration-status":
+        calibration_state = validate_startup_calibration_state(hwnd)
+        return {
+            "ok": bool(calibration_state.get("ok")),
+            "online": True,
+            "adapter": "win32_ocr",
+            "state": (
+                "startup_layout_calibration_current"
+                if calibration_state.get("ok")
+                else "startup_layout_calibration_stale"
+            ),
+            "error_code": (
+                ""
+                if calibration_state.get("ok")
+                else win32_ocr_layout.ERROR_STARTUP_CALIBRATION_FAILED
+            ),
+            "reason": str(calibration_state.get("reason") or ""),
+            "startup_layout_calibration": calibration_state.get("calibration") or {},
+            "current": calibration_state.get("current") or {},
+            "screenshot_call_count": 0,
+            "ocr_call_count": 0,
+            "no_clicks_performed": True,
+        }
+    if action == "normalize-window":
+        normalization = probe.get("window_normalization") if isinstance(probe.get("window_normalization"), dict) else {}
+        calibration_result = (
+            build_and_store_startup_calibration(hwnd, artifact_dir=args.artifact_dir)
+            if normalization.get("ok")
+            else {}
+        )
+        ready = bool(normalization.get("ok") and calibration_result.get("ok"))
+        return {
+            "ok": ready,
+            "online": ready,
+            "adapter": "win32_ocr",
+            "state": "startup_layout_calibrated" if ready else "startup_layout_calibration_failed",
+            "error_code": str(
+                calibration_result.get("error_code")
+                or normalization.get("error_code")
+                or ("" if ready else win32_ocr_layout.ERROR_STARTUP_CALIBRATION_FAILED)
+            ),
+            "reason": str(
+                calibration_result.get("reason")
+                or normalization.get("reason")
+                or ("" if ready else "startup_layout_calibration_failed")
+            ),
+            "window_normalization": normalization,
+            "dpi_awareness": ensure_dpi_awareness_status(),
+            "startup_layout_calibration": dict(
+                calibration_result.get("startup_layout_calibration") or {}
+            ),
+            "readiness": {"ok": ready, "login_state": "logged_in" if ready else "unknown"},
+            "screenshot_call_count": int(calibration_result.get("screenshot_call_count") or 0),
+            "ocr_call_count": int(calibration_result.get("ocr_call_count") or 0),
+            "no_clicks_performed": True,
+            "window_probe": probe,
+        }
     if action == "capabilities":
         return capabilities_payload(hwnd, probe, artifact_dir=args.artifact_dir)
     if action == "recover-render":
@@ -1320,7 +1641,11 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
             sidecar_run_id=clean_sidecar_run_id,
             failure_state="target_not_confirmed",
             failure_error_code="TARGET_NOT_CONFIRMED",
+            chat_fact_roi_ocr=bool(
+                getattr(args, "chat_fact_roi_ocr", False)
+            ),
         )
+        chat_fact_seed = locate.pop("_chat_fact_seed", None)
         result = {
             **locate,
             "adapter": "win32_ocr",
@@ -1332,11 +1657,19 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
         if locate.get("ok") and bool(getattr(args, "capture_initial_messages", False)):
             guard = locate.get("guard") if isinstance(locate.get("guard"), dict) else {}
             validation_target = str(args.remark_code or "").strip() or str(args.target or "").strip()
-            seed = consume_target_ready_prevalidation_ocr_seed(
-                hwnd=hwnd,
-                target=validation_target,
-                exact=False if str(args.remark_code or "").strip() else bool(args.exact),
-                geometry=guard.get("geometry") if isinstance(guard.get("geometry"), dict) else get_window_geometry(hwnd),
+            seed = (
+                chat_fact_seed
+                if isinstance(chat_fact_seed, dict)
+                else consume_target_ready_prevalidation_ocr_seed(
+                    hwnd=hwnd,
+                    target=validation_target,
+                    exact=False
+                    if str(args.remark_code or "").strip()
+                    else bool(args.exact),
+                    geometry=guard.get("geometry")
+                    if isinstance(guard.get("geometry"), dict)
+                    else get_window_geometry(hwnd),
+                )
             )
             if isinstance(seed, dict):
                 screenshot = seed.get("screenshot")
@@ -1353,6 +1686,13 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
                         "screenshot_path": str(seed.get("screenshot_path") or ""),
                         "screenshot": screenshot,
                         "ocr_items": ocr_items,
+                        "ocr_plan": dict(seed.get("ocr_plan") or {}),
+                        "ocr_call_count": int(
+                            seed.get("ocr_call_count") or 0
+                        ),
+                        "ocr_total_duration_ms": seed.get(
+                            "ocr_total_duration_ms"
+                        ),
                         "messages": parsed_messages,
                         "visible_untranscribed_voice": visible_untranscribed_voice_hint(
                             screenshot,
@@ -1394,7 +1734,74 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
         single_frame_confirmation = bool(args.target and target_mode == "current")
         targeting: dict[str, Any] = {}
         locate: dict[str, Any] = {}
-        if args.target and not single_frame_confirmation:
+        same_frame_seed: dict[str, Any] | None = None
+        same_frame_raw = str(
+            getattr(args, "same_frame_full_ocr_evidence", "") or ""
+        ).strip()
+        if same_frame_raw:
+            if (
+                not single_frame_confirmation
+                or not str(args.remark_code or "").strip()
+                or not env_flag(
+                    "CHEJIN_C3_PRE_SEND_ROI_REUSE_ENABLED",
+                    default=True,
+                )
+            ):
+                return {
+                    "ok": False,
+                    "online": True,
+                    "adapter": "win32_ocr",
+                    "state": "same_frame_full_ocr_replay_rejected",
+                    "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+                    "reason": "same_frame_replay_not_authorized_for_current_short_code",
+                    "ui_action_performed": False,
+                }
+            same_frame_replay = load_verified_same_frame_full_ocr_seed(
+                hwnd,
+                same_frame_raw,
+                artifact_dir=args.artifact_dir,
+                target=str(args.remark_code or "").strip(),
+            )
+            if not same_frame_replay.get("ok"):
+                return {
+                    **same_frame_replay,
+                    "online": True,
+                    "adapter": "win32_ocr",
+                    "state": "same_frame_full_ocr_replay_failed",
+                    "sidecar_run_id": clean_sidecar_run_id,
+                    "ui_action_performed": False,
+                }
+            target_validation = same_frame_replay.get("target_validation")
+            if not c2_target_activation_confirmed(
+                target_validation
+                if isinstance(target_validation, dict)
+                else None
+            ):
+                return {
+                    "ok": False,
+                    "online": True,
+                    "adapter": "win32_ocr",
+                    "state": "same_frame_full_ocr_replay_failed",
+                    "error_code": "TARGET_NOT_CONFIRMED_FOR_MESSAGES",
+                    "reason": "same_frame_private_short_code_not_confirmed",
+                    "ui_action_performed": False,
+                }
+            same_frame_seed = dict(
+                same_frame_replay.get("seed_snapshot") or {}
+            )
+            targeting = {
+                "same_frame_full_ocr_replay": {
+                    "ok": True,
+                    "frame_id": same_frame_replay.get("frame_id"),
+                    "screenshot_path": same_frame_replay.get(
+                        "screenshot_path"
+                    ),
+                    "private_short_code_confirmed": True,
+                    "new_capture_performed": False,
+                    "ui_action_performed": False,
+                }
+            }
+        elif args.target and not single_frame_confirmation:
             locate = locate_chat_target_for_c2(
                 hwnd,
                 target=args.target,
@@ -1460,6 +1867,11 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
             confirm_exact=False if str(args.remark_code or "").strip() else bool(args.exact),
             expected_confirmed_self_text=str(
                 args.expected_confirmed_self_text or ""
+            ),
+            seed_snapshot=same_frame_seed,
+            chat_fact_roi_ocr=bool(
+                getattr(args, "chat_fact_roi_ocr", False)
+                and same_frame_seed is None
             ),
         )
         if args.target:
@@ -1599,6 +2011,9 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
                 selected_target_fingerprint=str(
                     getattr(args, "selected_target_fingerprint", "") or ""
                 ).strip(),
+                message_viewport_change_digest=str(
+                    getattr(args, "message_viewport_change_digest", "") or ""
+                ).strip(),
             )
         payload.setdefault(
             "observation_schema_version", C2_OBSERVATION_SCHEMA_VERSION
@@ -1712,11 +2127,90 @@ def run_action(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def use_passive_probe_mode(action: str) -> bool:
-    if action in {"status", "capabilities", "sessions"}:
-        return env_flag("WECHAT_WIN32_OCR_PASSIVE_PROBE", default=True)
-    if not add_friend_route_uses_passive_probe(action):
-        return False
-    return env_flag("WECHAT_WIN32_OCR_PASSIVE_PROBE", default=True)
+    return str(action or "").strip().lower() in PASSIVE_PROBE_ACTIONS
+
+
+def startup_calibration_failure_payload(
+    probe: dict[str, Any],
+    calibration: dict[str, Any],
+    *,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "online": True,
+        "adapter": "win32_ocr",
+        "state": "startup_layout_calibration_failed",
+        "error_code": win32_ocr_layout.ERROR_STARTUP_CALIBRATION_FAILED,
+        "reason": str(reason or "startup_calibration_missing_or_stale"),
+        "startup_layout_calibration": dict(calibration or {}),
+        "no_clicks_performed": True,
+        "mouse_call_count": 0,
+        "keyboard_call_count": 0,
+        "clipboard_call_count": 0,
+        "message_fact_created": False,
+        "brain_called": False,
+        "business_handoff_created": False,
+        "manual_action_required": "restart_chejin_worker_client",
+        "automatic_window_move_attempted": False,
+        "automatic_recalibration_attempted": False,
+        "window_probe": probe,
+    }
+
+
+def calibrated_business_window_binding(
+    probe: dict[str, Any],
+    *,
+    selected_window: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve exactly the WeChat HWND persisted by startup calibration.
+
+    This is metadata-only: no screenshot, OCR, focus, restore, move, resize,
+    normalization, or calibration is permitted here.
+    """
+
+    calibration = (
+        win32_ocr_layout.read_startup_layout_calibration(STARTUP_CALIBRATION_PATH)
+        or {}
+    )
+    if not calibration.get("executable"):
+        return {
+            "ok": False,
+            "reason": "startup_calibration_missing",
+            "startup_calibration_missing": True,
+            "calibration": calibration,
+        }
+    target_hwnd = int(calibration.get("hwnd") or 0)
+    # Keep gray-v0.9.20 window selection semantics: hidden Weixin shells are
+    # diagnostic only and must not make a single visible chat window
+    # non-executable.  The startup calibration still owns identity; the
+    # selected visible HWND must match it exactly.
+    window = selected_window
+    if not isinstance(window, dict) or int(window.get("hwnd") or 0) <= 0:
+        return {
+            "ok": False,
+            "reason": "visible_wechat_main_window_not_found",
+            "target_hwnd": target_hwnd,
+            "visible_main_count": len(probe.get("visible_main_windows") or []),
+            "calibration": calibration,
+        }
+    window = dict(window)
+    if int(window.get("hwnd") or 0) != target_hwnd:
+        return {
+            "ok": False,
+            "reason": "startup_calibration_hwnd_changed",
+            "target_hwnd": target_hwnd,
+            "actual_hwnd": int(window.get("hwnd") or 0),
+            "calibration": calibration,
+        }
+    return {
+        "ok": True,
+        "reason": "startup_calibration_window_confirmed",
+        "window": window,
+        "calibration": calibration,
+        "target_hwnd": target_hwnd,
+        "target_process_id": int(calibration.get("process_id") or 0),
+    }
 
 
 def scroll_to_latest_before_read_enabled() -> bool:
@@ -1790,14 +2284,18 @@ def active_service_container_wrong_target(
     image_size: tuple[int, int],
     *,
     target: str,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if target_is_service_container(target):
         return {"detected": False}
     width, height = image_size
     if width <= 0 or height <= 0:
         return {"detected": False}
-    split_x = session_split_x(width)
-    header_bottom = chat_header_cutoff_y(height) + max(58, int(height * 0.08))
+    try:
+        sidebar_header = win32_ocr_layout.required_region(layout_snapshot, "sidebar_header_bounds")
+        chat_header = win32_ocr_layout.required_region(layout_snapshot, "chat_header_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return {"detected": False, "layout_unresolved": True}
     matches: list[dict[str, Any]] = []
     for item in ocr_items:
         text = normalize_ocr_text(item.get("text"))
@@ -1808,11 +2306,14 @@ def active_service_container_wrong_target(
         right = float(item.get("right") or 0)
         compact = text.replace(" ", "")
         has_back_arrow = compact.startswith(("<", "〈", "‹", "＜"))
-        in_service_back_header = has_back_arrow and center_y <= header_bottom and right <= split_x + 72
+        in_service_back_header = (
+            has_back_arrow
+            and sidebar_header[0] <= float(item.get("center_x") or 0) <= sidebar_header[2]
+            and sidebar_header[1] <= center_y <= sidebar_header[3]
+        )
         in_active_title = (
-            center_y <= active_chat_title_bottom_y(height) + 24
-            and right > split_x + 8
-            and float(item.get("center_x") or 0) >= active_chat_title_left_x(width) - 24
+            chat_header[0] <= float(item.get("center_x") or 0) <= chat_header[2]
+            and chat_header[1] <= center_y <= chat_header[3]
         )
         if not (in_service_back_header or in_active_title):
             continue
@@ -2341,11 +2842,19 @@ def immutable_frame_pixel_evidence(
     geometry: dict[str, Any],
     screenshot_path: str = "",
     captured_monotonic: float | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     image = screenshot.convert("RGB")
     width, height = image.size
-    sidebar_right = max(0, min(width, session_split_x(width)))
-    sidebar = image.crop((0, 0, sidebar_right, height))
+    # Pixel evidence belongs to this physical capture. Never borrow the
+    # latest HWND snapshot: another capture can already have replaced it and
+    # its semantic bounds may describe a different frame.
+    snapshot = layout_snapshot or layout_snapshot_for_image(screenshot) or {}
+    sidebar_bounds = win32_ocr_layout.normalize_rect(snapshot.get("sidebar_bounds"))
+    if sidebar_bounds[2] > sidebar_bounds[0] and sidebar_bounds[3] > sidebar_bounds[1]:
+        sidebar = image.crop(tuple(sidebar_bounds))
+    else:
+        sidebar = image
     full_digest = hashlib.sha256(bytes(image.tobytes())).hexdigest()
     sidebar_digest = hashlib.sha256(bytes(sidebar.tobytes())).hexdigest()
     captured_at_monotonic = (
@@ -2366,7 +2875,7 @@ def immutable_frame_pixel_evidence(
             for key in ("left", "top", "right", "bottom", "width", "height")
         },
         "dpi_scale": float(window_dpi_scale(hwnd)),
-        "sidebar_bounds": [0, 0, sidebar_right, height],
+        "sidebar_bounds": sidebar_bounds if sidebar_bounds[2] > sidebar_bounds[0] else [0, 0, width, height],
         "sidebar_sha256": sidebar_digest,
         "captured_monotonic": captured_at_monotonic,
         "screenshot_path": str(screenshot_path or ""),
@@ -2423,6 +2932,48 @@ def sessions_payload(
             "error": f"WeChat session list is blocked by: {blocking_reason}",
         }
     sessions = parse_sessions_from_ocr(items, screenshot.size, screenshot=screenshot)
+    session_layout_snapshot = layout_snapshot_for_image(screenshot) or {}
+    if not sessions and not bool(session_layout_snapshot.get("valid")):
+        layout_builder = (
+            session_layout_snapshot.get("layout_builder")
+            if isinstance(session_layout_snapshot.get("layout_builder"), dict)
+            else {}
+        )
+        layout_conflicts = list(
+            layout_builder.get("conflicts")
+            or session_layout_snapshot.get("conflicts")
+            or ["layout_snapshot_invalid"]
+        )
+        return {
+            "ok": False,
+            "online": True,
+            "adapter": "win32_ocr",
+            "state": "sessions_layout_unresolved",
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            "window_probe": probe,
+            "screenshot_path": path,
+            "page_fingerprint": page_fingerprint,
+            "passive_probe": bool(probe.get("passive_probe")),
+            "ocr_items_count": len(items),
+            "ocr_items_enhanced_count": enhanced_count,
+            "ocr_items": compact_ocr_items_for_report(items),
+            "layout_snapshot_id": str(
+                session_layout_snapshot.get("layout_snapshot_id") or ""
+            ),
+            "layout_confidence": float(layout_builder.get("confidence") or 0.0),
+            "layout_conflicts": layout_conflicts,
+            "reason": "session_layout_unresolved_after_ocr",
+            "error": (
+                "WeChat session OCR succeeded, but the current-frame dynamic "
+                "layout could not be resolved. No empty scan was reported."
+            ),
+        }
+    session_snapshot_id = str(
+        (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+    )
+    for session in sessions:
+        if isinstance(session, dict):
+            session["layout_snapshot_id"] = session_snapshot_id
     visible_frame_reuse_evidence: dict[str, Any] = {}
     if env_flag("CHEJIN_C2_LOCATE_FRAME_REUSE_ENABLED", default=True):
         compact_ocr_items = compact_ocr_items_for_report(items)
@@ -2499,6 +3050,10 @@ def sessions_payload(
                 "c2_conversation_type": item.get("c2_conversation_type") or "unknown",
                 "c2_conversation_admission": item.get("c2_conversation_admission") or {},
                 "c2_remark_code_candidates": item.get("c2_remark_code_candidates") or [],
+                "reference_click_point": item.get("reference_click_point") or [],
+                "click_bounds": item.get("click_bounds") or [],
+                "layout_snapshot_id": item.get("layout_snapshot_id") or "",
+                "calibration_id": item.get("calibration_id") or "",
                 "visible_frame_reuse_evidence": item.get(
                     "visible_frame_reuse_evidence"
                 )
@@ -2537,6 +3092,7 @@ def messages_payload(
     confirm_exact: bool = False,
     expected_confirmed_self_text: str = "",
     seed_snapshot: dict[str, Any] | None = None,
+    chat_fact_roi_ocr: bool = False,
 ) -> dict[str, Any]:
     mode = str(history_mode or "").strip().lower()
     if isinstance(seed_snapshot, dict):
@@ -2569,6 +3125,7 @@ def messages_payload(
             target=target,
             history_load_times=history_load_times,
             artifact_dir=artifact_dir,
+            chat_fact_roi_ocr=chat_fact_roi_ocr,
         )
         history_load = {
             "ok": True,
@@ -2579,6 +3136,15 @@ def messages_payload(
         }
     latest = snapshots[-1] if snapshots else {}
     ocr_items = latest.get("ocr_items", []) if isinstance(latest.get("ocr_items"), list) else []
+    latest_ocr_plan = (
+        dict(latest.get("ocr_plan") or {})
+        if isinstance(latest.get("ocr_plan"), dict)
+        else {
+            "source": "full",
+            "regions": ["full_frame"],
+            "ocr_call_count": int(latest.get("ocr_call_count") or 1),
+        }
+    )
     screenshot = latest.get("screenshot")
     geometry = get_window_geometry(hwnd)
     page_fingerprint = ocr_page_fingerprint(ocr_items, geometry=geometry)
@@ -2593,6 +3159,67 @@ def messages_payload(
             ocr_items=ocr_items,
             screenshot_path=str(latest.get("screenshot_path") or ""),
         )
+        if (
+            not c2_target_activation_confirmed(target_confirmation)
+            and str(latest_ocr_plan.get("source") or "")
+            == "chat_fact_roi"
+            and screenshot is not None
+        ):
+            # Reuse the exact same screenshot for the diagnostic full-window
+            # fallback.  Never recapture and silently compare another frame.
+            fallback_started = time.perf_counter()
+            ocr_items = run_ocr_traced(
+                screenshot,
+                "messages_chat_fact_fallback_full",
+                source="messages_payload",
+            )
+            fallback_duration_ms = round(
+                (time.perf_counter() - fallback_started) * 1000
+            )
+            latest_ocr_plan = {
+                "source": "full_fallback",
+                "regions": ["full_frame"],
+                "ocr_call_count": int(
+                    latest_ocr_plan.get("ocr_call_count") or 0
+                ) + 1,
+                "fallback_reason": "target_confirmation_insufficient",
+            }
+            latest["ocr_items"] = ocr_items
+            latest["ocr_plan"] = latest_ocr_plan
+            latest["ocr_call_count"] = int(
+                latest_ocr_plan["ocr_call_count"]
+            )
+            latest["ocr_total_duration_ms"] = int(
+                latest.get("ocr_total_duration_ms") or 0
+            ) + fallback_duration_ms
+            latest_messages = parse_current_chat_frame_messages(
+                ocr_items,
+                screenshot.size,
+                target=target,
+                screenshot=screenshot,
+            )
+            latest["messages"] = latest_messages
+            latest["visible_untranscribed_voice"] = (
+                visible_untranscribed_voice_hint(
+                    screenshot,
+                    ocr_items,
+                    screenshot.size,
+                    parsed_messages=latest_messages,
+                )
+            )
+            target_confirmation = validate_active_send_target(
+                hwnd,
+                confirm_target,
+                exact=confirm_exact,
+                artifact_dir=artifact_dir,
+                screenshot=screenshot,
+                ocr_items=ocr_items,
+                screenshot_path=str(latest.get("screenshot_path") or ""),
+            )
+            page_fingerprint = ocr_page_fingerprint(
+                ocr_items,
+                geometry=geometry,
+            )
         if not c2_target_activation_confirmed(target_confirmation):
             admission_code, admission_error = c2_target_admission_error(
                 target_confirmation,
@@ -2637,6 +3264,45 @@ def messages_payload(
             "reason": blocking_reason,
             "error": f"WeChat messages view is blocked by: {blocking_reason}",
         }
+    layout_evidence = basic_chat_layout_evidence(screenshot)
+    if layout_evidence.get("ok") is not True:
+        return {
+            "ok": False,
+            "online": True,
+            "adapter": "win32_ocr",
+            "state": "pre_send_layout_invalid",
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": str(
+                layout_evidence.get("reason")
+                or "required_chat_layout_unavailable"
+            ),
+            "window_probe": probe,
+            "screenshot_path": str(latest.get("screenshot_path") or ""),
+            "chat_info": {
+                "chat_name": target,
+                "source_adapter": "win32_ocr",
+            },
+            "frame_id": str(
+                (layout_evidence.get("layout_snapshot") or {}).get("frame_id")
+                or ""
+            ),
+            "layout_evidence": layout_evidence,
+            "ocr_items_count": len(ocr_items),
+            "ocr_evidence": [
+                {
+                    "text": str(item.get("text") or ""),
+                    "left": item.get("left"),
+                    "top": item.get("top"),
+                    "right": item.get("right"),
+                    "bottom": item.get("bottom"),
+                    "confidence": item.get("confidence"),
+                }
+                for item in ocr_items
+                if isinstance(item, dict)
+            ],
+            "target_confirmation": target_confirmation,
+            "ui_action_performed": False,
+        }
     image_observation_errors: list[dict[str, Any]] = []
     messages = merge_structural_image_messages(
         screenshot,
@@ -2671,7 +3337,25 @@ def messages_payload(
         else {"detected": False}
     )
     observations = build_message_observations_v3(messages, visible_voice_hint)
-    message_region_fingerprint = send_context_message_region_fingerprint(screenshot)
+    viewport_change_evidence = build_message_viewport_change_evidence(
+        observations,
+        screenshot=screenshot,
+        layout_evidence=layout_evidence,
+    )
+    send_context_guard = build_send_context_guard(
+        observations,
+        screenshot=screenshot,
+        layout_evidence=layout_evidence,
+    )
+    authoritative_tail_complete = bool(
+        mode == "" and int(history_load_times or 0) == 0
+    )
+    send_context_guard["tail_complete"] = authoritative_tail_complete
+    image_frame_action_bindings = build_image_frame_action_bindings(
+        observations,
+        frame_id=str(layout_evidence.get("layout_snapshot_id") or ""),
+        business_evidence=send_context_guard,
+    )
     observation_validation_errors = [
         {
             "observation_id": str(observation.get("observation_id") or ""),
@@ -2694,15 +3378,13 @@ def messages_payload(
         "history_load": history_load,
         "messages": messages,
         "observations": observations,
-        "send_context_guard": build_send_context_guard(
-            observations,
-            message_region_sha256=str(
-                message_region_fingerprint.get("sha256") or ""
-            ),
-            message_region_bounds=list(
-                message_region_fingerprint.get("bounds") or []
-            ),
-        ),
+        "send_context_guard": send_context_guard,
+        "tail_complete": authoritative_tail_complete,
+        "message_viewport_change_evidence": viewport_change_evidence,
+        # One-frame image operation tickets are deliberately kept outside
+        # observations/source_message. Worker may consume a ticket once, but
+        # it must never become a durable message identity or backend fact.
+        "image_frame_action_bindings": image_frame_action_bindings,
         "observation_validation_errors": observation_validation_errors,
         "confirmed_self_text_recovery": confirmed_self_text_recovery,
         "observation_schema_version": C2_OBSERVATION_SCHEMA_VERSION,
@@ -2714,24 +3396,42 @@ def messages_payload(
         screenshot is not None
         and env_flag("CHEJIN_C3_PRE_SEND_ROI_REUSE_ENABLED", default=True)
     ):
-        frame_observation = immutable_frame_pixel_evidence(
-            screenshot,
-            hwnd=hwnd,
-            geometry=geometry,
-            screenshot_path=str(latest.get("screenshot_path") or ""),
+        replayed_frame_observation = (
+            latest.get("frame_observation")
+            if str(latest_ocr_plan.get("source") or "")
+            == "same_frame_full_fallback"
+            and isinstance(latest.get("frame_observation"), dict)
+            else None
         )
+        if replayed_frame_observation is not None:
+            frame_observation = dict(replayed_frame_observation)
+        else:
+            frame_observation = immutable_frame_pixel_evidence(
+                screenshot,
+                hwnd=hwnd,
+                geometry=geometry,
+                screenshot_path=str(latest.get("screenshot_path") or ""),
+            )
         frame_observation.update(
             {
                 "schema_version": 1,
-                "ocr_regions": ["full_frame"],
+                "ocr_regions": list(
+                    latest_ocr_plan.get("regions") or ["full_frame"]
+                ),
                 "ocr_engine": "rapidocr",
-                "ocr_parameters": {"mode": "default"},
+                "ocr_parameters": {
+                    "mode": "default",
+                    "source": str(latest_ocr_plan.get("source") or ""),
+                },
                 "ocr_cache_key": (
-                    f"{frame_observation['frame_id']}:full_frame:rapidocr:default"
+                    f"{frame_observation['frame_id']}:"
+                    f"{'+'.join(latest_ocr_plan.get('regions') or ['full_frame'])}:"
+                    "rapidocr:default"
                 ),
             }
         )
         payload["frame_observation"] = frame_observation
+        payload["frame_id"] = str(frame_observation.get("frame_id") or "")
         payload["pre_send_frame_reuse"] = {
             "fast_path_attempted": True,
             "fast_path_used": True,
@@ -2743,6 +3443,7 @@ def messages_payload(
                 if latest.get("ocr_total_duration_ms") is not None
                 else None
             ),
+            "ocr_plan": latest_ocr_plan,
             "shared_consumers": [
                 "target_confirmation",
                 "message_viewport",
@@ -2771,58 +3472,30 @@ def _voice_observation_fingerprint(
     image: Image.Image,
     observation: dict[str, Any],
 ) -> str:
-    """Return action-local target evidence without using screen position as identity."""
+    """Describe one Worker-approved business occurrence, never its identity.
 
-    source_message = (
-        observation.get("source_message")
-        if isinstance(observation.get("source_message"), dict)
-        else {}
-    )
-    target = (
-        observation.get("action_target")
-        if isinstance(observation.get("action_target"), dict)
-        else {}
-    )
-    rect = unified_voice_observation_rect(observation)
-    crop_digest = ""
-    if rect:
-        left, top, right, bottom = [int(round(value)) for value in rect]
-        left = max(0, left)
-        top = max(0, top)
-        right = min(image.size[0], right)
-        bottom = min(image.size[1], bottom)
-        if right > left and bottom > top:
-            crop = image.crop((left, top, right, bottom)).convert("L")
-            crop.thumbnail((96, 48))
-            crop_digest = hashlib.sha256(bytes(crop.tobytes())).hexdigest()
+    The prepare observation id and geometry are retained elsewhere for audit.
+    The execute frame re-applies this occurrence policy, and only the actual
+    action result may later receive the reserved Worker identity.
+    """
+
+    _ = image
     material = {
         "sender_role": normalized_voice_sender_role(
             observation.get("sender_role")
         ),
-        "voice_duration": str(observation.get("voice_duration") or ""),
-        "voice_duration_text": voice_transcribe_compact_text(
-            observation.get("voice_duration_text")
+        "message_type": "voice",
+        "stable_business_content_signature": (
+            _shared_business_content_signature(observation)
         ),
-        "source_message_id": str(
-            observation.get("source_message_id")
-            or source_message.get("id")
-            or ""
+        "media_state": _shared_business_media_state(observation),
+        "screen_order": int(observation.get("screen_order") or 0),
+        "neighbor_before_signature": str(
+            observation.get("neighbor_before_signature") or ""
         ),
-        "anchor_stable_key": str(target.get("anchor_stable_key") or ""),
-        "avatar_role": str(
-            (target.get("avatar_alignment") or {}).get("role") or ""
+        "neighbor_after_signature": str(
+            observation.get("neighbor_after_signature") or ""
         ),
-        "evidence_sources": sorted(
-            str(value) for value in (observation.get("evidence_sources") or [])
-        ),
-        "crop_digest": crop_digest,
-        # A target crop can be pixel-identical after a newly arrived voice
-        # takes the old bubble's seat.  Bind the prepare token to the complete
-        # observed frame as action-local evidence so any concurrent page
-        # mutation forces a zero-click re-prepare.
-        "frame_visual_digest": hashlib.sha256(
-            bytes(image.tobytes())
-        ).hexdigest(),
     }
     return hashlib.sha256(
         json.dumps(material, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -2830,11 +3503,26 @@ def _voice_observation_fingerprint(
 
 
 def _public_voice_observation(observation: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in observation.items()
-        if key not in {"action_target", "visible_button_target"}
-    }
+    def public_value(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: public_value(child)
+                for key, child in value.items()
+                if key
+                not in C2_SIDECAR_FORBIDDEN_MESSAGE_IDENTITY_FIELDS
+                and not str(key).startswith("_worker_")
+            }
+        if isinstance(value, list):
+            return [public_value(child) for child in value]
+        return value
+
+    return public_value(
+        {
+            key: value
+            for key, value in observation.items()
+            if key not in {"action_target", "visible_button_target"}
+        }
+    )
 
 
 def prepare_voice_action_payload(
@@ -2857,6 +3545,21 @@ def prepare_voice_action_payload(
     )
     ocr_items = run_ocr(screenshot)
     image_size = getattr(screenshot, "size", (0, 0))
+    layout_evidence = basic_chat_layout_evidence(screenshot)
+    if layout_evidence.get("ok") is not True:
+        return {
+            "ok": False,
+            "state": "voice_action_prepare_layout_invalid",
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": str(
+                layout_evidence.get("reason")
+                or "required_chat_layout_unavailable"
+            ),
+            "layout_evidence": layout_evidence,
+            "screenshot_path": screenshot_path,
+            "ocr_evidence": list(ocr_items),
+            "ui_action_performed": False,
+        }
     target_confirmation: dict[str, Any] = {}
     if confirm_target:
         target_confirmation = validate_active_send_target(
@@ -2897,15 +3600,52 @@ def prepare_voice_action_payload(
                 require_correspondence=True,
             )
         )
+    unified_observations = build_unified_voice_observations_v3(
+        screenshot,
+        ocr_items,
+        image_size,
+        excluded_anchor_keys=excluded_voice_anchor_keys,
+        parsed_messages=messages,
+    )
+    same_row_validation_errors = [
+        {
+            "observation_id": str(
+                observation.get("observation_id") or ""
+            ),
+            "row_kind": str(observation.get("row_kind") or ""),
+            "error_codes": [
+                str(error)
+                for error in (observation.get("contract_errors") or [])
+                if str(error).startswith(
+                    "OBSERVATION_VOICE_SAME_ROW_"
+                )
+                or str(error)
+                == "OBSERVATION_VOICE_FRAME_TARGET_AMBIGUOUS"
+            ],
+        }
+        for observation in unified_observations
+        if any(
+            str(error).startswith("OBSERVATION_VOICE_SAME_ROW_")
+            or str(error)
+            == "OBSERVATION_VOICE_FRAME_TARGET_AMBIGUOUS"
+            for error in (observation.get("contract_errors") or [])
+        )
+    ]
+    if same_row_validation_errors:
+        return {
+            "ok": False,
+            "state": "voice_action_prepare_observation_invalid",
+            "error_code": "OMNIAUTO_OBSERVATION_CONTRACT_INVALID",
+            "observation_validation_errors": (
+                same_row_validation_errors
+            ),
+            "screenshot_path": screenshot_path,
+            "ocr_evidence": list(ocr_items),
+            "ui_action_performed": False,
+        }
     candidates = [
         observation
-        for observation in build_unified_voice_observations_v3(
-            screenshot,
-            ocr_items,
-            image_size,
-            excluded_anchor_keys=excluded_voice_anchor_keys,
-            parsed_messages=messages,
-        )
+        for observation in unified_observations
         if observation.get("voice_state") == "untranscribed"
         and not observation.get("contract_errors")
         and not observation.get("excluded")
@@ -2913,6 +3653,32 @@ def prepare_voice_action_payload(
     ]
     frame_id = _voice_action_frame_id(screenshot, screenshot_path)
     observations = build_message_observations_v3(messages)
+    geometry_evidence = build_message_viewport_change_evidence(
+        observations,
+        screenshot=screenshot,
+        layout_evidence=layout_evidence,
+    )
+    viewport_change_evidence = build_send_context_guard(
+        observations,
+        screenshot=screenshot,
+        layout_evidence=layout_evidence,
+    )
+    viewport_change_digest = str(
+        viewport_change_evidence.get("message_viewport_change_digest") or ""
+    ).strip()
+    if not viewport_change_digest:
+        return {
+            "ok": False,
+            "state": "voice_action_prepare_layout_invalid",
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": "message_viewport_digest_unavailable",
+            "layout_evidence": layout_evidence,
+            "message_viewport_change_evidence": viewport_change_evidence,
+            "geometry_evidence": geometry_evidence,
+            "screenshot_path": screenshot_path,
+            "ocr_evidence": list(ocr_items),
+            "ui_action_performed": False,
+        }
     if not candidates:
         return {
             "ok": True,
@@ -2921,6 +3687,9 @@ def prepare_voice_action_payload(
             "pre_frame_id": frame_id,
             "messages": messages,
             "observations": observations,
+            "message_viewport_change_digest": viewport_change_digest,
+            "message_viewport_change_evidence": viewport_change_evidence,
+            "geometry_evidence": geometry_evidence,
             "target_confirmation": target_confirmation,
             "ui_action_performed": False,
         }
@@ -2938,7 +3707,7 @@ def prepare_voice_action_payload(
         return {
             "ok": False,
             "state": "voice_action_prepare_ambiguous",
-            "error_code": "C2_VOICE_PREPARE_TARGET_AMBIGUOUS",
+            "error_code": "C2_PRE_SEND_VOICE_TARGET_AMBIGUOUS",
             "pre_frame_id": frame_id,
             "candidate_group_count": len(candidates),
             "fingerprint_candidate_count": same_fingerprint_count,
@@ -2954,6 +3723,9 @@ def prepare_voice_action_payload(
         "selected_pre_observation_id": selected_id,
         "selected_action_token": action_token,
         "selected_target_fingerprint": fingerprint,
+        "message_viewport_change_digest": viewport_change_digest,
+        "message_viewport_change_evidence": viewport_change_evidence,
+        "geometry_evidence": geometry_evidence,
         "selected_voice_observation": _public_voice_observation(selected),
         "selected_physical_anchor_keys": sorted(
             voice_context_anchor_exclusion_keys(
@@ -3068,6 +3840,269 @@ def confirmed_voice_frame_action_observations(
     return confirmed
 
 
+def _confirmed_voice_action_result(
+    *,
+    action_journal_path: str,
+    physical_anchor_keys: list[str],
+    request_identity_evidence: dict[str, Any],
+    canonical_voice_action_id: str,
+    reserved_worker_stable_id: str,
+    selected_action_token: str,
+    selected_pre_observation_id: str,
+    selected: dict[str, Any],
+    bound: list[dict[str, Any]],
+    final_messages: list[dict[str, Any]],
+    final_screenshot: Any,
+    final_path: str,
+    tracking_edges: list[dict[str, Any]],
+    tracking_frame_ids: list[str],
+    target_confirmation: dict[str, Any],
+    recovery_evidence: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if len(bound) != 1:
+        return None
+    bound_id = str(bound[0].get("id") or bound[0].get("message_id") or "")
+    authoritative_messages = [
+        bound[0]
+        if str(item.get("id") or item.get("message_id") or "") == bound_id
+        else item
+        for item in final_messages
+    ]
+    observations = build_message_observations_v3(authoritative_messages)
+    action_observations = confirmed_voice_frame_action_observations(
+        observations,
+        canonical_voice_action_id=canonical_voice_action_id,
+        reserved_worker_stable_id=reserved_worker_stable_id,
+        selected_action_token=selected_action_token,
+        pre_observation_id=selected_pre_observation_id,
+    )
+    if len(action_observations) != 1:
+        return None
+    final_layout_evidence = basic_chat_layout_evidence(final_screenshot)
+    final_viewport_evidence = build_message_viewport_change_evidence(
+        observations,
+        screenshot=final_screenshot,
+        layout_evidence=final_layout_evidence,
+    )
+    final_frame_id = _voice_action_frame_id(final_screenshot, final_path)
+    post_observation_id = str(
+        action_observations[0].get("observation_id") or ""
+    )
+    trigger_observation_id = str(
+        selected.get("observation_id") or ""
+    ).strip()
+    transcript_content_signature = _shared_business_content_signature(
+        action_observations[0]
+    )
+    result_screen_order = next(
+        (
+            index
+            for index, observation in enumerate(observations)
+            if str(observation.get("observation_id") or "").strip()
+            == post_observation_id
+        ),
+        -1,
+    )
+    if result_screen_order < 0:
+        return None
+    action_result_receipt = {
+        "schema_version": 1,
+        "canonical_action_id": canonical_voice_action_id,
+        "reserved_worker_stable_id": reserved_worker_stable_id,
+        "selected_action_token": selected_action_token,
+        "pre_observation_id": selected_pre_observation_id,
+        "trigger_observation_id": trigger_observation_id,
+        "post_observation_id": post_observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": 1,
+        "result_candidate_count": 1,
+        "stable_business_content_signature": (
+            transcript_content_signature
+        ),
+        "result_screen_order": result_screen_order,
+        "binding_confirmed": True,
+    }
+    tracking_edges.append(
+        {
+            "from_frame_id": tracking_edges[-1]["to_frame_id"],
+            "from_observation_id": tracking_edges[-1]["to_observation_id"],
+            "to_frame_id": final_frame_id,
+            "to_observation_id": post_observation_id,
+            "sender_role": normalized_voice_sender_role(
+                selected.get("sender_role")
+            ),
+            "message_type": "voice",
+            "structural_evidence": {"unique_transcript_binding": True},
+            "displacement_evidence": {"same_action_token_chain": True},
+            "edge_candidate_count": 1,
+        }
+    )
+    tracking_frame_ids.append(final_frame_id)
+    write_action_phase_journal(
+        action_journal_path,
+        "confirmed",
+        physical_anchor_keys=physical_anchor_keys,
+        business_state="confirmed_result_pending_continuity",
+        business_result_confirmed=False,
+        terminal_payload={
+            "state": "confirmed_result_pending_continuity",
+            "media_action_terminal": None,
+            "continuity_state": "confirmed_result_pending_continuity",
+            "transcribed_messages": bound,
+            "trigger_observation_id": trigger_observation_id,
+            "action_result_receipt": action_result_receipt,
+            **dict(recovery_evidence or {}),
+        },
+    )
+    return {
+        "ok": True,
+        "state": "voice_transcribe_completed",
+        "voice_action_stage": "execute",
+        "action_phase": "confirmed",
+        "business_state": "confirmed_result_pending_continuity",
+        "business_result_confirmed": False,
+        "canonical_voice_action_id": canonical_voice_action_id,
+        "reserved_worker_stable_id": reserved_worker_stable_id,
+        "trigger_observation_id": trigger_observation_id,
+        "action_result_receipt": action_result_receipt,
+        **request_identity_evidence,
+        "post_frame_id": final_frame_id,
+        "transcript_binding_status": "confirmed",
+        "transcript_binding_method": "actual_action_result",
+        "binding_candidate_count": 1,
+        "tracking_frame_ids": tracking_frame_ids,
+        "tracking_edges": tracking_edges,
+        "confirmed_action_mapping": {
+            "canonical_action_id": canonical_voice_action_id,
+            "reserved_worker_stable_id": reserved_worker_stable_id,
+            "selected_action_token": selected_action_token,
+            "pre_observation_id": selected_pre_observation_id,
+            "trigger_observation_id": trigger_observation_id,
+            "physical_identity_inherited_from_prepare": False,
+            "stable_business_content_signature": (
+                transcript_content_signature
+            ),
+            "result_screen_order": result_screen_order,
+            "physical_action_count": 1,
+            "result_candidate_count": 1,
+            "binding_confirmed": True,
+            "post_observation_id": post_observation_id,
+            "derived_observation_ids": [],
+        },
+        "processed_voice_anchor_keys": physical_anchor_keys,
+        "failed_voice_anchor_keys": [],
+        "item_action_outcomes": [
+            {
+                "physical_anchor_keys": physical_anchor_keys,
+                "action_phase": "confirmed",
+                "business_state": "completed",
+                "business_result_confirmed": True,
+            }
+        ],
+        "messages": authoritative_messages,
+        "observations": [
+            {
+                key: value
+                for key, value in observation.items()
+                if key != C2_FRAME_ACTION_BINDING_CONTAINER
+            }
+            for observation in observations
+        ],
+        "post_message_viewport_change_digest": str(
+            final_viewport_evidence.get("message_viewport_change_digest")
+            or ""
+        ),
+        "message_viewport_change_evidence": final_viewport_evidence,
+        "target_confirmation": target_confirmation,
+        "final_frame_reusable": True,
+        "ui_action_performed": True,
+        **dict(recovery_evidence or {}),
+    }
+
+
+def _wait_for_voice_transcript_evidence(
+    *,
+    hwnd: int,
+    target: str,
+    artifact_dir: str | None,
+    anchor: dict[str, Any],
+    image_size: tuple[int, int],
+    expected_confirmed_self_text: str,
+    canonical_voice_action_id: str,
+    reserved_worker_stable_id: str,
+    selected_action_token: str,
+    selected_pre_observation_id: str,
+    initial_screenshot: Any,
+    initial_path: str,
+    initial_items: list[dict[str, Any]],
+    initial_messages: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Passively wait for one bound transcript without another UI action."""
+
+    bound: list[dict[str, Any]] = []
+    final_screenshot = initial_screenshot
+    final_path = initial_path
+    final_items = initial_items
+    final_messages = initial_messages
+    started_at = time.monotonic()
+    deadline = started_at + 120.0
+    read_count = 0
+    for evidence_read in range(VOICE_TRANSCRIPT_EVIDENCE_MAX_READS):
+        if time.monotonic() >= deadline:
+            break
+        humanized_action_sleep(500, 1100)
+        if time.monotonic() >= deadline:
+            break
+        final_screenshot, final_path = capture_wechat(
+            hwnd,
+            artifact_dir=artifact_dir,
+            label=f"voice_action_execute_after_{evidence_read + 1}",
+        )
+        final_items = run_ocr(final_screenshot)
+        final_size = getattr(final_screenshot, "size", image_size)
+        final_messages = parse_current_chat_frame_messages(
+            final_items,
+            final_size,
+            target=target,
+            screenshot=final_screenshot,
+        )
+        read_count = evidence_read + 1
+        if str(expected_confirmed_self_text or "").strip():
+            final_messages, _confirmed_self_text_recovery = (
+                recover_expected_self_text_from_structural_candidates(
+                    final_screenshot,
+                    final_messages,
+                    target=target,
+                    expected_text=expected_confirmed_self_text,
+                    require_correspondence=True,
+                )
+            )
+        bound = _bind_voice_transcripts_for_action(
+            final_messages,
+            anchor,
+            final_size,
+            canonical_voice_action_id=canonical_voice_action_id,
+            reserved_worker_stable_id=reserved_worker_stable_id,
+            selected_action_token=selected_action_token,
+            pre_observation_id=selected_pre_observation_id,
+        )
+        if len(bound) == 1:
+            break
+    return {
+        "bound": bound,
+        "screenshot": final_screenshot,
+        "screenshot_path": final_path,
+        "ocr_items": final_items,
+        "messages": final_messages,
+        "image_size": getattr(final_screenshot, "size", image_size),
+        "read_count": read_count,
+        "elapsed_seconds": min(
+            120.0,
+            max(0.0, time.monotonic() - started_at),
+        ),
+    }
+
+
 def execute_voice_action_payload(
     hwnd: int,
     probe: dict[str, Any],
@@ -3084,17 +4119,29 @@ def execute_voice_action_payload(
     selected_pre_observation_id: str,
     selected_action_token: str,
     selected_target_fingerprint: str,
+    message_viewport_change_digest: str,
 ) -> dict[str, Any]:
-    """Execute only the exact, journaled prepare target and finish once."""
+    """Execute one current-frame voice action and finish exactly once.
+
+    Prepare-frame ids, geometry and digests are retained only as journal
+    evidence. The current screenshot supplies the only click coordinates;
+    the actual transcript result is what Worker may bind to the reservation.
+    """
 
     journal = read_action_phase_journal(action_journal_path)
     journal_payload = journal.get("payload") if isinstance(journal.get("payload"), dict) else {}
     prepare_evidence = journal_payload.get("prepare_evidence") if isinstance(journal_payload.get("prepare_evidence"), dict) else {}
+    frame_action_binding = (
+        prepare_evidence.get("frame_action_binding")
+        if isinstance(prepare_evidence.get("frame_action_binding"), dict)
+        else {}
+    )
     expected = {
         "pre_frame_id": pre_frame_id,
         "selected_pre_observation_id": selected_pre_observation_id,
         "selected_action_token": selected_action_token,
         "selected_target_fingerprint": selected_target_fingerprint,
+        "message_viewport_change_digest": message_viewport_change_digest,
     }
     request_identity_evidence = {
         "voice_action_stage": "execute",
@@ -3111,6 +4158,22 @@ def execute_voice_action_payload(
         or str(journal_payload.get("canonical_action_id") or "") != canonical_voice_action_id
         or str(journal_payload.get("reserved_worker_stable_id") or "") != reserved_worker_stable_id
         or any(str(prepare_evidence.get(key) or "") != str(value) for key, value in expected.items())
+        or int(frame_action_binding.get("schema_version") or 0) != 1
+        or frame_action_binding.get("status") != "prepared"
+        or any(
+            str(frame_action_binding.get(key) or "") != str(value)
+            for key, value in expected.items()
+        )
+        or int(frame_action_binding.get("candidate_group_count") or 0)
+        != int(prepare_evidence.get("candidate_group_count") or 0)
+        or str(frame_action_binding.get("message_type") or "") != "voice"
+        or frame_action_binding.get(
+            "physical_identity_inherited_from_prepare"
+        ) is not False
+        or str(frame_action_binding.get("selection_policy") or "")
+        != "latest_frame_bottommost_untranscribed_voice"
+        or str(frame_action_binding.get("sender_role") or "")
+        not in {"customer", "self"}
     ):
         return {
             "ok": False,
@@ -3123,6 +4186,29 @@ def execute_voice_action_payload(
     screenshot, screenshot_path = capture_wechat(hwnd, artifact_dir=artifact_dir, label="voice_action_execute_before")
     ocr_items = run_ocr(screenshot)
     image_size = getattr(screenshot, "size", (0, 0))
+    layout_evidence = basic_chat_layout_evidence(screenshot)
+    if layout_evidence.get("ok") is not True:
+        write_action_phase_journal(
+            action_journal_path,
+            "cancelled_before_trigger",
+            terminal_payload={
+                "state": "cancelled_before_trigger",
+                "media_action_terminal": "cancelled_before_trigger",
+                "reason": "layout_invalid_before_voice_trigger",
+                "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            },
+        )
+        return {
+            "ok": False,
+            "state": "voice_action_execute_layout_invalid",
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "action_phase": "cancelled_before_trigger",
+            "ui_action_performed": False,
+            "layout_evidence": layout_evidence,
+            "screenshot_path": screenshot_path,
+            "ocr_evidence": list(ocr_items),
+            **request_identity_evidence,
+        }
     target_confirmation: dict[str, Any] = {}
     if confirm_target:
         target_confirmation = validate_active_send_target(
@@ -3156,16 +4242,45 @@ def execute_voice_action_payload(
         and not item.get("contract_errors")
         and isinstance(item.get("action_target"), dict)
     ]
-    matches = [
-        item for item in candidates
-        if str(item.get("observation_id") or "") == selected_pre_observation_id
-        and _voice_observation_fingerprint(screenshot, item) == selected_target_fingerprint
+    current_observations = build_message_observations_v3(messages)
+    current_geometry_evidence = build_message_viewport_change_evidence(
+        current_observations,
+        screenshot=screenshot,
+        layout_evidence=layout_evidence,
+    )
+    current_viewport_evidence = build_send_context_guard(
+        current_observations,
+        screenshot=screenshot,
+        layout_evidence=layout_evidence,
+    )
+    current_viewport_digest = str(
+        current_viewport_evidence.get("message_viewport_change_digest") or ""
+    ).strip()
+    execute_frame_id = _voice_action_frame_id(
+        screenshot,
+        screenshot_path,
+    )
+    approved_sender_role = normalized_voice_sender_role(
+        frame_action_binding.get("sender_role")
+    )
+    eligible_candidates = [
+        item
+        for item in candidates
+        if normalized_voice_sender_role(item.get("sender_role"))
+        == approved_sender_role
     ]
+    selected = (
+        max(
+            eligible_candidates,
+            key=lambda item: voice_target_center_y(item.get("action_target")),
+        )
+        if eligible_candidates
+        else None
+    )
     if (
         (confirm_target and not c2_target_activation_confirmed(target_confirmation))
-        or len(candidates)
-        != int(prepare_evidence.get("candidate_group_count") or 0)
-        or len(matches) != 1
+        or selected is None
+        or not current_viewport_digest
     ):
         write_action_phase_journal(
             action_journal_path,
@@ -3173,7 +4288,13 @@ def execute_voice_action_payload(
             terminal_payload={
                 "state": "cancelled_before_trigger",
                 "media_action_terminal": "cancelled_before_trigger",
-                "reason": "prepared_voice_target_changed",
+                "reason": "current_frame_voice_target_unavailable",
+                "expected_message_viewport_change_digest": (
+                    message_viewport_change_digest
+                ),
+                "current_message_viewport_change_digest": (
+                    current_viewport_digest
+                ),
             },
         )
         return {
@@ -3182,18 +4303,23 @@ def execute_voice_action_payload(
             "action_phase": "cancelled_before_trigger",
             "business_state": "not_attempted",
             "business_result_confirmed": False,
-            "error_code": "C2_VOICE_PREPARED_TARGET_CHANGED",
+            "error_code": "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND",
             "ui_action_performed": False,
             "target_confirmation": target_confirmation,
+            "candidate_count": len(candidates),
+            "matched_candidate_count": 0,
+            "before_frame_id": pre_frame_id,
+            "after_frame_id": execute_frame_id,
+            "execute_frame_id": execute_frame_id,
+            "screenshot_path": screenshot_path,
+            "message_viewport_changed": False,
+            "message_viewport_change_evidence": current_viewport_evidence,
+            "geometry_evidence": current_geometry_evidence,
             **request_identity_evidence,
         }
-    selected = matches[0]
+    assert selected is not None
     anchor = dict(selected["action_target"])
     physical_anchor_keys = sorted(voice_context_anchor_exclusion_keys(anchor, image_size))
-    execute_frame_id = _voice_action_frame_id(
-        screenshot,
-        screenshot_path,
-    )
     tracking_edges: list[dict[str, Any]] = [
         {
             "from_frame_id": pre_frame_id,
@@ -3207,10 +4333,10 @@ def execute_voice_action_payload(
             ),
             "message_type": "voice",
             "structural_evidence": {
-                "selected_observation_id_unchanged": True
+                "worker_approved_business_occurrence_unique": True
             },
             "displacement_evidence": {
-                "target_fingerprint_unchanged": True
+                "current_frame_geometry_only": True
             },
             "edge_candidate_count": 1,
         }
@@ -3240,7 +4366,7 @@ def execute_voice_action_payload(
                 "action_phase": "cancelled_before_trigger",
                 "business_state": "not_attempted",
                 "business_result_confirmed": False,
-                "error_code": "C2_VOICE_PREPARED_TARGET_CHANGED",
+                "error_code": "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND",
                 "ui_action_performed": False,
                 "target_confirmation": target_confirmation,
                 **request_identity_evidence,
@@ -3256,6 +4382,7 @@ def execute_voice_action_payload(
             (bounds[1] + bounds[3]) // 2,
             bounds=bounds,
             action_name="voice_transcribe_visible_button_click",
+            expected_snapshot_id=str(visible_target.get("layout_snapshot_id") or ""),
         )
     else:
         # Opening the context menu is already a WeChat UI action, so the
@@ -3284,30 +4411,53 @@ def execute_voice_action_payload(
                 attempt_index=1,
             )
     if not click_result.get("ok"):
-        humanized_action_sleep(300, 700)
-        failed_screenshot, failed_path = capture_wechat(
-            hwnd,
-            artifact_dir=artifact_dir,
-            label="voice_action_execute_failed_final",
-        )
-        failed_items = run_ocr(failed_screenshot)
-        failed_size = getattr(failed_screenshot, "size", image_size)
-        failed_messages = parse_current_chat_frame_messages(
-            failed_items,
-            failed_size,
+        evidence = _wait_for_voice_transcript_evidence(
+            hwnd=hwnd,
             target=target,
-            screenshot=failed_screenshot,
+            artifact_dir=artifact_dir,
+            anchor=anchor,
+            image_size=image_size,
+            expected_confirmed_self_text=expected_confirmed_self_text,
+            canonical_voice_action_id=canonical_voice_action_id,
+            reserved_worker_stable_id=reserved_worker_stable_id,
+            selected_action_token=selected_action_token,
+            selected_pre_observation_id=selected_pre_observation_id,
+            initial_screenshot=screenshot,
+            initial_path=screenshot_path,
+            initial_items=ocr_items,
+            initial_messages=messages,
         )
-        if str(expected_confirmed_self_text or "").strip():
-            failed_messages, _confirmed_self_text_recovery = (
-                recover_expected_self_text_from_structural_candidates(
-                    failed_screenshot,
-                    failed_messages,
-                    target=target,
-                    expected_text=expected_confirmed_self_text,
-                    require_correspondence=True,
-                )
-            )
+        failed_screenshot = evidence["screenshot"]
+        failed_path = str(evidence["screenshot_path"] or "")
+        failed_messages = list(evidence["messages"] or [])
+        recovered_bound = list(evidence["bound"] or [])
+        recovered_result = _confirmed_voice_action_result(
+            action_journal_path=action_journal_path,
+            physical_anchor_keys=physical_anchor_keys,
+            request_identity_evidence=request_identity_evidence,
+            canonical_voice_action_id=canonical_voice_action_id,
+            reserved_worker_stable_id=reserved_worker_stable_id,
+            selected_action_token=selected_action_token,
+            selected_pre_observation_id=selected_pre_observation_id,
+            selected=selected,
+            bound=recovered_bound,
+            final_messages=failed_messages,
+            final_screenshot=failed_screenshot,
+            final_path=failed_path,
+            tracking_edges=tracking_edges,
+            tracking_frame_ids=tracking_frame_ids,
+            target_confirmation=target_confirmation,
+            recovery_evidence={
+                "click_verification_recovered": True,
+                "click_verification_failure": dict(click_result),
+                "evidence_read_count": int(evidence["read_count"] or 0),
+                "evidence_elapsed_seconds": float(
+                    evidence["elapsed_seconds"] or 0.0
+                ),
+            },
+        )
+        if recovered_result is not None:
+            return recovered_result
         failed_observations = build_message_observations_v3(
             failed_messages
         )
@@ -3315,126 +4465,26 @@ def execute_voice_action_payload(
             failed_screenshot,
             failed_path,
         )
-        failed_candidates = [
-            item
-            for item in build_unified_voice_observations_v3(
-                failed_screenshot,
-                failed_items,
-                failed_size,
-                parsed_messages=failed_messages,
-            )
-            if item.get("voice_state") == "untranscribed"
-            and not item.get("contract_errors")
-            and isinstance(item.get("action_target"), dict)
-        ]
-        tracked_candidates = [
-            item
-            for item in failed_candidates
-            if str(item.get("observation_id") or "")
-            == selected_pre_observation_id
-            and _voice_observation_fingerprint(
-                failed_screenshot,
-                item,
-            )
-            == selected_target_fingerprint
-        ]
-        post_observation_id = ""
-        if len(tracked_candidates) == 1:
-            tracked_aliases = voice_context_anchor_exclusion_keys(
-                dict(tracked_candidates[0]["action_target"]),
-                failed_size,
-            )
-            matching_observations = [
-                item
-                for item in failed_observations
-                if isinstance(item, dict)
-                and item.get("row_kind") == "voice_bubble"
-                and tracked_aliases
-                & set(voice_context_anchor_exclusion_keys(
-                    dict(item.get("action_target") or {}),
-                    failed_size,
-                ))
-            ]
-            if len(matching_observations) == 1:
-                post_observation_id = str(
-                    matching_observations[0].get("observation_id") or ""
-                ).strip()
-        if post_observation_id:
-            tracking_edges.append(
-                {
-                    "from_frame_id": tracking_edges[-1]["to_frame_id"],
-                    "from_observation_id": tracking_edges[-1][
-                        "to_observation_id"
-                    ],
-                    "to_frame_id": failed_frame_id,
-                    "to_observation_id": post_observation_id,
-                    "sender_role": normalized_voice_sender_role(
-                        selected.get("sender_role")
-                    ),
-                    "message_type": "voice",
-                    "structural_evidence": {
-                        "failed_action_target_tracked": True
-                    },
-                    "displacement_evidence": {
-                        "same_action_token_chain": True
-                    },
-                    "edge_candidate_count": 1,
-                }
-            )
-            tracking_frame_ids.append(failed_frame_id)
-            write_action_phase_journal(
-                action_journal_path,
-                "failed",
-                physical_anchor_keys=physical_anchor_keys,
-                business_state="failed",
-                business_result_confirmed=False,
-                error_code="VOICE_TRANSCRIBE_TRIGGER_FAILED",
-                terminal_payload={
-                    "state": "failed",
-                    "media_action_terminal": "committed_failed",
-                    "click": click_result,
-                },
-            )
-            return {
-                "ok": False,
-                "state": "voice_transcribe_click_failed",
-                "error_code": "VOICE_TRANSCRIBE_TRIGGER_FAILED",
-                "action_phase": "failed",
-                "business_state": "failed",
-                "business_result_confirmed": False,
-                "canonical_voice_action_id": canonical_voice_action_id,
-                "reserved_worker_stable_id": reserved_worker_stable_id,
-                **request_identity_evidence,
-                "post_frame_id": failed_frame_id,
-                "transcript_binding_status": "failed",
-                "transcript_binding_method": "continuous_target_tracking",
-                "binding_candidate_count": 1,
-                "tracking_frame_ids": tracking_frame_ids,
-                "tracking_edges": tracking_edges,
-                "confirmed_action_mapping": {
-                    "canonical_action_id": canonical_voice_action_id,
-                    "reserved_worker_stable_id": reserved_worker_stable_id,
-                    "selected_action_token": selected_action_token,
-                    "pre_observation_id": selected_pre_observation_id,
-                    "binding_confirmed": True,
-                    "post_observation_id": post_observation_id,
-                    "derived_observation_ids": [],
-                },
-                "messages": failed_messages,
-                "observations": failed_observations,
-                "ui_action_performed": True,
-                "click": click_result,
-            }
+        # The action produced no unique result.  Do not try to recover a
+        # message identity by comparing the old target fingerprint, aliases,
+        # bounds or observation id with this later frame.  Those values are
+        # current-frame click/diagnostic evidence only.  Worker will preserve
+        # this journal as a technical failure and must not repeat the action.
         write_action_phase_journal(
             action_journal_path,
             "quarantined",
             physical_anchor_keys=physical_anchor_keys,
-            business_state="failed",
+            business_state="technical_failed",
             business_result_confirmed=False,
             error_code="C2_VOICE_RESULT_AMBIGUOUS",
             terminal_payload={
-                "state": "quarantined",
-                "media_action_terminal": "identity_unresolved",
+                "state": "technical_failed",
+                "media_action_terminal": "technical_failed",
+                "click": click_result,
+                "evidence_read_count": int(evidence["read_count"] or 0),
+                "evidence_elapsed_seconds": float(
+                    evidence["elapsed_seconds"] or 0.0
+                ),
             },
         )
         return {
@@ -3442,7 +4492,7 @@ def execute_voice_action_payload(
             "state": "voice_transcribe_ambiguous",
             "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
             "action_phase": "quarantined",
-            "business_state": "failed",
+            "business_state": "technical_failed",
             "business_result_confirmed": False,
             "canonical_voice_action_id": canonical_voice_action_id,
             "reserved_worker_stable_id": reserved_worker_stable_id,
@@ -3466,165 +4516,85 @@ def execute_voice_action_payload(
             "observations": failed_observations,
             "ui_action_performed": True,
             "click": click_result,
+            "evidence_read_count": int(evidence["read_count"] or 0),
+            "evidence_elapsed_seconds": float(
+                evidence["elapsed_seconds"] or 0.0
+            ),
         }
-    bound: list[dict[str, Any]] = []
-    final_screenshot = screenshot
-    final_path = screenshot_path
-    final_items = ocr_items
-    final_messages = messages
-    evidence_recovery_started_at = time.monotonic()
-    evidence_recovery_deadline = evidence_recovery_started_at + 120.0
-    evidence_read_count = 0
-    for evidence_read in range(2):
-        if time.monotonic() >= evidence_recovery_deadline:
-            break
-        humanized_action_sleep(500, 1100)
-        if time.monotonic() >= evidence_recovery_deadline:
-            break
-        final_screenshot, final_path = capture_wechat(
-            hwnd,
-            artifact_dir=artifact_dir,
-            label=f"voice_action_execute_after_{evidence_read + 1}",
-        )
-        final_items = run_ocr(final_screenshot)
-        final_size = getattr(final_screenshot, "size", image_size)
-        final_messages = parse_current_chat_frame_messages(
-            final_items,
-            final_size,
-            target=target,
-            screenshot=final_screenshot,
-        )
-        evidence_read_count = evidence_read + 1
-        if str(expected_confirmed_self_text or "").strip():
-            final_messages, _confirmed_self_text_recovery = (
-                recover_expected_self_text_from_structural_candidates(
-                    final_screenshot,
-                    final_messages,
-                    target=target,
-                    expected_text=expected_confirmed_self_text,
-                    require_correspondence=True,
-                )
-            )
-        bound = _bind_voice_transcripts_for_action(
-            final_messages,
-            anchor,
-            image_size,
-            canonical_voice_action_id=canonical_voice_action_id,
-            reserved_worker_stable_id=reserved_worker_stable_id,
-            selected_action_token=selected_action_token,
-            pre_observation_id=selected_pre_observation_id,
-        )
-        if len(bound) == 1:
-            break
-    authoritative_messages = list(final_messages)
-    if len(bound) == 1:
-        bound_id = str(bound[0].get("id") or bound[0].get("message_id") or "")
-        authoritative_messages = [
-            bound[0]
-            if str(item.get("id") or item.get("message_id") or "") == bound_id
-            else item
-            for item in final_messages
-        ]
-    observations = build_message_observations_v3(authoritative_messages)
-    final_frame_id = _voice_action_frame_id(
-        final_screenshot,
-        final_path,
-    )
-    action_observations = confirmed_voice_frame_action_observations(
-        observations,
+    evidence = _wait_for_voice_transcript_evidence(
+        hwnd=hwnd,
+        target=target,
+        artifact_dir=artifact_dir,
+        anchor=anchor,
+        image_size=image_size,
+        expected_confirmed_self_text=expected_confirmed_self_text,
         canonical_voice_action_id=canonical_voice_action_id,
         reserved_worker_stable_id=reserved_worker_stable_id,
         selected_action_token=selected_action_token,
-        pre_observation_id=selected_pre_observation_id,
+        selected_pre_observation_id=selected_pre_observation_id,
+        initial_screenshot=screenshot,
+        initial_path=screenshot_path,
+        initial_items=ocr_items,
+        initial_messages=messages,
     )
-    if len(action_observations) != 1:
-        write_action_phase_journal(
-            action_journal_path,
-            "quarantined",
-            physical_anchor_keys=physical_anchor_keys,
-            business_state="failed",
-            business_result_confirmed=False,
-            error_code="C2_VOICE_RESULT_AMBIGUOUS",
-            terminal_payload={
-                "state": "quarantined",
-                "media_action_terminal": "identity_unresolved",
-                "evidence_read_count": evidence_read_count,
-                "evidence_elapsed_seconds": min(
-                    120.0,
-                    max(0.0, time.monotonic() - evidence_recovery_started_at),
-                ),
-            },
-        )
-        return {
-            "ok": True,
-            "state": "voice_transcribe_ambiguous",
-            "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
-            "action_phase": "quarantined",
-            "business_state": "failed",
-            "business_result_confirmed": False,
-            "canonical_voice_action_id": canonical_voice_action_id,
-            "reserved_worker_stable_id": reserved_worker_stable_id,
-            **request_identity_evidence,
-            "post_frame_id": final_frame_id,
-            "transcript_binding_status": "ambiguous",
-            "transcript_binding_method": "none",
-            "binding_candidate_count": 0,
-            "tracking_frame_ids": tracking_frame_ids,
-            "tracking_edges": tracking_edges,
-            "confirmed_action_mapping": {
-                "canonical_action_id": canonical_voice_action_id,
-                "reserved_worker_stable_id": reserved_worker_stable_id,
-                "selected_action_token": selected_action_token,
-                "pre_observation_id": selected_pre_observation_id,
-                "binding_confirmed": False,
-                "post_observation_id": "",
-                "derived_observation_ids": [],
-            },
-            "messages": final_messages,
-            "observations": build_message_observations_v3(final_messages),
-            "ui_action_performed": True,
-        }
-    post_observation_id = str(action_observations[0].get("observation_id") or "")
-    tracking_edges.append(
-        {
-            "from_frame_id": tracking_edges[-1]["to_frame_id"],
-            "from_observation_id": tracking_edges[-1]["to_observation_id"],
-            "to_frame_id": final_frame_id,
-            "to_observation_id": post_observation_id,
-            "sender_role": normalized_voice_sender_role(selected.get("sender_role")),
-            "message_type": "voice",
-            "structural_evidence": {"unique_transcript_binding": True},
-            "displacement_evidence": {"same_action_token_chain": True},
-            "edge_candidate_count": 1,
-        }
+    bound = list(evidence["bound"] or [])
+    final_screenshot = evidence["screenshot"]
+    final_path = str(evidence["screenshot_path"] or "")
+    final_messages = list(evidence["messages"] or [])
+    evidence_read_count = int(evidence["read_count"] or 0)
+    evidence_elapsed_seconds = float(evidence["elapsed_seconds"] or 0.0)
+    confirmed_result = _confirmed_voice_action_result(
+        action_journal_path=action_journal_path,
+        physical_anchor_keys=physical_anchor_keys,
+        request_identity_evidence=request_identity_evidence,
+        canonical_voice_action_id=canonical_voice_action_id,
+        reserved_worker_stable_id=reserved_worker_stable_id,
+        selected_action_token=selected_action_token,
+        selected_pre_observation_id=selected_pre_observation_id,
+        selected=selected,
+        bound=bound,
+        final_messages=final_messages,
+        final_screenshot=final_screenshot,
+        final_path=final_path,
+        tracking_edges=tracking_edges,
+        tracking_frame_ids=tracking_frame_ids,
+        target_confirmation=target_confirmation,
+        recovery_evidence={
+            "evidence_read_count": evidence_read_count,
+            "evidence_elapsed_seconds": evidence_elapsed_seconds,
+        },
     )
-    tracking_frame_ids.append(final_frame_id)
+    if confirmed_result is not None:
+        return confirmed_result
+    final_frame_id = _voice_action_frame_id(final_screenshot, final_path)
     write_action_phase_journal(
         action_journal_path,
-        "confirmed",
+        "quarantined",
         physical_anchor_keys=physical_anchor_keys,
-        business_state="completed",
-        business_result_confirmed=True,
+        business_state="technical_failed",
+        business_result_confirmed=False,
+        error_code="C2_VOICE_RESULT_AMBIGUOUS",
         terminal_payload={
-            "state": "completed",
-            "media_action_terminal": "committed_completed",
-            "transcribed_messages": bound,
+            "state": "technical_failed",
+            "media_action_terminal": "technical_failed",
+            "evidence_read_count": evidence_read_count,
+            "evidence_elapsed_seconds": evidence_elapsed_seconds,
         },
     )
     return {
         "ok": True,
-        "state": "voice_transcribe_completed",
-        "voice_action_stage": "execute",
-        "action_phase": "confirmed",
-        "business_state": "completed",
-        "business_result_confirmed": True,
+        "state": "voice_transcribe_ambiguous",
+        "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
+        "action_phase": "quarantined",
+        "business_state": "technical_failed",
+        "business_result_confirmed": False,
         "canonical_voice_action_id": canonical_voice_action_id,
         "reserved_worker_stable_id": reserved_worker_stable_id,
         **request_identity_evidence,
         "post_frame_id": final_frame_id,
-        "transcript_binding_status": "confirmed",
-        "transcript_binding_method": "continuous_target_tracking",
-        "binding_candidate_count": 1,
+        "transcript_binding_status": "ambiguous",
+        "transcript_binding_method": "none",
+        "binding_candidate_count": 0,
         "tracking_frame_ids": tracking_frame_ids,
         "tracking_edges": tracking_edges,
         "confirmed_action_mapping": {
@@ -3632,31 +4602,12 @@ def execute_voice_action_payload(
             "reserved_worker_stable_id": reserved_worker_stable_id,
             "selected_action_token": selected_action_token,
             "pre_observation_id": selected_pre_observation_id,
-            "binding_confirmed": True,
-            "post_observation_id": post_observation_id,
+            "binding_confirmed": False,
+            "post_observation_id": "",
             "derived_observation_ids": [],
         },
-        "processed_voice_anchor_keys": physical_anchor_keys,
-        "failed_voice_anchor_keys": [],
-        "item_action_outcomes": [
-            {
-                "physical_anchor_keys": physical_anchor_keys,
-                "action_phase": "confirmed",
-                "business_state": "completed",
-                "business_result_confirmed": True,
-            }
-        ],
-        "messages": authoritative_messages,
-        "observations": [
-            {
-                key: value
-                for key, value in observation.items()
-                if key != C2_FRAME_ACTION_BINDING_CONTAINER
-            }
-            for observation in observations
-        ],
-        "target_confirmation": target_confirmation,
-        "final_frame_reusable": True,
+        "messages": final_messages,
+        "observations": build_message_observations_v3(final_messages),
         "ui_action_performed": True,
     }
 
@@ -3716,16 +4667,19 @@ def voice_duration_item_like(item: dict[str, Any]) -> bool:
     return 8.0 <= width <= 86.0 and 8.0 <= height <= 36.0
 
 
-def voice_transcribe_item_is_in_chat_surface(item: dict[str, Any], image_size: tuple[int, int]) -> bool:
-    width, height = image_size
-    split_x = session_split_x(width)
+def voice_transcribe_item_is_in_chat_surface(
+    item: dict[str, Any],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> bool:
+    try:
+        viewport = win32_ocr_layout.required_region(layout_snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return False
     center_y = float(item.get("center_y") or 0)
-    if float(item.get("left") or 0) < split_x + 20:
-        return False
-    if center_y < chat_header_cutoff_y(height):
-        return False
-    bottom_exclude_px = max(DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, int(height * 0.10))
-    if center_y > height - bottom_exclude_px:
+    center_x = float(item.get("center_x") or 0)
+    if not win32_ocr_layout.point_in_bounds([center_x, center_y], viewport):
         return False
     rect = {
         "left": int(float(item.get("left") or 0)),
@@ -3733,13 +4687,15 @@ def voice_transcribe_item_is_in_chat_surface(item: dict[str, Any], image_size: t
         "right": int(float(item.get("right") or 0)),
         "bottom": int(float(item.get("bottom") or 0)),
     }
-    return not rect_in_input_area(rect, {"width": width, "height": height})
+    return True
 
 
 def voice_duration_has_transcribed_text_below(
     duration_item: dict[str, Any],
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     duration_bottom = float(duration_item.get("bottom") or 0)
     duration_left = float(duration_item.get("left") or 0)
@@ -3754,7 +4710,7 @@ def voice_duration_has_transcribed_text_below(
             continue
         if is_message_noise(text):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
         gap = float(item.get("top") or 0) - duration_bottom
         if gap < 8 or gap > 88:
@@ -3786,7 +4742,10 @@ def voice_transcribe_click_target_from_bounds(
     min_points: int = 10,
 ) -> dict[str, Any]:
     left, top, right, bottom = [int(value) for value in bounds[:4]]
-    candidates = _spread_points_in_rect(left, top, right, bottom, min_points=min_points)
+    candidates = voice_transcribe_click_candidate_points(
+        {"click_bounds": [left, top, right, bottom]},
+        min_points=min_points,
+    )
     return {
         "source": source,
         "label": label,
@@ -3908,29 +4867,39 @@ def voice_target_center_y(target: dict[str, Any] | None) -> float:
     return 0.0
 
 
-def voice_duration_context_click_bounds(item: dict[str, Any], image_size: tuple[int, int]) -> list[int]:
+def voice_duration_context_click_bounds(
+    item: dict[str, Any],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> list[int]:
     width, height = image_size
-    split_x = session_split_x(width)
+    viewport = win32_ocr_layout.required_region(layout_snapshot, "message_viewport_bounds")
     item_left = int(float(item.get("left") or 0))
     item_right = int(float(item.get("right") or 0))
     item_center_x = float(item.get("center_x") or 0)
     is_self_side_voice = item_center_x > width * 0.62
-    left = max(split_x + 16, item_left - (42 if is_self_side_voice else 18))
-    top = max(chat_header_cutoff_y(height), int(float(item.get("top") or 0)) - 16)
+    left = max(viewport[0], item_left - (42 if is_self_side_voice else 18))
+    top = max(viewport[1], int(float(item.get("top") or 0)) - 16)
     # Right-side/self voice bubbles sit immediately beside the avatar. Keep the
     # context-menu click inside the green bubble so jitter cannot land on avatar.
     right_padding = 18 if is_self_side_voice else 78
-    right_limit = width - 104 if is_self_side_voice else width - 18
+    right_limit = viewport[2]
     right = min(right_limit, item_right + right_padding)
-    bottom = min(height - DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, int(float(item.get("bottom") or 0)) + 16)
+    bottom = min(viewport[3], int(float(item.get("bottom") or 0)) + 16)
     if right <= left:
         right = min(right_limit, left + 64)
     if bottom <= top:
-        bottom = min(height - DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, top + 28)
+        bottom = min(viewport[3], top + 28)
     return [left, top, right, bottom]
 
 
-def voice_duration_context_click_target(duration_target: dict[str, Any], image_size: tuple[int, int]) -> dict[str, Any] | None:
+def voice_duration_context_click_target(
+    duration_target: dict[str, Any],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     source = str(duration_target.get("source") or "")
     if source in {
         "visual_self_voice_bubble_context_menu_anchor",
@@ -3948,7 +4917,10 @@ def voice_duration_context_click_target(duration_target: dict[str, Any], image_s
     item = duration_target.get("item") if isinstance(duration_target, dict) else None
     if not isinstance(item, dict) or not item:
         return None
-    bounds = voice_duration_context_click_bounds(item, image_size)
+    try:
+        bounds = voice_duration_context_click_bounds(item, image_size, layout_snapshot=layout_snapshot)
+    except win32_ocr_layout.LayoutSnapshotError:
+        return None
     return voice_transcribe_click_target_from_bounds(
         source="voice_duration_context_menu_anchor",
         label="Right-click anchor for WeChat voice bubble context menu",
@@ -4501,13 +5473,16 @@ def message_voice_context_anchor_targets(
     image_size: tuple[int, int],
     *,
     excluded_anchor_keys: set[str] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if not parsed_messages:
         return []
-    width, height = image_size
-    split_x = session_split_x(width)
-    top_limit = chat_header_cutoff_y(height)
-    bottom_limit = height - max(DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, int(height * 0.10))
+    width, _height = image_size
+    try:
+        viewport = win32_ocr_layout.required_region(layout_snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
+    top_limit, bottom_limit = viewport[1], viewport[3]
     excluded = excluded_anchor_keys or set()
     targets: list[dict[str, Any]] = []
     for message in parsed_messages:
@@ -4523,7 +5498,7 @@ def message_voice_context_anchor_targets(
         center_y = (top + bottom) / 2.0
         if center_y < top_limit or center_y > bottom_limit:
             continue
-        if right < split_x + 20:
+        if right < viewport[0]:
             continue
         ocr_items = message.get("ocr_items")
         duration_item = None
@@ -4544,15 +5519,15 @@ def message_voice_context_anchor_targets(
             }
         is_self_side = str(message.get("sender_role") or "").lower() in {"self", "sales"} or center_x > width * 0.62
         if is_self_side:
-            safe_left = max(split_x + 16, int(left) + 8)
-            safe_right = min(width - 104, int(left) + min(112, max(44, int((right - left) * 0.72))))
+            safe_left = max(viewport[0], int(left) + 8)
+            safe_right = min(viewport[2], int(left) + min(112, max(44, int((right - left) * 0.72))))
         else:
-            safe_left = max(split_x + 16, int(left) + 8)
-            safe_right = min(width - 18, int(right) - 8)
+            safe_left = max(viewport[0], int(left) + 8)
+            safe_right = min(viewport[2], int(right) - 8)
         safe_top = max(top_limit, int(top) + 5)
         safe_bottom = min(bottom_limit, int(bottom) - 5)
         if safe_right <= safe_left:
-            safe_right = min(width - (104 if is_self_side else 18), safe_left + 44)
+            safe_right = min(viewport[2], safe_left + 44)
         if safe_bottom <= safe_top:
             safe_bottom = min(bottom_limit, safe_top + 20)
         target = voice_transcribe_click_target_from_bounds(
@@ -4580,15 +5555,16 @@ def voice_duration_context_anchor_targets(
     image_size: tuple[int, int],
     *,
     excluded_anchor_keys: set[str] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     anchors: list[dict[str, Any]] = []
     excluded = excluded_anchor_keys or set()
     for item in ocr_items:
         if not voice_duration_item_like(item):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
-        anchor = voice_duration_context_click_target({"item": item}, image_size)
+        anchor = voice_duration_context_click_target({"item": item}, image_size, layout_snapshot=layout_snapshot)
         if anchor:
             mark_voice_context_anchor_keys(anchor, image_size)
             if voice_context_anchor_is_excluded(anchor, image_size, excluded):
@@ -4602,6 +5578,7 @@ def find_voice_duration_context_anchor_target(
     image_size: tuple[int, int],
     *,
     excluded_anchor_keys: set[str] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     anchors = [
         anchor
@@ -4609,11 +5586,13 @@ def find_voice_duration_context_anchor_target(
             ocr_items,
             image_size,
             excluded_anchor_keys=excluded_anchor_keys,
+            layout_snapshot=layout_snapshot,
         )
         if not voice_duration_has_transcribed_text_below(
             anchor.get("item") if isinstance(anchor.get("item"), dict) else {},
             ocr_items,
             image_size,
+            layout_snapshot=layout_snapshot,
         )
     ]
     if not anchors:
@@ -4651,11 +5630,14 @@ def find_visual_customer_voice_context_anchor_targets(
     except Exception:
         return []
     width, height = image_size
-    split_x = session_split_x(width)
-    top_limit = chat_header_cutoff_y(height)
-    bottom_limit = height - max(DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, int(height * 0.10))
-    left_limit = max(split_x + 48, int(width * 0.40))
-    right_limit = min(width - 18, max(split_x + 360, int(width * 0.74)))
+    snapshot = layout_snapshot_for_image(image)
+    try:
+        viewport = win32_ocr_layout.required_region(snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
+    top_limit, bottom_limit = viewport[1], viewport[3]
+    left_limit = viewport[0]
+    right_limit = viewport[2]
     row_runs: list[tuple[int, int, int, int]] = []
     for y in range(max(0, top_limit), min(height, bottom_limit)):
         xs: list[int] = []
@@ -4699,9 +5681,10 @@ def find_visual_customer_voice_context_anchor_targets(
             continue
         if bubble_height < 28 or bubble_height > 72:
             continue
-        if left < split_x + 42 or left > split_x + 170:
+        chat_width = max(1, viewport[2] - viewport[0])
+        if left < viewport[0] or left > viewport[0] + int(chat_width * 0.42):
             continue
-        if center_x > split_x + 320 or center_x > width * 0.70:
+        if center_x > viewport[0] + int(chat_width * 0.62):
             continue
         if gray_count < 850:
             continue
@@ -4709,16 +5692,20 @@ def find_visual_customer_voice_context_anchor_targets(
             continue
         if visual_component_overlaps_transcribed_parser_voice(component, parsed_messages, image_size):
             continue
-        if visual_customer_voice_component_overlaps_text(component, ocr_items or [], image_size):
+        if visual_customer_voice_component_overlaps_text(
+            component, ocr_items or [], image_size, layout_snapshot=snapshot
+        ):
             continue
-        if visual_customer_voice_component_has_transcribed_text_below(component, ocr_items or [], image_size):
+        if visual_voice_component_has_transcribed_layout_below(
+            component, ocr_items or [], image_size, role="customer", layout_snapshot=snapshot
+        ):
             continue
-        safe_left = max(split_x + 16, left + 8)
-        safe_right = min(width - 18, right - 8)
+        safe_left = max(viewport[0], left + 8)
+        safe_right = min(viewport[2], right - 8)
         safe_top = max(top_limit, top + 5)
         safe_bottom = min(bottom_limit, bottom - 5)
         if safe_right <= safe_left:
-            safe_right = min(width - 18, safe_left + 44)
+            safe_right = min(viewport[2], safe_left + 44)
         if safe_bottom <= safe_top:
             safe_bottom = min(bottom_limit, safe_top + 20)
         bounds = [safe_left, safe_top, safe_right, safe_bottom]
@@ -4777,6 +5764,7 @@ def visual_voice_component_has_transcribed_layout_below(
     image_size: tuple[int, int],
     *,
     role: str,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     voice_rect = component_bounds(component)
     if not voice_rect:
@@ -4793,7 +5781,7 @@ def visual_voice_component_has_transcribed_layout_below(
             continue
         if is_message_noise(text):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
         message = {
             "type": "text",
@@ -4814,6 +5802,8 @@ def visual_customer_voice_component_overlaps_text(
     component: dict[str, Any],
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     left = float(component.get("left") or 0)
     top = float(component.get("top") or 0)
@@ -4829,7 +5819,7 @@ def visual_customer_voice_component_overlaps_text(
         text = str(item.get("text") or "").strip()
         if not text or voice_duration_item_like(item) or voice_transcribe_button_text_like(text) or is_message_noise(text):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
         center_x = float(item.get("center_x") or 0)
         center_y = float(item.get("center_y") or 0)
@@ -4852,11 +5842,15 @@ def find_visual_self_voice_context_anchor_targets(
     except Exception:
         return []
     width, height = image_size
-    split_x = session_split_x(width)
-    top_limit = chat_header_cutoff_y(height)
-    bottom_limit = height - max(DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, int(height * 0.10))
-    left_limit = max(split_x + 120, int(width * 0.58))
-    right_limit = max(left_limit + 1, width - 18)
+    snapshot = layout_snapshot_for_image(image)
+    try:
+        viewport = win32_ocr_layout.required_region(snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
+    top_limit, bottom_limit = viewport[1], viewport[3]
+    chat_width = max(1, viewport[2] - viewport[0])
+    left_limit = viewport[0] + int(chat_width * 0.48)
+    right_limit = viewport[2]
     row_runs: list[tuple[int, int, int, int]] = []
     for y in range(max(0, top_limit), min(height, bottom_limit)):
         xs: list[int] = []
@@ -4901,7 +5895,7 @@ def find_visual_self_voice_context_anchor_targets(
             continue
         if bubble_height < 22 or bubble_height > 76:
             continue
-        if center_x < width * 0.62 or right < width * 0.70:
+        if center_x < viewport[0] + int(chat_width * 0.52) or right < viewport[0] + int(chat_width * 0.60):
             continue
         if green_count < 220:
             continue
@@ -4909,16 +5903,20 @@ def find_visual_self_voice_context_anchor_targets(
             continue
         if visual_component_overlaps_transcribed_parser_voice(component, parsed_messages, image_size):
             continue
-        if visual_self_voice_component_overlaps_text(component, ocr_items or [], image_size):
+        if visual_self_voice_component_overlaps_text(
+            component, ocr_items or [], image_size, layout_snapshot=snapshot
+        ):
             continue
-        if visual_voice_component_has_transcribed_layout_below(component, ocr_items or [], image_size, role="self"):
+        if visual_voice_component_has_transcribed_layout_below(
+            component, ocr_items or [], image_size, role="self", layout_snapshot=snapshot
+        ):
             continue
-        safe_left = max(split_x + 16, left + 8)
-        safe_right = min(width - 104, left + min(110, max(44, int(bubble_width * 0.72))))
+        safe_left = max(viewport[0], left + 8)
+        safe_right = min(viewport[2], left + min(110, max(44, int(bubble_width * 0.72))))
         safe_top = max(top_limit, top + 5)
         safe_bottom = min(bottom_limit, bottom - 5)
         if safe_right <= safe_left:
-            safe_right = min(width - 104, safe_left + 44)
+            safe_right = min(viewport[2], safe_left + 44)
         if safe_bottom <= safe_top:
             safe_bottom = min(bottom_limit, safe_top + 20)
         bounds = [safe_left, safe_top, safe_right, safe_bottom]
@@ -4967,6 +5965,8 @@ def visual_self_voice_component_overlaps_text(
     component: dict[str, Any],
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     left = float(component.get("left") or 0)
     top = float(component.get("top") or 0)
@@ -4982,7 +5982,7 @@ def visual_self_voice_component_overlaps_text(
         text = str(item.get("text") or "").strip()
         if not text or voice_duration_item_like(item) or voice_transcribe_button_text_like(text) or is_message_noise(text):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
         center_x = float(item.get("center_x") or 0)
         center_y = float(item.get("center_y") or 0)
@@ -5099,31 +6099,6 @@ def unified_voice_observation_rect(observation: dict[str, Any]) -> list[float] |
     return [left, top, right, bottom] if right > left and bottom > top else None
 
 
-def voice_target_matches_unified_observation(
-    target: dict[str, Any],
-    observation: dict[str, Any],
-    image_size: tuple[int, int],
-) -> bool:
-    source_message = observation.get("source_message")
-    if isinstance(source_message, dict) and source_message:
-        return voice_target_matches_parsed_message(target, source_message, image_size)
-
-    target_rect = voice_context_anchor_rect_bounds(target)
-    observation_rect = unified_voice_observation_rect(observation)
-    if not target_rect or not observation_rect or not rects_overlap_or_near(target_rect, observation_rect, pad=18.0):
-        return False
-    target_role = normalized_voice_sender_role(voice_anchor_sender_role(target, image_size))
-    observation_role = normalized_voice_sender_role(observation.get("sender_role"))
-    if target_role != "unknown" and observation_role != "unknown" and target_role != observation_role:
-        return False
-    target_duration = voice_anchor_duration_number(target)
-    observation_duration = str(observation.get("voice_duration") or "")
-    if not observation_duration:
-        match = re.search(r"\d{1,3}", voice_transcribe_compact_text(observation.get("voice_duration_text")))
-        observation_duration = match.group(0) if match else ""
-    return not (target_duration and observation_duration and target_duration != observation_duration)
-
-
 def normalize_voice_evidence_target(
     image: Image.Image,
     target: dict[str, Any],
@@ -5158,6 +6133,10 @@ def build_unified_voice_observations_v3(
 ) -> list[dict[str, Any]]:
     """Fuse parser, OCR, pixels, avatar and button evidence into one voice truth."""
     messages = [message for message in parsed_messages or [] if isinstance(message, dict)]
+    layout_snapshot = layout_snapshot_for_image(image)
+    if not isinstance(layout_snapshot, dict) or not layout_snapshot.get("valid"):
+        return []
+    layout_snapshot_id = str(layout_snapshot.get("layout_snapshot_id") or "")
     voice_ocr_items = [
         item
         for item in ocr_items
@@ -5166,8 +6145,12 @@ def build_unified_voice_observations_v3(
     excluded = excluded_anchor_keys or set()
     parser_targets = {
         str((target.get("item") or {}).get("message_id") or ""): normalize_voice_evidence_target(image, target, image_size)
-        for target in message_voice_context_anchor_targets(messages, image_size)
+        for target in message_voice_context_anchor_targets(
+            messages, image_size, layout_snapshot=layout_snapshot
+        )
     }
+    for target in parser_targets.values():
+        target["layout_snapshot_id"] = layout_snapshot_id
     observations: list[dict[str, Any]] = []
     for message in messages:
         if not message_is_voice_record(message):
@@ -5184,6 +6167,13 @@ def build_unified_voice_observations_v3(
         message_role = normalized_voice_sender_role(message.get("sender_role") or message.get("sender"))
         if isinstance(target, dict) and target_avatar_role != message_role:
             target = None
+        public_source_message = {
+            key: value
+            for key, value in message.items()
+            if key
+            not in C2_SIDECAR_FORBIDDEN_MESSAGE_IDENTITY_FIELDS
+            and not str(key).startswith("_worker_")
+        }
         observations.append(
             {
                 "schema_version": C2_OBSERVATION_SCHEMA_VERSION,
@@ -5200,39 +6190,18 @@ def build_unified_voice_observations_v3(
                 "voice_duration": message.get("voice_duration"),
                 "voice_duration_text": message.get("voice_duration_text"),
                 "source_message_id": message_id,
-                "source_message_key": str(message.get("source_message_key") or ""),
                 "action_target": target,
                 "visible_button_target": None,
                 "evidence_sources": ["parser"],
-                "source_message": message,
+                "source_message": public_source_message,
             }
-        )
-
-    def matching_observation(target: dict[str, Any]) -> dict[str, Any] | None:
-        matches = [
-            observation
-            for observation in observations
-            if voice_target_matches_unified_observation(target, observation, image_size)
-        ]
-        if not matches:
-            return None
-        target_y = voice_target_center_y(target)
-        return min(
-            matches,
-            key=lambda observation: abs(
-                target_y
-                - (
-                    (float((observation.get("bubble_rect") or {}).get("top") or 0) + float((observation.get("bubble_rect") or {}).get("bottom") or 0)) / 2.0
-                    if isinstance(observation.get("bubble_rect"), dict)
-                    else target_y
-                )
-            ),
         )
 
     def merge_evidence(target: dict[str, Any] | None, source: str, *, inferred_state: str = "untranscribed") -> None:
         if not isinstance(target, dict):
             return
         normalized = normalize_voice_evidence_target(image, target, image_size)
+        normalized["layout_snapshot_id"] = layout_snapshot_id
         expected_role = "self" if "self_voice" in source else ("customer" if "customer_voice" in source else "")
         actual_role = voice_anchor_sender_role(normalized, image_size)
         avatar_role = str((normalized.get("avatar_alignment") or {}).get("role") or "")
@@ -5241,8 +6210,35 @@ def build_unified_voice_observations_v3(
         actual_role = avatar_role
         if expected_role and actual_role and expected_role != actual_role:
             return
-        matched = matching_observation(normalized)
-        if matched is not None:
+        rect = voice_context_anchor_rect_bounds(normalized)
+        item = normalized.get("item") if isinstance(normalized.get("item"), dict) else {}
+        handled, matched = _merge_same_frame_voice_hint(
+            observations,
+            {
+                "detected": True,
+                "sender_role": actual_role,
+                "anchor_key": normalized.get("anchor_key"),
+                "anchor_stable_key": normalized.get(
+                    "anchor_stable_key"
+                ),
+                "anchor_structural_key": normalized.get(
+                    "anchor_structural_key"
+                ),
+                "anchor_aliases": sorted(
+                    voice_context_anchor_exclusion_keys(
+                        normalized, image_size
+                    )
+                ),
+                "bubble_rect": rect,
+                "voice_duration": voice_anchor_duration_number(normalized),
+                "voice_duration_text": item.get("text"),
+                "voice_state": inferred_state,
+                "evidence_quality_flag": source,
+            },
+        )
+        if handled:
+            if matched is None or matched.get("contract_errors"):
+                return
             matched["sender_role"] = normalized_voice_sender_role(actual_role)
             matched["sender_role_source"] = "same_row_avatar"
             if source not in matched["evidence_sources"]:
@@ -5250,10 +6246,8 @@ def build_unified_voice_observations_v3(
             if matched.get("voice_state") == "untranscribed" and not matched.get("action_target"):
                 matched["action_target"] = normalized
             return
-        rect = voice_context_anchor_rect_bounds(normalized)
         if not rect:
             return
-        item = normalized.get("item") if isinstance(normalized.get("item"), dict) else {}
         observations.append(
             {
                 "schema_version": C2_OBSERVATION_SCHEMA_VERSION,
@@ -5265,7 +6259,6 @@ def build_unified_voice_observations_v3(
                 "voice_duration": None,
                 "voice_duration_text": str(item.get("text") or ""),
                 "source_message_id": "",
-                "source_message_key": "",
                 "action_target": normalized if inferred_state == "untranscribed" else None,
                 "visible_button_target": None,
                 "evidence_sources": [source],
@@ -5273,9 +6266,13 @@ def build_unified_voice_observations_v3(
             }
         )
 
-    for raw_target in voice_duration_context_anchor_targets(voice_ocr_items, image_size):
+    for raw_target in voice_duration_context_anchor_targets(
+        voice_ocr_items, image_size, layout_snapshot=layout_snapshot
+    ):
         raw_item = raw_target.get("item") if isinstance(raw_target.get("item"), dict) else {}
-        raw_state = "transcribed" if voice_duration_has_transcribed_text_below(raw_item, voice_ocr_items, image_size) else "untranscribed"
+        raw_state = "transcribed" if voice_duration_has_transcribed_text_below(
+            raw_item, voice_ocr_items, image_size, layout_snapshot=layout_snapshot
+        ) else "untranscribed"
         merge_evidence(raw_target, "ocr_duration", inferred_state=raw_state)
 
     for visual_target in find_visual_customer_voice_context_anchor_targets(
@@ -5324,13 +6321,19 @@ def build_unified_voice_observations_v3(
         and not observation.get("contract_errors")
         and isinstance(observation.get("action_target"), dict)
     ]
-    for button in find_voice_transcribe_targets(voice_ocr_items, image_size, allow_inferred=False):
+    for button in find_voice_transcribe_targets(
+        voice_ocr_items,
+        image_size,
+        allow_inferred=False,
+        layout_snapshot=layout_snapshot,
+    ):
         if not pending:
             break
         button_y = voice_target_center_y(button)
         nearest = min(pending, key=lambda observation: abs(button_y - voice_target_center_y(observation.get("action_target"))))
         if abs(button_y - voice_target_center_y(nearest.get("action_target"))) <= 96.0:
             nearest["visible_button_target"] = button
+            nearest["visible_button_target"]["layout_snapshot_id"] = layout_snapshot_id
             if "visible_transcribe_button" not in nearest["evidence_sources"]:
                 nearest["evidence_sources"].append("visible_transcribe_button")
 
@@ -5373,6 +6376,82 @@ def build_unified_voice_observations_v3(
             target = observation.get("action_target")
             if isinstance(target, dict):
                 target["anchor_structural_key"] = structural_key
+
+    def stable_neighbor_signature(message: dict[str, Any]) -> str:
+        message_type = str(
+            message.get("type") or message.get("message_type") or "unknown"
+        ).strip().lower()
+        role = normalized_voice_sender_role(
+            message.get("sender_role") or message.get("sender")
+        )
+        if message_type in {"voice", "audio"}:
+            stable_content = message_voice_duration_number(message)
+        elif message_type in {"text", "system"}:
+            stable_content = _normalized_send_ocr_correspondence_text(
+                message.get("content")
+            )
+        else:
+            # Image/GIF neighbor evidence is structural only. Current pixels,
+            # selection borders and animation frames are excluded.
+            stable_content = message_type
+        return hashlib.sha256(
+            json.dumps(
+                {
+                    "message_type": message_type,
+                    "sender_role": role,
+                    "stable_content": stable_content,
+                },
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+    ordered_messages = sorted(
+        messages,
+        key=lambda item: (
+            float(
+                (item.get("bubble_rect") or {}).get("top")
+                if isinstance(item.get("bubble_rect"), dict)
+                else (item.get("bubble_rect") or [0, 0])[1]
+                if isinstance(item.get("bubble_rect"), (list, tuple))
+                and len(item.get("bubble_rect")) >= 2
+                else 0
+            ),
+            str(item.get("id") or item.get("message_id") or ""),
+        ),
+    )
+    message_order_by_id = {
+        str(item.get("id") or item.get("message_id") or ""): index
+        for index, item in enumerate(ordered_messages)
+        if str(item.get("id") or item.get("message_id") or "")
+    }
+    for observation in observations:
+        source_message = (
+            observation.get("source_message")
+            if isinstance(observation.get("source_message"), dict)
+            else {}
+        )
+        source_id = str(
+            observation.get("source_message_id")
+            or source_message.get("id")
+            or source_message.get("message_id")
+            or ""
+        )
+        order = message_order_by_id.get(source_id)
+        if order is None:
+            continue
+        observation["screen_order"] = order
+        observation["neighbor_before_signature"] = (
+            stable_neighbor_signature(ordered_messages[order - 1])
+            if order > 0
+            else ""
+        )
+        observation["neighbor_after_signature"] = (
+            stable_neighbor_signature(ordered_messages[order + 1])
+            if order + 1 < len(ordered_messages)
+            else ""
+        )
 
     for observation in observations:
         target = observation.get("action_target")
@@ -5472,7 +6551,23 @@ def visible_untranscribed_voice_hint(
         "anchor_key": str(anchor.get("anchor_key") or ""),
         "anchor_stable_key": str(anchor.get("anchor_stable_key") or ""),
         "anchor_structural_key": str(anchor.get("anchor_structural_key") or ""),
+        "anchor_aliases": sorted(
+            {
+                str(value).strip()
+                for value in (
+                    anchor.get("anchor_key"),
+                    anchor.get("anchor_stable_key"),
+                    anchor.get("anchor_structural_key"),
+                )
+                if str(value or "").strip()
+            }
+        ),
         "bubble_rect": [int(round(float(value))) for value in bounds[:4]],
+        "voice_duration": observation.get("voice_duration"),
+        "voice_duration_text": observation.get("voice_duration_text"),
+        "parent_voice_anchor_key": observation.get(
+            "parent_voice_anchor_key"
+        ),
         "center_y": float(item.get("center_y") or 0),
         "avatar_alignment": avatar_alignment,
         "evidence_sources": list(observation.get("evidence_sources") or []),
@@ -5517,6 +6612,209 @@ def validate_message_observation_v3(observation: dict[str, Any]) -> list[str]:
     }:
         errors.append("OBSERVATION_VOICE_STATE_INVALID")
     return errors
+
+
+def _voice_observation_frame_aliases(
+    observation: dict[str, Any],
+) -> set[str]:
+    """Return Sidecar-owned aliases for one voice target in one frame."""
+
+    source = (
+        observation.get("source_message")
+        if isinstance(observation.get("source_message"), dict)
+        else {}
+    )
+    return {
+        str(value).strip()
+        for value in (
+            *(observation.get("anchor_aliases") or []),
+            observation.get("voice_anchor_key"),
+            observation.get("voice_anchor_stable_key"),
+            observation.get("voice_anchor_structural_key"),
+            *(source.get("anchor_aliases") or []),
+            source.get("voice_anchor_key"),
+            source.get("voice_anchor_stable_key"),
+            source.get("voice_anchor_structural_key"),
+        )
+        if str(value or "").strip()
+    }
+
+
+def _voice_hint_frame_aliases(hint: dict[str, Any]) -> set[str]:
+    return {
+        str(value).strip()
+        for value in (
+            *(hint.get("anchor_aliases") or []),
+            hint.get("anchor_key"),
+            hint.get("anchor_stable_key"),
+            hint.get("anchor_structural_key"),
+        )
+        if str(value or "").strip()
+    }
+
+
+def _same_frame_voice_row(
+    observation: dict[str, Any],
+    hint: dict[str, Any],
+) -> bool:
+    """Require real vertical intersection for one physical message row.
+
+    Horizontal ranges may differ because OCR text and visual bubble detectors
+    legitimately cover different widths.  Vertical proximity is not identity:
+    adjacent message rows must never merge, even when separated by one pixel.
+    """
+
+    observation_rect = unified_voice_observation_rect(observation)
+    hint_rect = unified_voice_observation_rect(
+        {"bubble_rect": hint.get("bubble_rect")}
+    )
+    if not observation_rect or not hint_rect:
+        return False
+    return bool(
+        min(observation_rect[3], hint_rect[3])
+        > max(observation_rect[1], hint_rect[1])
+    )
+
+
+def _same_frame_voice_conflicts(
+    observation: dict[str, Any],
+    hint: dict[str, Any],
+) -> list[str]:
+    """Return material contradictions for two views of one physical row."""
+
+    conflicts: list[str] = []
+    observation_role = normalized_voice_sender_role(
+        observation.get("sender_role")
+    )
+    hint_role = normalized_voice_sender_role(hint.get("sender_role"))
+    if (
+        observation_role not in {"customer", "self"}
+        or hint_role not in {"customer", "self"}
+        or observation_role != hint_role
+    ):
+        conflicts.append("OBSERVATION_VOICE_SAME_ROW_ROLE_CONFLICT")
+
+    observation_duration = message_voice_duration_number(observation)
+    hint_duration = message_voice_duration_number(hint)
+    if (
+        observation_duration
+        and hint_duration
+        and observation_duration != hint_duration
+    ):
+        conflicts.append("OBSERVATION_VOICE_SAME_ROW_DURATION_CONFLICT")
+
+    observation_state = str(
+        observation.get("voice_state") or ""
+    ).strip().lower()
+    hint_state = str(hint.get("voice_state") or "untranscribed").strip().lower()
+    if observation_state and hint_state and observation_state != hint_state:
+        conflicts.append("OBSERVATION_VOICE_SAME_ROW_STATE_CONFLICT")
+
+    source = (
+        observation.get("source_message")
+        if isinstance(observation.get("source_message"), dict)
+        else {}
+    )
+    observation_parent = str(
+        observation.get("parent_voice_anchor_key")
+        or source.get("parent_voice_anchor_key")
+        or ""
+    ).strip()
+    hint_parent = str(hint.get("parent_voice_anchor_key") or "").strip()
+    if (
+        observation_parent
+        and hint_parent
+        and observation_parent != hint_parent
+    ):
+        conflicts.append("OBSERVATION_VOICE_SAME_ROW_PARENT_CONFLICT")
+    return conflicts
+
+
+def _merge_same_frame_voice_hint(
+    observations: list[dict[str, Any]],
+    hint: dict[str, Any],
+) -> tuple[bool, dict[str, Any] | None]:
+    """Sidecar's only OCR/visual voice merge for one immutable frame.
+
+    Physical row geometry chooses the candidate.  Anchor names never choose
+    whether two observations are the same bubble; all names are retained as
+    action-local aliases and never become durable business identity.
+    """
+
+    same_row = [
+        observation
+        for observation in observations
+        if str(observation.get("row_kind") or "").strip().lower()
+        in {"voice_bubble", "voice_transcript"}
+        and _same_frame_voice_row(observation, hint)
+    ]
+    if not same_row:
+        return False, None
+    if len(same_row) != 1:
+        for observation in same_row:
+            errors = list(observation.get("contract_errors") or [])
+            if "OBSERVATION_VOICE_FRAME_TARGET_AMBIGUOUS" not in errors:
+                errors.append("OBSERVATION_VOICE_FRAME_TARGET_AMBIGUOUS")
+            observation["contract_errors"] = errors
+        return True, None
+
+    observation = same_row[0]
+    aliases = sorted(
+        _voice_observation_frame_aliases(observation)
+        | _voice_hint_frame_aliases(hint)
+    )
+    observation["anchor_aliases"] = aliases
+    conflicts = _same_frame_voice_conflicts(observation, hint)
+    if conflicts:
+        errors = list(observation.get("contract_errors") or [])
+        observation["contract_errors"] = list(
+            dict.fromkeys([*errors, *conflicts])
+        )
+        return True, observation
+
+    # Singular legacy fields remain compatibility projections.  Fill only a
+    # missing value; never overwrite evidence supplied by another observer.
+    stable_key = str(hint.get("anchor_stable_key") or "").strip()
+    structural_key = str(hint.get("anchor_structural_key") or "").strip()
+    if stable_key and not str(
+        observation.get("voice_anchor_stable_key") or ""
+    ).strip():
+        observation["voice_anchor_stable_key"] = stable_key
+    if structural_key and not str(
+        observation.get("voice_anchor_structural_key") or ""
+    ).strip():
+        observation["voice_anchor_structural_key"] = structural_key
+
+    hint_role = normalized_voice_sender_role(hint.get("sender_role"))
+    evidence_flag = str(
+        hint.get("evidence_quality_flag") or "visual_voice_hint"
+    ).strip()
+    quality_flags = list(observation.get("quality_flags") or [])
+    if evidence_flag and evidence_flag not in quality_flags:
+        quality_flags.append(evidence_flag)
+    observation["quality_flags"] = quality_flags
+    source = (
+        observation.get("source_message")
+        if isinstance(observation.get("source_message"), dict)
+        else {}
+    )
+    if stable_key and not str(
+        source.get("voice_anchor_stable_key") or ""
+    ).strip():
+        source["voice_anchor_stable_key"] = stable_key
+    if structural_key and not str(
+        source.get("voice_anchor_structural_key") or ""
+    ).strip():
+        source["voice_anchor_structural_key"] = structural_key
+    if hint_role in {"customer", "self"}:
+        source["sender_role"] = hint_role
+        source["sender_role_source"] = "same_row_avatar"
+    source_flags = list(source.get("quality_flags") or [])
+    if evidence_flag and evidence_flag not in source_flags:
+        source_flags.append(evidence_flag)
+    source["quality_flags"] = source_flags
+    observation["source_message"] = source
+    return True, observation
 
 
 def build_message_observations_v3(
@@ -5630,6 +6928,16 @@ def build_message_observations_v3(
             "quality_flags": quality_flags,
             "source_message": source_message,
         }
+        if row_kind in {"voice_bubble", "voice_transcript"}:
+            observation["anchor_aliases"] = sorted(
+                _voice_observation_frame_aliases(observation)
+            )
+        if row_kind == "system_message":
+            observation["system_classification"] = (
+                classify_pre_send_system_message(
+                    observation.get("content_clean")
+                )
+            )
         frame_action_binding = (
             message.get("_frame_action_binding")
             if isinstance(message.get("_frame_action_binding"), dict)
@@ -5652,14 +6960,16 @@ def build_message_observations_v3(
         observations.append(observation)
     hint = visible_voice_hint if isinstance(visible_voice_hint, dict) else {}
     if hint.get("detected"):
-        hint_key = str(hint.get("anchor_stable_key") or hint.get("anchor_key") or "")
-        already_seen = any(
-            item.get("row_kind") == "voice_bubble"
-            and item.get("voice_state") == "untranscribed"
-            and (not hint_key or item.get("voice_anchor_key") == hint_key)
-            for item in observations
+        hint_key = str(
+            hint.get("anchor_stable_key")
+            or hint.get("anchor_structural_key")
+            or hint.get("anchor_key")
+            or ""
         )
-        if not already_seen:
+        handled, _merged_observation = _merge_same_frame_voice_hint(
+            observations, hint
+        )
+        if not handled:
             observation = {
                     "schema_version": C2_OBSERVATION_SCHEMA_VERSION,
                     "observation_id": f"voice-hint:{hint_key or len(observations)}",
@@ -5668,13 +6978,34 @@ def build_message_observations_v3(
                     "sender_role_source": "same_row_avatar",
                     "message_type": "voice",
                     "voice_state": "untranscribed",
-                    "voice_anchor_key": hint_key or None,
-                    "parent_voice_anchor_key": None,
+                    "voice_anchor_key": str(
+                        hint.get("anchor_structural_key")
+                        or hint_key
+                        or ""
+                    )
+                    or None,
+                    "voice_anchor_stable_key": str(
+                        hint.get("anchor_stable_key") or ""
+                    )
+                    or None,
+                    "voice_anchor_structural_key": str(
+                        hint.get("anchor_structural_key") or ""
+                    )
+                    or None,
+                    "anchor_aliases": sorted(
+                        _voice_hint_frame_aliases(hint)
+                    ),
+                    "parent_voice_anchor_key": str(
+                        hint.get("parent_voice_anchor_key") or ""
+                    )
+                    or None,
                     "content_clean": "",
                     "content_raw": "",
                     "bubble_rect": hint.get("bubble_rect"),
-                    "voice_duration": None,
-                    "voice_duration_text": None,
+                    "voice_duration": hint.get("voice_duration"),
+                    "voice_duration_text": hint.get(
+                        "voice_duration_text"
+                    ),
                     "ocr_confidence": None,
                     "quality_flags": ["visual_voice_hint"],
                     "source_message": {},
@@ -5684,6 +7015,44 @@ def build_message_observations_v3(
                 observation["contract_errors"] = contract_errors
             observations.append(observation)
     return observations
+
+
+PRE_SEND_SYSTEM_HARD_STOP_TOKENS = (
+    "拒收",
+    "拒绝接收",
+    "开启了朋友验证",
+    "还不是他朋友",
+    "还不是她朋友",
+    "账号异常",
+    "无法发送",
+)
+PRE_SEND_SYSTEM_ORDINARY_TOKENS = (
+    "撤回了一条消息",
+    "以上是打招呼的消息",
+    "以下是新消息",
+    "已经是好友",
+    "开始聊天",
+    "通过了你的朋友验证请求",
+    "拍了拍",
+)
+
+
+def classify_pre_send_system_message(value: Any) -> str:
+    """Classify only explicitly known WeChat system semantics.
+
+    An unfamiliar readable row stays unresolved.  This is deliberately
+    fail-closed: v0.9.35 forbids pretending that every readable system row is
+    an ordinary status.
+    """
+
+    text = voice_transcribe_compact_text(value)
+    if not text:
+        return "unreadable"
+    if any(token in text for token in PRE_SEND_SYSTEM_HARD_STOP_TOKENS):
+        return "hard_stop"
+    if any(token in text for token in PRE_SEND_SYSTEM_ORDINARY_TOKENS):
+        return "ordinary"
+    return "unresolved"
 
 
 def _structural_image_identity(message: dict[str, Any]) -> str:
@@ -5705,6 +7074,7 @@ def merge_structural_image_messages(
     messages: list[dict[str, Any]],
     *,
     target: str,
+    layout_snapshot: dict[str, Any] | None = None,
     observation_validation_errors: list[dict[str, Any]] | None = None,
     voice_action_attempts: list[dict[str, Any]] | None = None,
     image_candidate_diagnostics: list[dict[str, Any]] | None = None,
@@ -5737,12 +7107,33 @@ def merge_structural_image_messages(
             observe_structural_image_messages,
         )
 
+        layout_snapshot = layout_snapshot or layout_snapshot_for_image(screenshot)
+        viewport = (
+            list((layout_snapshot or {}).get("message_viewport_bounds") or [])
+            if isinstance(layout_snapshot, dict)
+            else []
+        )
+        if not bool((layout_snapshot or {}).get("valid")) or len(viewport) != 4:
+            raise RuntimeError("WECHAT_UI_LAYOUT_UNRESOLVED")
+
+        def resolve_role_from_same_layout(
+            image: Any,
+            bounds: list[float],
+            image_size: tuple[int, int],
+        ) -> dict[str, Any]:
+            return message_row_avatar_role_details(
+                image,
+                bounds,
+                image_size,
+                layout_snapshot=layout_snapshot,
+            )
+
         image_messages = observe_structural_image_messages(
             screenshot,
             ocr_items,
             merged,
             target=target,
-            role_resolver=message_row_avatar_role_details,
+            role_resolver=resolve_role_from_same_layout,
             max_images=int(
                 (
                     _C2_GENERATED_SCHEMA.get("image_contract") or {}
@@ -5753,6 +7144,7 @@ def merge_structural_image_messages(
             ),
             voice_action_attempts=voice_action_attempts,
             diagnostics=image_candidate_diagnostics,
+            message_viewport_bounds=viewport,
         )
     except Exception as exc:
         return image_observation_failed(
@@ -5874,28 +7266,32 @@ def find_visual_voice_transcribe_hover_target(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
 ) -> dict[str, Any] | None:
+    snapshot = layout_snapshot_for_image(image)
+    try:
+        viewport = win32_ocr_layout.required_region(snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return None
     targets: list[dict[str, Any]] = []
     for item in ocr_items:
         if not voice_duration_item_like(item):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=snapshot):
             continue
-        if voice_duration_has_transcribed_text_below(item, ocr_items, image_size):
+        if voice_duration_has_transcribed_text_below(item, ocr_items, image_size, layout_snapshot=snapshot):
             continue
         center_y = int(float(item.get("center_y") or 0))
         voice_left = int(float(item.get("left") or 0))
         voice_right = int(float(item.get("right") or 0))
         width, height = image_size
-        split_x = session_split_x(width)
         is_self_side_voice = float(item.get("center_x") or 0) > width * 0.62
         if is_self_side_voice:
-            left = max(split_x + 24, voice_left - 154)
-            right = max(split_x + 34, voice_left - 70)
+            left = max(viewport[0], voice_left - 154)
+            right = max(viewport[0], voice_left - 70)
         else:
-            left = max(split_x + 86, voice_right + 70)
-            right = min(width - 24, voice_right + 154)
-        top = max(chat_header_cutoff_y(height), center_y - 18)
-        bottom = min(height - DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, center_y + 18)
+            left = max(viewport[0], voice_right + 70)
+            right = min(viewport[2], voice_right + 154)
+        top = max(viewport[1], center_y - 18)
+        bottom = min(viewport[3], center_y + 18)
         if right <= left or bottom <= top:
             continue
         visual = voice_transcribe_visual_button_score(image, [left, top, right, bottom])
@@ -6066,16 +7462,30 @@ def observe_wechat_context_menu(
     ocr_image = None
     roi_screenshot_path = ""
     try:
-        screenshot, screenshot_path = capture_visible_screen(
+        menu_hwnd = int(popup.get("menu_hwnd") or 0)
+        screenshot, screenshot_path = capture_wechat_window_visible_screen(
+            menu_hwnd,
             artifact_dir=artifact_dir,
             label=label,
+            popup_window=True,
         )
+        menu_window_rect = get_window_geometry(menu_hwnd)
+        menu_origin = [
+            int(menu_window_rect.get("left") or 0),
+            int(menu_window_rect.get("top") or 0),
+        ]
+        local_menu_bounds = [
+            menu_bounds[0] - menu_origin[0],
+            menu_bounds[1] - menu_origin[1],
+            menu_bounds[2] - menu_origin[0],
+            menu_bounds[3] - menu_origin[1],
+        ]
         width, height = getattr(screenshot, "size", (0, 0))
         roi = [
-            max(0, menu_bounds[0]),
-            max(0, menu_bounds[1]),
-            min(int(width), menu_bounds[2]),
-            min(int(height), menu_bounds[3]),
+            max(0, local_menu_bounds[0]),
+            max(0, local_menu_bounds[1]),
+            min(int(width), local_menu_bounds[2]),
+            min(int(height), local_menu_bounds[3]),
         ]
         if roi[2] <= roi[0] or roi[3] <= roi[1]:
             raise RuntimeError("context_menu_ocr_roi_invalid")
@@ -6127,8 +7537,8 @@ def observe_wechat_context_menu(
         except (TypeError, ValueError):
             continue
         if (
-            menu_bounds[0] <= item_left < item_right <= menu_bounds[2]
-            and menu_bounds[1] <= item_top < item_bottom <= menu_bounds[3]
+            local_menu_bounds[0] <= item_left < item_right <= local_menu_bounds[2]
+            and local_menu_bounds[1] <= item_top < item_bottom <= local_menu_bounds[3]
         ):
             local_items.append(item)
     return {
@@ -6136,10 +7546,11 @@ def observe_wechat_context_menu(
         "reason": "context_menu_observed",
         "image": screenshot,
         "image_size": (int(width), int(height)),
-        "screen_origin": [0, 0],
-        "menu_panel_bounds": menu_bounds,
+        "screen_origin": menu_origin,
+        "menu_panel_bounds": local_menu_bounds,
+        "menu_panel_screen_bounds": menu_bounds,
         "menu_window_evidence": {
-            "hwnd": int(popup.get("menu_hwnd") or 0),
+            "hwnd": menu_hwnd,
             "class_name": str(popup.get("menu_class_name") or ""),
             "reason": str(popup.get("reason") or ""),
         },
@@ -6183,7 +7594,11 @@ def observe_wechat_context_menu(
         ][:64],
         "screenshot_path": screenshot_path,
         "roi_screenshot_path": roi_screenshot_path,
-        "capture_mode": "visible_screen",
+        "capture_mode": "wechat_window_visible_screen",
+        "menu_hwnd": menu_hwnd,
+        "layout_snapshot_id": str(
+            (layout_snapshot_metadata(menu_hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+        ),
         "anchor_screen": [anchor_x, anchor_y],
     }
 
@@ -6195,7 +7610,19 @@ def open_voice_transcribe_context_menu(
     image_size: tuple[int, int],
     artifact_dir: str | None = None,
 ) -> dict[str, Any]:
-    anchor = voice_duration_context_click_target(duration_target, image_size)
+    expected_snapshot_id = str(duration_target.get("layout_snapshot_id") or "")
+    current_snapshot = current_layout_snapshot(hwnd) or {}
+    if not expected_snapshot_id or str(current_snapshot.get("layout_snapshot_id") or "") != expected_snapshot_id:
+        return {
+            "ok": False,
+            "reason": "voice_target_layout_snapshot_stale",
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_STALE,
+        }
+    anchor = voice_duration_context_click_target(
+        duration_target,
+        image_size,
+        layout_snapshot=current_snapshot,
+    )
     if not anchor:
         return {"ok": False, "reason": "voice_duration_anchor_missing"}
     geometry = get_window_geometry(hwnd)
@@ -6206,6 +7633,7 @@ def open_voice_transcribe_context_menu(
         anchor_y,
         bounds=[int(value) for value in anchor.get("click_bounds") or []],
         action_name="voice_transcribe_context_right_click",
+        expected_snapshot_id=expected_snapshot_id,
     )
     menu_wait_ms = wait_for_wechat_context_menu_stable()
     # The WeChat context menu is a desktop popup. On right-side/self voice
@@ -6225,8 +7653,15 @@ def open_voice_transcribe_context_menu(
         if isinstance(item, dict)
     ]
     menu_size = tuple(observation.get("image_size") or image_size)
-    menu_target = find_voice_transcribe_menu_item_target(menu_items, menu_size, anchor=anchor, anchor_screen_y=anchor_screen_y)
-    collapse_target = find_voice_transcribe_menu_collapse_item_target(menu_items, menu_size, anchor=anchor, anchor_screen_y=anchor_screen_y)
+    menu_origin_y = int((observation.get("screen_origin") or [0, 0])[1] or 0)
+    local_anchor_y = anchor_screen_y - menu_origin_y
+    menu_target = find_voice_transcribe_menu_item_target(menu_items, menu_size, anchor=anchor, anchor_screen_y=local_anchor_y)
+    collapse_target = find_voice_transcribe_menu_collapse_item_target(menu_items, menu_size, anchor=anchor, anchor_screen_y=local_anchor_y)
+    snapshot_id = str(observation.get("layout_snapshot_id") or "")
+    for target in (menu_target, collapse_target):
+        if isinstance(target, dict):
+            target["layout_snapshot_id"] = snapshot_id
+            target["popup_hwnd"] = int(observation.get("menu_hwnd") or 0)
     local_radius = max(96.0, min(180.0, float(menu_size[1] if menu_size else 0) * 0.18))
     if menu_target and float(menu_target.get("menu_distance_to_anchor") or 0.0) > local_radius:
         menu_target = None
@@ -6328,7 +7763,7 @@ def find_voice_transcribe_menu_item_target(
             bounds=[left, top, right, bottom],
             item=item,
         )
-        target["coordinate_space"] = "screen"
+        target["coordinate_space"] = "window_image"
         target["menu_distance_to_anchor"] = abs(float(item.get("center_y") or 0) - anchor_y) if anchor_y else 0.0
         targets.append(target)
     if not targets:
@@ -6365,7 +7800,7 @@ def find_voice_transcribe_menu_collapse_item_target(
             bounds=[left, top, right, bottom],
             item=item,
         )
-        target["coordinate_space"] = "screen"
+        target["coordinate_space"] = "window_image"
         target["menu_distance_to_anchor"] = abs(float(item.get("center_y") or 0) - anchor_y) if anchor_y else 0.0
         targets.append(target)
     if not targets:
@@ -6383,11 +7818,15 @@ def dismiss_voice_transcribe_context_menu(
     menu_bounds: list[int] | None = None,
 ) -> dict[str, Any]:
     try:
-        activate_window(hwnd)
         geometry = get_window_geometry(hwnd)
         before_shot, before_path = capture_wechat(hwnd, artifact_dir=artifact_dir, label=f"{label}_before")
         before_items = run_ocr(before_shot)
-        safe_target = safe_window_header_blank_click_target(before_items, before_shot.size, geometry=geometry)
+        safe_target = safe_window_header_blank_click_target(
+            before_items,
+            before_shot.size,
+            geometry=geometry,
+            layout_snapshot=layout_snapshot_for_image(before_shot),
+        )
         if not safe_target:
             return {
                 "ok": False,
@@ -6402,6 +7841,9 @@ def dismiss_voice_transcribe_context_menu(
             click_y,
             bounds=safe_target["bounds"],
             action_name="voice_transcribe_context_menu_title_bar_dismiss_click",
+            expected_snapshot_id=str(
+                (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+            ),
         )
         humanized_action_sleep(120, 260)
         window_probe = probe_wechat_windows()
@@ -6419,7 +7861,11 @@ def dismiss_voice_transcribe_context_menu(
             result["reason"] = "window_not_visible_after_dismiss"
             return result
         try:
-            screenshot, screenshot_path = capture_visible_screen(artifact_dir=artifact_dir, label=label)
+            screenshot, screenshot_path = capture_wechat_window_visible_screen(
+                hwnd,
+                artifact_dir=artifact_dir,
+                label=label,
+            )
             items = run_ocr(screenshot)
             visible_menu_texts = voice_transcribe_menu_texts_from_items(items, menu_bounds=menu_bounds)
             visible_panel_texts = chat_info_panel_texts_from_items(items)
@@ -6445,17 +7891,23 @@ def safe_window_header_blank_click_target(
     image_size: tuple[int, int],
     *,
     geometry: dict[str, Any] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Find a fresh blank title-bar segment away from chat content and controls."""
     width, height = image_size
     if width < 700 or height < 260:
         return None
-    active_geometry = geometry if isinstance(geometry, dict) else {"width": width, "height": height}
-    split_x = session_split_x(int(active_geometry.get("width") or width))
-    zone_left = max(split_x + 28, int(width * 0.42))
-    zone_right = min(width - 230, int(width * 0.76))
-    zone_top = 8
-    zone_bottom = min(42, max(26, chat_header_cutoff_y(height) - 46))
+    try:
+        chat_header = win32_ocr_layout.required_region(layout_snapshot, "chat_header_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return None
+    # Reserve the outer portions for title text and WeChat controls; the
+    # actual zone still derives from the current header, never a reference x.
+    header_width = max(1, chat_header[2] - chat_header[0])
+    zone_left = chat_header[0] + int(header_width * 0.30)
+    zone_right = chat_header[0] + int(header_width * 0.68)
+    zone_top = chat_header[1] + max(2, int((chat_header[3] - chat_header[1]) * 0.08))
+    zone_bottom = chat_header[1] + max(16, int((chat_header[3] - chat_header[1]) * 0.45))
     if zone_right - zone_left < 56 or zone_bottom - zone_top < 14:
         return None
     blocked: list[tuple[int, int]] = []
@@ -6536,14 +7988,72 @@ def voice_transcribe_menu_texts_from_items(
 
 def verify_voice_transcribe_context_menu_closed(
     *,
+    hwnd: int = 0,
+    popup_hwnd: int = 0,
     artifact_dir: str | None = None,
     label: str = "voice_transcribe_context_menu_after_click",
     menu_bounds: list[int] | None = None,
 ) -> dict[str, Any]:
+    owner_hwnd = int(hwnd or 0)
+    menu_hwnd = int(popup_hwnd or 0)
+    popup_state_known = False
+    popup_visible = False
+    if menu_hwnd:
+        try:
+            popup_state_known = True
+            popup_visible = bool(
+                win32gui.IsWindow(menu_hwnd)
+                and win32gui.IsWindowVisible(menu_hwnd)
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "reason": "popup_window_state_unknown",
+                "popup_hwnd": menu_hwnd,
+                "popup_window_visible": None,
+                "error": repr(exc),
+            }
+
     try:
-        screenshot, screenshot_path = capture_visible_screen(artifact_dir=artifact_dir, label=label)
+        if popup_state_known and popup_visible:
+            screenshot, screenshot_path = capture_wechat_window_visible_screen(
+                menu_hwnd,
+                artifact_dir=artifact_dir,
+                label=label,
+                popup_window=True,
+            )
+            items = run_ocr(screenshot)
+            return {
+                "ok": False,
+                "screenshot_path": screenshot_path,
+                "ocr_items_count": len(items),
+                "visible_menu_texts": voice_transcribe_menu_texts_from_items(
+                    items,
+                    menu_bounds=menu_bounds,
+                ),
+                "visible_panel_texts": [],
+                "popup_hwnd": menu_hwnd,
+                "popup_window_visible": True,
+                "reason": "popup_window_still_visible",
+            }
+
+        # The menu HWND is expected to be destroyed immediately after a
+        # successful command.  Verify the surviving owner window instead of
+        # trying to capture the now-invalid popup handle.
+        screenshot, screenshot_path = capture_wechat_window_visible_screen(
+            owner_hwnd,
+            artifact_dir=artifact_dir,
+            label=label,
+        )
         items = run_ocr(screenshot)
-        visible_menu_texts = voice_transcribe_menu_texts_from_items(items, menu_bounds=menu_bounds)
+        visible_menu_texts = (
+            voice_transcribe_menu_texts_from_items(
+                items,
+                menu_bounds=menu_bounds,
+            )
+            if not menu_hwnd
+            else []
+        )
         visible_panel_texts = chat_info_panel_texts_from_items(items)
         return {
             "ok": not bool(visible_menu_texts) and not bool(visible_panel_texts),
@@ -6551,7 +8061,15 @@ def verify_voice_transcribe_context_menu_closed(
             "ocr_items_count": len(items),
             "visible_menu_texts": visible_menu_texts,
             "visible_panel_texts": visible_panel_texts,
-            "reason": "menu_closed" if not visible_menu_texts and not visible_panel_texts else "menu_or_panel_still_visible",
+            "popup_hwnd": menu_hwnd,
+            "popup_window_visible": False,
+            "reason": (
+                "popup_window_closed"
+                if menu_hwnd and not visible_panel_texts
+                else "menu_closed"
+                if not visible_menu_texts and not visible_panel_texts
+                else "menu_or_panel_still_visible"
+            ),
         }
     except Exception as exc:
         return {"ok": False, "reason": "menu_close_verification_failed", "error": repr(exc)}
@@ -6572,23 +8090,25 @@ def click_voice_transcribe_context_menu_target(
     click_attempts: list[dict[str, Any]] = []
 
     def click_once(click_x: int, click_y: int, *, retry_index: int, jitter_meta: dict[str, Any]) -> dict[str, Any]:
-        if str(menu_target.get("coordinate_space") or "") == "screen":
-            click = human_screen_click_in_bounds(
-                click_x,
-                click_y,
-                bounds=menu_bounds,
-                action_name="voice_transcribe_context_menu_click",
-            )
+        if str(menu_target.get("coordinate_space") or "") != "window_image":
+            click = {
+                "ok": False,
+                "error_code": win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+                "reason": "context_menu_target_origin_not_bound_to_popup_snapshot",
+            }
         else:
             click = human_window_image_click_in_bounds(
-                hwnd,
+                int(menu_target.get("popup_hwnd") or hwnd),
                 click_x,
                 click_y,
                 bounds=menu_bounds,
                 action_name="voice_transcribe_context_menu_click",
+                expected_snapshot_id=str(menu_target.get("layout_snapshot_id") or ""),
             )
         humanized_action_sleep(260, 620)
         verification = verify_voice_transcribe_context_menu_closed(
+            hwnd=hwnd,
+            popup_hwnd=int(menu_target.get("popup_hwnd") or 0),
             artifact_dir=artifact_dir,
             label=f"voice_transcribe_context_menu_after_click_{attempt_index}_{retry_index}",
             menu_bounds=menu_bounds,
@@ -6623,22 +8143,6 @@ def click_voice_transcribe_context_menu_target(
             "click_attempts": click_attempts,
         }
 
-    center_x = int((menu_bounds[0] + menu_bounds[2]) / 2)
-    center_y = int((menu_bounds[1] + menu_bounds[3]) / 2)
-    center_jitter = {"enabled": False, "source": str(menu_target.get("source") or ""), "bounds": menu_bounds, "reason": "retry_center_point"}
-    second_attempt = click_once(center_x, center_y, retry_index=2, jitter_meta=center_jitter)
-    click_attempts.append(second_attempt)
-    if second_attempt.get("click", {}).get("ok") and second_attempt.get("menu_close_verification", {}).get("ok"):
-        return {
-            **second_attempt["click"],
-            "ok": True,
-            "reason": "context_menu_retry_closed_menu",
-            "planned_click_point": second_attempt["planned_click_point"],
-            "click_jitter": second_attempt["click_jitter"],
-            "menu_close_verification": second_attempt["menu_close_verification"],
-            "click_attempts": click_attempts,
-        }
-
     dismissal = dismiss_voice_transcribe_context_menu(
         hwnd,
         artifact_dir=artifact_dir,
@@ -6663,19 +8167,24 @@ def find_voice_transcribe_targets(
     image_size: tuple[int, int],
     *,
     allow_inferred: bool = True,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     width, height = image_size
+    try:
+        viewport = win32_ocr_layout.required_region(layout_snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
     direct_targets: list[dict[str, Any]] = []
     for item in ocr_items:
         text = str(item.get("text") or "")
         if not voice_transcribe_button_text_like(text):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
-        left = max(session_split_x(width) + 16, int(float(item.get("left") or 0)) - 18)
-        top = max(chat_header_cutoff_y(height), int(float(item.get("top") or 0)) - 12)
-        right = min(width - 18, int(float(item.get("right") or 0)) + 18)
-        bottom = min(height - DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, int(float(item.get("bottom") or 0)) + 12)
+        left = max(viewport[0], int(float(item.get("left") or 0)) - 18)
+        top = max(viewport[1], int(float(item.get("top") or 0)) - 12)
+        right = min(viewport[2], int(float(item.get("right") or 0)) + 18)
+        bottom = min(viewport[3], int(float(item.get("bottom") or 0)) + 12)
         if right <= left or bottom <= top:
             continue
         direct_targets.append(
@@ -6697,23 +8206,22 @@ def find_voice_transcribe_targets(
         text = str(item.get("text") or "")
         if not voice_duration_item_like(item):
             continue
-        if not voice_transcribe_item_is_in_chat_surface(item, image_size):
+        if not voice_transcribe_item_is_in_chat_surface(item, image_size, layout_snapshot=layout_snapshot):
             continue
-        if voice_duration_has_transcribed_text_below(item, ocr_items, image_size):
+        if voice_duration_has_transcribed_text_below(item, ocr_items, image_size, layout_snapshot=layout_snapshot):
             continue
         center_y = int(float(item.get("center_y") or 0))
         voice_left = int(float(item.get("left") or 0))
         voice_right = int(float(item.get("right") or 0))
-        split_x = session_split_x(width)
         is_self_side_voice = float(item.get("center_x") or 0) > width * 0.62
         if is_self_side_voice:
-            left = max(split_x + 24, voice_left - 154)
-            right = max(split_x + 34, voice_left - 70)
+            left = max(viewport[0], voice_left - 154)
+            right = max(viewport[0], voice_left - 70)
         else:
-            left = max(split_x + 86, voice_right + 70)
-            right = min(width - 24, voice_right + 154)
-        top = max(chat_header_cutoff_y(height), center_y - 18)
-        bottom = min(height - DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX, center_y + 18)
+            left = max(viewport[0], voice_right + 70)
+            right = min(viewport[2], voice_right + 154)
+        top = max(viewport[1], center_y - 18)
+        bottom = min(viewport[3], center_y + 18)
         if right <= left or bottom <= top:
             continue
         inferred_targets.append(
@@ -6732,8 +8240,14 @@ def find_voice_transcribe_target(
     image_size: tuple[int, int],
     *,
     allow_inferred: bool = True,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    targets = find_voice_transcribe_targets(ocr_items, image_size, allow_inferred=allow_inferred)
+    targets = find_voice_transcribe_targets(
+        ocr_items,
+        image_size,
+        allow_inferred=allow_inferred,
+        layout_snapshot=layout_snapshot,
+    )
     return targets[-1] if targets else None
 
 
@@ -6741,13 +8255,39 @@ def voice_transcribe_click_candidate_points(target: dict[str, Any], *, min_point
     bounds = target.get("click_bounds") if isinstance(target, dict) else None
     if not isinstance(bounds, list) or len(bounds) < 4:
         return []
-    return _spread_points_in_rect(
-        int(bounds[0]),
-        int(bounds[1]),
-        int(bounds[2]),
-        int(bounds[3]),
-        min_points=min_points,
+    left, top, right, bottom = [int(value) for value in bounds[:4]]
+    if right <= left or bottom <= top:
+        return []
+    requested = max(1, min(16, int(min_points or 1)))
+    relative_points = (
+        (0.50, 0.50),
+        (0.30, 0.30),
+        (0.70, 0.30),
+        (0.30, 0.70),
+        (0.70, 0.70),
+        (0.50, 0.25),
+        (0.50, 0.75),
+        (0.25, 0.50),
+        (0.75, 0.50),
+        (0.40, 0.40),
+        (0.60, 0.40),
+        (0.40, 0.60),
+        (0.60, 0.60),
+        (0.20, 0.20),
+        (0.80, 0.20),
+        (0.80, 0.80),
     )
+    points: list[tuple[int, int]] = []
+    for x_ratio, y_ratio in relative_points:
+        point = (
+            max(left, min(right, int(round(left + (right - left) * x_ratio)))),
+            max(top, min(bottom, int(round(top + (bottom - top) * y_ratio)))),
+        )
+        if point not in points:
+            points.append(point)
+        if len(points) >= requested:
+            break
+    return points
 
 
 def jitter_voice_transcribe_click_point(target: dict[str, Any], geometry: dict[str, Any]) -> tuple[int, int, dict[str, Any]]:
@@ -6908,6 +8448,7 @@ def avatar_lane_visual_score(
     bounds: list[float],
     role: str,
     image_size: tuple[int, int],
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if screenshot is None or len(bounds) < 4:
         return {"present": False, "score": 0.0, "reason": "screenshot_unavailable"}
@@ -6918,14 +8459,18 @@ def avatar_lane_visual_score(
     width, height = image_size
     if width <= 0 or height <= 0:
         return {"present": False, "score": 0.0, "reason": "image_size_invalid"}
-    split_x = session_split_x(width)
+    snapshot = layout_snapshot or layout_snapshot_for_image(screenshot)
+    try:
+        viewport = win32_ocr_layout.required_region(snapshot, "message_viewport_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return {"present": False, "score": 0.0, "reason": "layout_unresolved"}
     bubble_left, bubble_top, bubble_right, bubble_bottom = [float(value) for value in bounds[:4]]
     if role == "customer":
-        lane_left = max(split_x + 4, int(round(bubble_left - 140.0)))
-        lane_right = min(int(round(bubble_left - 4.0)), split_x + 150)
+        lane_left = max(viewport[0], int(round(bubble_left - 140.0)))
+        lane_right = min(int(round(bubble_left - 4.0)), viewport[0] + 150)
     else:
-        lane_left = max(int(round(bubble_right + 4.0)), width - 150, split_x + 1)
-        lane_right = width - 6
+        lane_left = max(int(round(bubble_right + 4.0)), viewport[2] - 150)
+        lane_right = viewport[2]
     lane_left = max(0, int(lane_left))
     lane_right = min(width, int(lane_right))
     if lane_right - lane_left < 20:
@@ -6943,11 +8488,11 @@ def avatar_lane_visual_score(
     candidates: list[dict[str, Any]] = []
     for crop_center in crop_centers:
         crop_top = max(
-            chat_header_cutoff_y(height),
+            viewport[1],
             int(round(crop_center - 24.0)),
         )
         crop_bottom = min(
-            height - DEFAULT_MESSAGE_BOTTOM_EXCLUDE_PX,
+            viewport[3],
             crop_top + 48,
         )
         if crop_bottom - crop_top < 20:
@@ -7066,9 +8611,23 @@ def message_row_avatar_role_details(
     screenshot: Any | None,
     bounds: list[float],
     image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    customer = avatar_lane_visual_score(screenshot, bounds=bounds, role="customer", image_size=image_size)
-    self_side = avatar_lane_visual_score(screenshot, bounds=bounds, role="self", image_size=image_size)
+    customer = avatar_lane_visual_score(
+        screenshot,
+        bounds=bounds,
+        role="customer",
+        image_size=image_size,
+        layout_snapshot=layout_snapshot,
+    )
+    self_side = avatar_lane_visual_score(
+        screenshot,
+        bounds=bounds,
+        role="self",
+        image_size=image_size,
+        layout_snapshot=layout_snapshot,
+    )
     customer_present = bool(customer.get("present"))
     self_present = bool(self_side.get("present"))
     role = "customer" if customer_present and not self_present else ("self" if self_present and not customer_present else "")
@@ -7112,13 +8671,31 @@ def capture_message_history_snapshots(
     target: str,
     history_load_times: int,
     artifact_dir: str | None = None,
+    chat_fact_roi_ocr: bool = False,
 ) -> list[dict[str, Any]]:
     snapshots: list[dict[str, Any]] = []
 
     def capture(label: str) -> None:
         screenshot, path = capture_wechat(hwnd, artifact_dir=artifact_dir, label=label)
         ocr_started = time.perf_counter()
-        ocr_items = run_ocr(screenshot)
+        if chat_fact_roi_ocr and env_flag(
+            "CHEJIN_C3_PRE_SEND_ROI_REUSE_ENABLED",
+            default=True,
+        ):
+            ocr_items, ocr_plan = run_ocr_for_chat_fact_frame(
+                screenshot,
+                purpose=label,
+                source="capture_message_history_snapshots",
+                enabled=True,
+            )
+        else:
+            ocr_items = run_ocr(screenshot)
+            ocr_plan = {
+                "source": "full",
+                "regions": ["full_frame"],
+                "ocr_call_count": 1,
+                "fallback_reason": "not_pre_send_refresh",
+            }
         ocr_total_duration_ms = round(
             (time.perf_counter() - ocr_started) * 1000
         )
@@ -7134,8 +8711,9 @@ def capture_message_history_snapshots(
                 "screenshot_path": path,
                 "screenshot": screenshot,
                 "ocr_items": ocr_items,
-                "ocr_call_count": 1,
+                "ocr_call_count": int(ocr_plan.get("ocr_call_count") or 1),
                 "ocr_total_duration_ms": ocr_total_duration_ms,
+                "ocr_plan": ocr_plan,
                 "messages": parsed_messages,
                 "visible_untranscribed_voice": visible_untranscribed_voice_hint(
                     screenshot,
@@ -7435,8 +9013,19 @@ def add_friend_blocking_prompt_region(item: dict[str, Any], *, geometry: dict[st
     return win32_ocr_add_friend_windows.add_friend_blocking_prompt_region(item, geometry=geometry, image_size=image_size)
 
 
-def add_friend_login_or_security_block(ocr_items: list[dict[str, Any]], *, geometry: dict[str, Any] | None = None, image_size: tuple[int, int] | None = None) -> dict[str, Any]:
-    return win32_ocr_add_friend_windows.add_friend_login_or_security_block(ocr_items, geometry=geometry, image_size=image_size)
+def add_friend_login_or_security_block(
+    ocr_items: list[dict[str, Any]],
+    *,
+    geometry: dict[str, Any] | None = None,
+    image_size: tuple[int, int] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return win32_ocr_add_friend_windows.add_friend_login_or_security_block(
+        ocr_items,
+        geometry=geometry,
+        image_size=image_size,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def add_friend_item_center(item: dict[str, Any]) -> tuple[int, int]:
@@ -7467,28 +9056,23 @@ def add_friend_region_for_item(item: dict[str, Any], image_size: tuple[int, int]
     return win32_ocr_add_friend_windows.add_friend_region_for_item(item, image_size)
 
 
-def add_friend_windows_1080p_reference_plus_button_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    return win32_ocr_add_friend_windows.add_friend_windows_1080p_reference_plus_button_point_for_geometry(geometry)
-
-
-def add_friend_windows_plus_button_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    return win32_ocr_add_friend_windows.add_friend_windows_plus_button_point_for_geometry(geometry)
-
-
-def add_friend_plus_button_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    return win32_ocr_add_friend_windows.add_friend_plus_button_point_for_geometry(geometry)
-
-
-def add_friend_plus_entry_safe_bounds(image_size: tuple[int, int]) -> list[int]:
-    return win32_ocr_add_friend_windows.add_friend_plus_entry_safe_bounds(image_size)
-
-
-def find_sidebar_search_anchor_item(ocr_items: list[dict[str, Any]], image_size: tuple[int, int]) -> dict[str, Any] | None:
-    return win32_ocr_add_friend_windows.find_sidebar_search_anchor_item(ocr_items, image_size)
-
-
-def add_friend_plus_entry_target(geometry: dict[str, Any], image_size: tuple[int, int], ocr_items: list[dict[str, Any]] | None = None, *, screenshot: Any | None = None, route_kind: str = 'windows') -> dict[str, Any]:
-    return win32_ocr_add_friend_windows.add_friend_plus_entry_target(geometry, image_size, ocr_items, screenshot=screenshot, route_kind=route_kind)
+def add_friend_plus_entry_target(
+    geometry: dict[str, Any],
+    image_size: tuple[int, int],
+    ocr_items: list[dict[str, Any]] | None = None,
+    *,
+    screenshot: Any | None = None,
+    route_kind: str = 'windows',
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return win32_ocr_add_friend_windows.add_friend_plus_entry_target(
+        geometry,
+        image_size,
+        ocr_items,
+        screenshot=screenshot,
+        route_kind=route_kind,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def normalize_point_for_add_friend_target(point: Any) -> list[int]:
@@ -7594,8 +9178,19 @@ def draw_add_friend_layout_calibration_annotation(screenshot: Image.Image, *, la
     return win32_ocr_add_friend_windows.draw_add_friend_layout_calibration_annotation(screenshot, layout_calibration=layout_calibration, output_path=output_path)
 
 
-def add_friend_popup_menu_bounds(image_size: tuple[int, int], *, plus_screen_x: int, plus_screen_y: int) -> list[int]:
-    return win32_ocr_add_friend_windows.add_friend_popup_menu_bounds(image_size, plus_screen_x=plus_screen_x, plus_screen_y=plus_screen_y)
+def add_friend_popup_menu_bounds(
+    image_size: tuple[int, int],
+    *,
+    plus_image_x: int,
+    plus_image_y: int,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> list[int]:
+    return win32_ocr_add_friend_windows.add_friend_popup_menu_bounds(
+        image_size,
+        plus_image_x=plus_image_x,
+        plus_image_y=plus_image_y,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def run_ocr_on_screen_region(
@@ -7605,6 +9200,16 @@ def run_ocr_on_screen_region(
     purpose: str = "screen_region",
     source: str = "run_ocr_on_screen_region",
 ) -> list[dict[str, Any]]:
+    if not isinstance(bounds, (list, tuple)) or len(bounds) < 4:
+        raise win32_ocr_layout.LayoutSnapshotError(
+            "ocr_region_bounds_missing",
+            code=win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            details={
+                "bounds": list(bounds or [])
+                if isinstance(bounds, (list, tuple))
+                else []
+            },
+        )
     left, top, right, bottom = [int(value) for value in bounds[:4]]
     width, height = image.size
     left = max(0, min(width - 1, left))
@@ -7622,6 +9227,356 @@ def run_ocr_on_screen_region(
         if isinstance(box, list):
             item["box"] = [[float(point[0]) + left, float(point[1]) + top] for point in box if isinstance(point, (list, tuple)) and len(point) >= 2]
     return items
+
+
+def _deduplicate_mapped_ocr_items(
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deduplicate only exact same-frame OCR rows after ROI coordinates map back."""
+
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int, int, int]] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            normalize_ocr_text(item.get("text")),
+            round(float(item.get("left") or 0)),
+            round(float(item.get("top") or 0)),
+            round(float(item.get("right") or 0)),
+            round(float(item.get("bottom") or 0)),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
+
+
+def run_ocr_for_chat_fact_frame(
+    screenshot: Any,
+    *,
+    purpose: str,
+    source: str,
+    enabled: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """OCR only the three authoritative chat regions of one immutable frame.
+
+    The screenshot remains a full-window physical fact.  Only OCR inference is
+    cropped.  Every OCR row is mapped back to full-frame coordinates so all
+    existing title, message, input and click guards keep using one coordinate
+    system.  When a valid dynamic layout is unavailable, callers get a
+    full-frame diagnostic pass from this *same* screenshot; layout validation
+    still blocks any UI action.
+    """
+
+    if not enabled:
+        items = run_ocr_traced(
+            screenshot,
+            f"{purpose}_full",
+            source=source,
+        )
+        return items, {
+            "source": "full",
+            "regions": ["full_frame"],
+            "ocr_call_count": 1,
+            "fallback_reason": "roi_disabled",
+        }
+
+    snapshot = layout_snapshot_for_image(screenshot) or {}
+    region_names = (
+        "chat_header_bounds",
+        "message_viewport_bounds",
+        "input_bounds",
+    )
+    try:
+        bounds_by_name = {
+            name: list(win32_ocr_layout.required_region(snapshot, name))
+            for name in region_names
+        }
+    except win32_ocr_layout.LayoutSnapshotError:
+        items = run_ocr_traced(
+            screenshot,
+            f"{purpose}_layout_fallback_full",
+            source=source,
+        )
+        return items, {
+            "source": "full_fallback",
+            "regions": ["full_frame"],
+            "ocr_call_count": 1,
+            "fallback_reason": "layout_unresolved",
+        }
+
+    mapped: list[dict[str, Any]] = []
+    for name in region_names:
+        region_items = run_ocr_on_screen_region(
+            screenshot,
+            bounds_by_name[name],
+            purpose=f"{purpose}_{name}",
+            source=source,
+        )
+        for item in region_items:
+            item["ocr_region_name"] = name
+        mapped.extend(region_items)
+    return _deduplicate_mapped_ocr_items(mapped), {
+        "source": "chat_fact_roi",
+        "regions": list(region_names),
+        "region_bounds": bounds_by_name,
+        "ocr_call_count": len(region_names),
+        "fallback_reason": "",
+    }
+
+
+def run_ocr_for_sidebar_search_results(
+    screenshot: Any,
+    *,
+    purpose: str,
+    source: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read search results from the calibrated sidebar of the same frame."""
+
+    if not env_flag("CHEJIN_C2_LOCATE_FRAME_REUSE_ENABLED", default=True):
+        items = run_ocr_traced(screenshot, f"{purpose}_full", source=source)
+        return items, {
+            "source": "full",
+            "regions": ["full_frame"],
+            "ocr_call_count": 1,
+            "fallback_reason": "roi_disabled",
+        }
+    snapshot = layout_snapshot_for_image(screenshot) or {}
+    try:
+        bounds = list(win32_ocr_layout.required_region(snapshot, "sidebar_bounds"))
+    except win32_ocr_layout.LayoutSnapshotError:
+        items = run_ocr_traced(
+            screenshot,
+            f"{purpose}_layout_fallback_full",
+            source=source,
+        )
+        return items, {
+            "source": "full_fallback",
+            "regions": ["full_frame"],
+            "ocr_call_count": 1,
+            "fallback_reason": "layout_unresolved",
+        }
+    items = run_ocr_on_screen_region(
+        screenshot,
+        bounds,
+        purpose=f"{purpose}_sidebar_bounds",
+        source=source,
+    )
+    for item in items:
+        item["ocr_region_name"] = "sidebar_bounds"
+    return items, {
+        "source": "sidebar_roi",
+        "regions": ["sidebar_bounds"],
+        "region_bounds": {"sidebar_bounds": bounds},
+        "ocr_call_count": 1,
+        "fallback_reason": "",
+    }
+
+
+def load_verified_same_frame_full_ocr_seed(
+    hwnd: int,
+    raw_evidence: str,
+    *,
+    artifact_dir: str | None,
+    target: str,
+) -> dict[str, Any]:
+    """Re-OCR one authenticated pre-send screenshot without recapturing UI."""
+
+    try:
+        evidence = json.loads(str(raw_evidence or ""))
+    except json.JSONDecodeError:
+        evidence = None
+    if not isinstance(evidence, dict):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_evidence_json_invalid",
+        }
+    required = (
+        "frame_id",
+        "screenshot_sha256",
+        "screenshot_path",
+        "hwnd",
+        "geometry",
+        "dpi_scale",
+        "captured_monotonic",
+    )
+    if any(evidence.get(key) in (None, "", {}) for key in required):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_evidence_incomplete",
+        }
+    if int(evidence.get("hwnd") or 0) != int(hwnd or 0):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_hwnd_mismatch",
+        }
+    captured_age = time.monotonic() - float(
+        evidence.get("captured_monotonic") or 0.0
+    )
+    if captured_age < 0 or captured_age > 180.0:
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_evidence_stale",
+            "age_seconds": round(captured_age, 4),
+        }
+    expected_geometry = evidence.get("geometry")
+    current_geometry = get_window_geometry(hwnd)
+    if not isinstance(expected_geometry, dict) or any(
+        int(expected_geometry.get(key) or 0)
+        != int(current_geometry.get(key) or 0)
+        for key in ("left", "top", "right", "bottom", "width", "height")
+    ):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_geometry_mismatch",
+        }
+    if abs(
+        float(evidence.get("dpi_scale") or 0.0)
+        - float(window_dpi_scale(hwnd))
+    ) > 0.01:
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_dpi_mismatch",
+        }
+    if not artifact_dir:
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_artifact_dir_missing",
+        }
+    try:
+        evidence_path = Path(str(evidence.get("screenshot_path") or "")).resolve(
+            strict=True
+        )
+        allowed_dir = Path(artifact_dir).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_screenshot_missing",
+        }
+    if (
+        evidence_path.parent != allowed_dir
+        or evidence_path.suffix.lower() != ".png"
+        or evidence_path.is_symlink()
+        or not evidence_path.is_file()
+    ):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_screenshot_path_not_allowed",
+        }
+    try:
+        with Image.open(evidence_path) as loaded:
+            screenshot = loaded.convert("RGB").copy()
+    except (OSError, ValueError):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_screenshot_decode_failed",
+        }
+    actual_digest = hashlib.sha256(bytes(screenshot.tobytes())).hexdigest()
+    if not hmac.compare_digest(
+        actual_digest,
+        str(evidence.get("screenshot_sha256") or "").lower(),
+    ):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_SAME_FRAME_EVIDENCE_INVALID",
+            "reason": "same_frame_screenshot_digest_mismatch",
+        }
+    client_geometry = get_window_client_geometry(hwnd)
+    layout_snapshot = _register_layout_snapshot(
+        hwnd,
+        screenshot,
+        capture_mode=win32_ocr_layout.CAPTURE_MODE_CLIENT_AREA,
+        screenshot_path=str(evidence_path),
+        capture_screen_origin=[
+            int(client_geometry.get("screen_left") or 0),
+            int(client_geometry.get("screen_top") or 0),
+        ],
+    )
+    if not bool(layout_snapshot.get("executable")):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": "same_frame_layout_invalid",
+            "layout_snapshot": layout_snapshot,
+        }
+    ocr_started = time.perf_counter()
+    ocr_items = run_ocr_traced(
+        screenshot,
+        "pre_send_same_frame_fallback_full",
+        source="same_frame_full_ocr_replay",
+    )
+    ocr_duration_ms = round((time.perf_counter() - ocr_started) * 1000)
+    parsed_messages = parse_current_chat_frame_messages(
+        ocr_items,
+        screenshot.size,
+        target=target,
+        screenshot=screenshot,
+    )
+    target_validation = validate_active_send_target(
+        hwnd,
+        target,
+        exact=False,
+        artifact_dir=artifact_dir,
+        screenshot=screenshot,
+        ocr_items=ocr_items,
+        screenshot_path=str(evidence_path),
+    )
+    if not c2_target_activation_confirmed(target_validation):
+        admission_code, admission_error = c2_target_admission_error(
+            target_validation,
+            "TARGET_NOT_CONFIRMED_FOR_MESSAGES",
+        )
+        return {
+            "ok": False,
+            "error_code": admission_code,
+            "reason": "same_frame_target_not_confirmed",
+            "error": admission_error,
+            "target_validation": target_validation,
+        }
+    return {
+        "ok": True,
+        "seed_snapshot": {
+            "label": "pre_send_same_frame_fallback_full",
+            "screenshot_path": str(evidence_path),
+            "screenshot": screenshot,
+            "ocr_items": ocr_items,
+            "ocr_plan": {
+                "source": "same_frame_full_fallback",
+                "regions": ["full_frame"],
+                "ocr_call_count": 1,
+                "fallback_reason": str(
+                    evidence.get("fallback_reason")
+                    or "roi_evidence_insufficient"
+                ),
+            },
+            "ocr_call_count": 1,
+            "ocr_total_duration_ms": ocr_duration_ms,
+            "messages": parsed_messages,
+            "visible_untranscribed_voice": visible_untranscribed_voice_hint(
+                screenshot,
+                ocr_items,
+                screenshot.size,
+                parsed_messages=parsed_messages,
+            ),
+            "frame_observation": dict(evidence),
+        },
+        "frame_id": str(evidence.get("frame_id") or ""),
+        "screenshot_path": str(evidence_path),
+        "ocr_count": len(ocr_items),
+        "target_validation": target_validation,
+    }
 
 
 def enhanced_ocr_items_for_structural_chat_candidate(
@@ -7753,7 +9708,12 @@ def run_ocr_for_input_region_probe(
         timing[f"{prefix}_source"] = "full"
         return items, "full"
 
-    bounds = list(input_text_region_bounds(geometry))
+    del geometry
+    snapshot = layout_snapshot_for_image(screenshot)
+    try:
+        bounds = win32_ocr_layout.input_text_detection_bounds(snapshot)
+    except win32_ocr_layout.LayoutSnapshotError as exc:
+        raise RuntimeError(f"{win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED}:{exc.reason}") from exc
     timing[f"{prefix}_roi_enabled"] = True
     timing[f"{prefix}_roi_bounds"] = list(bounds)
     roi_started = _sidecar_timing_start(timing, f"{prefix}_roi_ocr")
@@ -7850,15 +9810,20 @@ def consume_input_region_precheck_ocr_seed(
     return seed
 
 
-def active_send_target_roi_bounds(image_size: tuple[int, int]) -> list[int]:
+def active_send_target_roi_bounds(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None,
+) -> list[int]:
     width, height = [int(value or 0) for value in image_size[:2]]
     if width <= 0 or height <= 0:
-        return [0, 0, 1, 1]
-    left = max(0, min(width - 1, active_chat_title_left_x(width) - 32))
-    top = 0
-    right = width
-    bottom = height
-    return [left, top, right, bottom]
+        return []
+    try:
+        header = win32_ocr_layout.required_region(layout_snapshot, "chat_header_bounds")
+        input_bounds = win32_ocr_layout.required_region(layout_snapshot, "input_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
+    return [header[0], header[1], input_bounds[2], input_bounds[3]]
 
 
 def active_send_target_roi_chat_surface_visible(ocr_items: list[dict[str, Any]]) -> bool:
@@ -7893,7 +9858,12 @@ def run_ocr_for_active_send_target(
         return items, "full", None
 
     timing["validate_active_send_target_roi_enabled"] = True
-    roi_bounds = active_send_target_roi_bounds(getattr(screenshot, "size", (0, 0)))
+    roi_bounds = active_send_target_roi_bounds(
+        getattr(screenshot, "size", (0, 0)),
+        layout_snapshot=layout_snapshot_for_image(screenshot),
+    )
+    if not roi_bounds:
+        raise RuntimeError(f"{win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED}:active_send_target_roi")
     timing["validate_active_send_target_roi_bounds"] = list(roi_bounds)
     roi_started = _sidecar_timing_start(timing, "validate_active_send_target_roi_ocr")
     roi_items = run_ocr_on_screen_region(
@@ -7918,7 +9888,13 @@ def run_ocr_for_active_send_target(
     quick_login_detected = quick_login_like(roi_items, geometry=geometry)
     auxiliary_shell = auxiliary_wechat_shell_like(roi_items, geometry=geometry)
     blocking_reason = blocking_screen_reason(roi_items)
-    active_match = active_chat_matches(roi_items, getattr(screenshot, "size", (0, 0)), target=target, exact=exact)
+    active_match = active_chat_matches(
+        roi_items,
+        getattr(screenshot, "size", (0, 0)),
+        target=target,
+        exact=exact,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
+    )
     chat_surface_visible = active_send_target_roi_chat_surface_visible(roi_items)
     soft_blocking_text = active_send_target_roi_has_soft_blocking_text(roi_items)
     timing["validate_active_send_target_roi_quick_login_detected"] = bool(quick_login_detected)
@@ -7948,20 +9924,35 @@ def find_add_friend_menu_item(ocr_items: list[dict[str, Any]], tokens: tuple[str
     return win32_ocr_add_friend_windows.find_add_friend_menu_item(ocr_items, tokens, image_size, popup_bounds=popup_bounds)
 
 
-def add_friend_expected_menu_target(*, name: str, label: str, plus_screen_x: int, plus_screen_y: int, y_offset: int, image_size: tuple[int, int]) -> dict[str, Any]:
-    return win32_ocr_add_friend_windows.add_friend_expected_menu_target(name=name, label=label, plus_screen_x=plus_screen_x, plus_screen_y=plus_screen_y, y_offset=y_offset, image_size=image_size)
+def add_friend_expected_menu_target(*, name: str, label: str, plus_image_x: int, plus_image_y: int, y_offset: int, image_size: tuple[int, int]) -> dict[str, Any]:
+    return win32_ocr_add_friend_windows.add_friend_expected_menu_target(name=name, label=label, plus_image_x=plus_image_x, plus_image_y=plus_image_y, y_offset=y_offset, image_size=image_size)
 
 
 def add_friend_popup_menu_item_click_bounds(item: dict[str, Any], popup_bounds: list[int]) -> list[int]:
     return win32_ocr_add_friend_windows.add_friend_popup_menu_item_click_bounds(item, popup_bounds)
 
 
-def add_friend_expected_menu_click_bounds(*, image_size: tuple[int, int], plus_screen_x: int, plus_screen_y: int, y_offset: int) -> list[int]:
-    return win32_ocr_add_friend_windows.add_friend_expected_menu_click_bounds(image_size=image_size, plus_screen_x=plus_screen_x, plus_screen_y=plus_screen_y, y_offset=y_offset)
+def add_friend_expected_menu_click_bounds(*, image_size: tuple[int, int], plus_image_x: int, plus_image_y: int, y_offset: int) -> list[int]:
+    return win32_ocr_add_friend_windows.add_friend_expected_menu_click_bounds(image_size=image_size, plus_image_x=plus_image_x, plus_image_y=plus_image_y, y_offset=y_offset)
 
 
-def add_friend_menu_candidate_targets(ocr_items: list[dict[str, Any]], image_size: tuple[int, int], *, plus_screen_x: int | None = None, plus_screen_y: int | None = None, include_expected: bool = True) -> list[dict[str, Any]]:
-    return win32_ocr_add_friend_windows.add_friend_menu_candidate_targets(ocr_items, image_size, plus_screen_x=plus_screen_x, plus_screen_y=plus_screen_y, include_expected=include_expected)
+def add_friend_menu_candidate_targets(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    *,
+    plus_image_x: int | None = None,
+    plus_image_y: int | None = None,
+    include_expected: bool = True,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    return win32_ocr_add_friend_windows.add_friend_menu_candidate_targets(
+        ocr_items,
+        image_size,
+        plus_image_x=plus_image_x,
+        plus_image_y=plus_image_y,
+        include_expected=include_expected,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def plus_entry_popup_menu_detected(ocr_items: list[dict[str, Any]], targets: list[dict[str, Any]]) -> dict[str, Any]:
@@ -7976,28 +9967,43 @@ def add_friend_target_by_name(targets: list[dict[str, Any]], name: str) -> dict[
     return win32_ocr_add_friend_windows.add_friend_target_by_name(targets, name)
 
 
-def add_friend_target_screen_point(target: dict[str, Any]) -> tuple[int, int]:
-    return win32_ocr_add_friend_windows.add_friend_target_screen_point(target)
+def add_friend_page_search_region(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> list[int]:
+    return win32_ocr_add_friend_windows.add_friend_page_search_region(
+        image_size,
+        layout_snapshot=layout_snapshot,
+    )
 
 
-def add_click_screen_origin_to_targets(targets: list[dict[str, Any]], *, origin_x: int, origin_y: int) -> list[dict[str, Any]]:
-    return win32_ocr_add_friend_windows.add_click_screen_origin_to_targets(targets, origin_x=origin_x, origin_y=origin_y)
-
-
-def add_friend_page_search_region(image_size: tuple[int, int]) -> list[int]:
-    return win32_ocr_add_friend_windows.add_friend_page_search_region(image_size)
-
-
-def add_friend_search_result_region(image_size: tuple[int, int]) -> list[int]:
-    return win32_ocr_add_friend_windows.add_friend_search_result_region(image_size)
+def add_friend_search_result_region(
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> list[int]:
+    return win32_ocr_add_friend_windows.add_friend_search_result_region(
+        image_size,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def add_friend_phone_not_found_detected(ocr_items: list[dict[str, Any]]) -> dict[str, Any]:
     return win32_ocr_add_friend_windows.add_friend_phone_not_found_detected(ocr_items)
 
 
-def add_friend_search_result_add_contact_target(ocr_items: list[dict[str, Any]], image_size: tuple[int, int]) -> dict[str, Any] | None:
-    return win32_ocr_add_friend_windows.add_friend_search_result_add_contact_target(ocr_items, image_size)
+def add_friend_search_result_add_contact_target(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    return win32_ocr_add_friend_windows.add_friend_search_result_add_contact_target(
+        ocr_items,
+        image_size,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def click_add_contact_entry_from_search_result(hwnd: int, output_dir: Path, *, result_shot: Image.Image, result_path: str, result_items: list[dict[str, Any]], query: str, verify_message: str = '', remark_name: str = '', remark_code: str = '', action_journal_path: str = '') -> dict[str, Any]:
@@ -8005,8 +10011,17 @@ def click_add_contact_entry_from_search_result(hwnd: int, output_dir: Path, *, r
     return win32_ocr_add_friend_windows.click_add_contact_entry_from_search_result(hwnd, output_dir, result_shot=result_shot, result_path=result_path, result_items=result_items, query=query, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, action_journal_path=action_journal_path)
 
 
-def add_friend_invite_form_targets(image_size: tuple[int, int], ocr_items: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    return win32_ocr_add_friend_windows.add_friend_invite_form_targets(image_size, ocr_items)
+def add_friend_invite_form_targets(
+    image_size: tuple[int, int],
+    ocr_items: list[dict[str, Any]] | None = None,
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    return win32_ocr_add_friend_windows.add_friend_invite_form_targets(
+        image_size,
+        ocr_items,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def capture_invite_form_field_review(
@@ -8029,9 +10044,9 @@ def capture_invite_form_field_review(
     )
 
 
-def paste_invite_form_text(hwnd: int, target: dict[str, Any], text: str, *, action_name: str) -> dict[str, Any]:
+def paste_invite_form_text(hwnd: int, target: dict[str, Any], text: str, *, action_name: str, preserve_layout_snapshot: bool = False) -> dict[str, Any]:
     win32_ocr_add_friend_windows.bind_sidecar_ops(sys.modules[__name__])
-    return win32_ocr_add_friend_windows.paste_invite_form_text(hwnd, target, text, action_name=action_name)
+    return win32_ocr_add_friend_windows.paste_invite_form_text(hwnd, target, text, action_name=action_name, preserve_layout_snapshot=preserve_layout_snapshot)
 
 
 def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, verify_message: str, remark_name: str, remark_code: str, action_journal_path: str = '') -> dict[str, Any]:
@@ -8039,8 +10054,19 @@ def fill_add_friend_invite_form_and_confirm(hwnd: int, output_dir: Path, *, veri
     return win32_ocr_add_friend_windows.fill_add_friend_invite_form_and_confirm(hwnd, output_dir, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, action_journal_path=action_journal_path)
 
 
-def find_add_friend_page_search_targets(ocr_items: list[dict[str, Any]], image_size: tuple[int, int], screenshot: Image.Image | None = None) -> dict[str, Any]:
-    return win32_ocr_add_friend_windows.find_add_friend_page_search_targets(ocr_items, image_size, screenshot)
+def find_add_friend_page_search_targets(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    screenshot: Image.Image | None = None,
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return win32_ocr_add_friend_windows.find_add_friend_page_search_targets(
+        ocr_items,
+        image_size,
+        screenshot,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def find_add_friend_search_placeholder_item(ocr_items: list[dict[str, Any]], image_size: tuple[int, int], *, search_region: list[int]) -> dict[str, Any] | None:
@@ -8106,9 +10132,9 @@ def click_add_friend_menu_entry_and_capture(hwnd: int, output_dir: Path, *, menu
     return win32_ocr_add_friend_windows.click_add_friend_menu_entry_and_capture(hwnd, output_dir, menu_targets=menu_targets)
 
 
-def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str, verify_message: str = '', remark_name: str = '', remark_code: str = '', action_journal_path: str = '') -> dict[str, Any]:
+def input_add_friend_query_and_search(hwnd: int, output_dir: Path, *, query: str, verify_message: str = '', remark_name: str = '', remark_code: str = '', action_journal_path: str = '', frame_seed: dict[str, Any] | None = None) -> dict[str, Any]:
     win32_ocr_add_friend_windows.bind_sidecar_ops(sys.modules[__name__])
-    return win32_ocr_add_friend_windows.input_add_friend_query_and_search(hwnd, output_dir, query=query, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, action_journal_path=action_journal_path)
+    return win32_ocr_add_friend_windows.input_add_friend_query_and_search(hwnd, output_dir, query=query, verify_message=verify_message, remark_name=remark_name, remark_code=remark_code, action_journal_path=action_journal_path, frame_seed=frame_seed)
 
 
 def write_add_friend_entry_click_review(output_dir: Path, payload: dict[str, Any]) -> str:
@@ -8151,13 +10177,37 @@ def add_friend_failure_payload(*, error_code: str, message: str, steps: list[str
     return win32_ocr_add_friend_windows.add_friend_failure_payload(error_code=error_code, message=message, steps=steps, query=query, phone=phone, wechat=wechat, probe=probe, evidence=evidence, state=state)
 
 
-def add_friend_surface_readiness(screenshot: Image.Image, ocr_items: list[dict[str, Any]], geometry: dict[str, Any], *, stage: str, require_main_surface: bool | None = None) -> dict[str, Any]:
+def add_friend_surface_readiness(
+    screenshot: Image.Image,
+    ocr_items: list[dict[str, Any]],
+    geometry: dict[str, Any],
+    *,
+    stage: str,
+    require_main_surface: bool | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     win32_ocr_add_friend_windows.bind_sidecar_ops(sys.modules[__name__])
-    return win32_ocr_add_friend_windows.add_friend_surface_readiness(screenshot, ocr_items, geometry, stage=stage, require_main_surface=require_main_surface)
+    return win32_ocr_add_friend_windows.add_friend_surface_readiness(
+        screenshot,
+        ocr_items,
+        geometry,
+        stage=stage,
+        require_main_surface=require_main_surface,
+        layout_snapshot=layout_snapshot,
+    )
 
 
-def add_friend_main_entry_surface_evidence(ocr_items: list[dict[str, Any]], image_size: tuple[int, int]) -> dict[str, Any]:
-    return win32_ocr_add_friend_windows.add_friend_main_entry_surface_evidence(ocr_items, image_size)
+def add_friend_main_entry_surface_evidence(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return win32_ocr_add_friend_windows.add_friend_main_entry_surface_evidence(
+        ocr_items,
+        image_size,
+        layout_snapshot=layout_snapshot,
+    )
 
 
 def add_friend_human_pause(min_ms: int, max_ms: int | None = None, *, reason: str = "") -> float:
@@ -8217,7 +10267,7 @@ def add_friend_wait_before_ocr(reason: str) -> None:
     return win32_ocr_add_friend_windows.add_friend_wait_before_ocr(reason)
 
 
-def clear_add_friend_sidebar_search_box(hwnd: int, search_x: int, search_y: int, *, target_hint: str = '') -> None:
+def clear_add_friend_sidebar_search_box(hwnd: int, search_x: int, search_y: int, *, target_hint: str = '') -> dict[str, Any]:
     win32_ocr_add_friend_windows.bind_sidecar_ops(sys.modules[__name__])
     return win32_ocr_add_friend_windows.clear_add_friend_sidebar_search_box(hwnd, search_x, search_y, target_hint=target_hint)
 
@@ -8553,6 +10603,7 @@ def send_payload(
             exact=exact,
             artifact_dir=artifact_dir,
             label="send_baseline",
+            expected_context_guard=expected_context_guard,
         )
     except Exception as exc:
         _sidecar_timing_finish(timing, "send_baseline_snapshot", baseline_started)
@@ -8638,6 +10689,11 @@ def send_payload(
     baseline_context_validation = validate_send_context_guard(
         expected_context_guard,
         baseline_snapshot.get("send_context_guard"),
+        current_observations=(
+            baseline_snapshot.get("observations")
+            if isinstance(baseline_snapshot.get("observations"), list)
+            else None
+        ),
     )
     if not baseline_context_validation.get("ok"):
         return finish({
@@ -8710,6 +10766,7 @@ def send_payload(
                     exact=exact,
                     artifact_dir=artifact_dir,
                     label="send_pre_trigger_context",
+                    expected_context_guard=expected_context_guard,
                 )
             else:
                 snapshot = build_send_fact_snapshot_from_frame(
@@ -8722,6 +10779,7 @@ def send_payload(
                     screenshot=screenshot,
                     screenshot_path=screenshot_path,
                     ocr_items=ocr_items,
+                    expected_context_guard=expected_context_guard,
                 )
         except Exception as exc:
             return {
@@ -8784,6 +10842,11 @@ def send_payload(
         validation_result = validate_send_context_guard(
             expected_context_guard,
             snapshot.get("send_context_guard"),
+            current_observations=(
+                snapshot.get("observations")
+                if isinstance(snapshot.get("observations"), list)
+                else None
+            ),
         )
         return {
             **validation_result,
@@ -8881,6 +10944,10 @@ def send_payload(
             artifact_dir=artifact_dir,
             label="send_post_guard_and_result_confirm_1",
             recover_expected_self_text=True,
+            receipt_baseline_message_sequence=list(
+                baseline_snapshot.get("message_sequence") or []
+            ),
+            receipt_text=final_send_text,
         )
     except Exception as exc:
         post_send_snapshot = {
@@ -9206,7 +11273,7 @@ def message_probe_tokens(text: str) -> list[str]:
 def input_area_contains_token(
     ocr_items: list[dict[str, Any]],
     *,
-    geometry: dict[str, Any],
+    input_bounds: list[int],
     token: str,
 ) -> bool:
     if not token:
@@ -9222,7 +11289,7 @@ def input_area_contains_token(
             "right": int(float(item.get("right") or 0)),
             "bottom": int(float(item.get("bottom") or 0)),
         }
-        if not rect_in_input_area(rect, geometry):
+        if not rect_overlaps_region(rect, tuple(input_bounds)):
             continue
         compact = re.sub(r"\s+", "", text)
         if normalized_token in compact or compact in normalized_token:
@@ -9233,17 +11300,13 @@ def input_area_contains_token(
 def input_area_contains_any_token(
     ocr_items: list[dict[str, Any]],
     *,
-    geometry: dict[str, Any],
+    input_bounds: list[int],
     tokens: list[str],
 ) -> bool:
     for token in tokens:
-        if input_area_contains_token(ocr_items, geometry=geometry, token=token):
+        if input_area_contains_token(ocr_items, input_bounds=input_bounds, token=token):
             return True
     return False
-
-
-def input_text_region_bounds(geometry: dict[str, Any]) -> tuple[int, int, int, int]:
-    return win32_ocr_geometry.input_text_region_bounds(geometry)
 
 
 def rect_overlaps_region(rect: dict[str, int], bounds: tuple[int, int, int, int]) -> bool:
@@ -9261,7 +11324,19 @@ def input_text_region_state(
     This is deliberately conservative: if text-like pixels are present but OCR
     missed the probe token, we stop instead of retrying and risking a duplicate.
     """
-    bounds = input_text_region_bounds(geometry)
+    del geometry
+    snapshot = layout_snapshot_for_image(screenshot)
+    try:
+        click_bounds = win32_ocr_layout.required_region(snapshot, "input_bounds")
+        bounds = tuple(win32_ocr_layout.input_text_detection_bounds(snapshot))
+    except win32_ocr_layout.LayoutSnapshotError as exc:
+        return {
+            "has_visible_text": False,
+            "reason": "input_layout_unresolved",
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            "error": exc.reason,
+            "bounds": [],
+        }
     ocr_evidence: list[dict[str, Any]] = []
     ignored_ocr_evidence: list[dict[str, Any]] = []
     for item in ocr_items:
@@ -9380,6 +11455,7 @@ def input_text_region_state(
         "has_visible_text": has_visible_text,
         "reason": "ocr_or_text_shape" if has_visible_text else "input_region_blank",
         "bounds": list(bounds),
+        "click_bounds": list(click_bounds),
         "ocr_hits": ocr_hits,
         "ocr_evidence": ocr_evidence[:12],
         "ignored_ocr_evidence": ignored_ocr_evidence[:12],
@@ -9469,13 +11545,18 @@ def send_button_ready_evidence(
     if width <= 0 or height <= 0:
         return {"ok": False, "reason": "send_ready_geometry_invalid"}
 
-    # This is an observation region, never a click target. It is anchored to the
-    # current client bounds and deliberately excludes the voice/toolbar icons.
-    region_width = max(92, min(150, int(width * 0.15)))
-    left = max(session_split_x(width) + 180, width - region_width)
-    top = max(int(height * 0.84), height - 112)
-    right = max(left + 1, width - 10)
-    bottom = max(top + 1, height - 12)
+    snapshot = layout_snapshot_for_image(screenshot)
+    try:
+        toolbar_bounds = win32_ocr_layout.required_region(snapshot, "toolbar_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return {"ok": False, "reason": "send_ready_layout_unresolved"}
+    toolbar_width = max(1, toolbar_bounds[2] - toolbar_bounds[0])
+    toolbar_height = max(1, toolbar_bounds[3] - toolbar_bounds[1])
+    region_width = max(72, int(toolbar_width * 0.22))
+    left = max(toolbar_bounds[0], toolbar_bounds[2] - region_width)
+    top = toolbar_bounds[1] + int(toolbar_height * 0.05)
+    right = toolbar_bounds[2]
+    bottom = toolbar_bounds[3]
     green_points: list[tuple[int, int]] = []
     try:
         for y in range(top, bottom):
@@ -9807,47 +11888,13 @@ def process_executable_path(pid: int) -> str:
 
 
 def foreground_window_matches_target(hwnd: int) -> dict[str, Any]:
-    def _window_brief(candidate_hwnd: int) -> dict[str, Any]:
-        brief: dict[str, Any] = {"hwnd": int(candidate_hwnd or 0)}
-        if not candidate_hwnd:
-            return brief
-        try:
-            brief["title"] = str(win32gui.GetWindowText(candidate_hwnd) or "")
-        except Exception:
-            brief["title"] = ""
-        try:
-            brief["class_name"] = str(win32gui.GetClassName(candidate_hwnd) or "")
-        except Exception:
-            brief["class_name"] = ""
-        try:
-            pid = int(win32process.GetWindowThreadProcessId(candidate_hwnd)[1] or 0)
-        except Exception:
-            pid = 0
-        brief["pid"] = pid
-        if pid > 0:
-            try:
-                path = process_executable_path(pid)
-            except Exception:
-                path = ""
-            if path:
-                brief["path"] = path
-        return brief
-
     if not hwnd or win32gui is None:
-        return {"ok": True, "reason": "foreground_guard_unavailable"}
+        return {"ok": False, "reason": "foreground_guard_unavailable", "hwnd": int(hwnd or 0)}
     try:
         foreground = int(win32gui.GetForegroundWindow() or 0)
     except Exception as exc:
         return {"ok": False, "reason": "foreground_probe_failed", "error": repr(exc), "hwnd": int(hwnd or 0)}
     if foreground == 0:
-        if allow_unknown_foreground_guard():
-            return {
-                "ok": True,
-                "reason": "foreground_unknown_guard_degraded",
-                "hwnd": int(hwnd),
-                "foreground_hwnd": 0,
-                "foreground_root_hwnd": 0,
-            }
         return {
             "ok": False,
             "reason": "foreground_not_wechat_target",
@@ -9876,8 +11923,6 @@ def foreground_window_matches_target(hwnd: int) -> dict[str, Any]:
         "hwnd": int(hwnd),
         "foreground_hwnd": foreground,
         "foreground_root_hwnd": root,
-        "foreground_window": _window_brief(foreground),
-        "foreground_root_window": _window_brief(root),
     }
 
 
@@ -9966,72 +12011,40 @@ def non_retryable_input_failure(result: dict[str, Any] | None) -> bool:
 
 
 def basic_send_window_guard(hwnd: int) -> dict[str, Any]:
-    try:
-        if not bool(win32gui.IsWindow(hwnd)):
-            return {"ok": False, "reason": "window_handle_invalid"}
-        if not bool(win32gui.IsWindowVisible(hwnd)):
-            return {"ok": False, "reason": "window_not_visible"}
-        geometry = get_window_geometry(hwnd)
-        send_geometry = validate_send_geometry(geometry)
-        if not send_geometry.get("ok"):
-            return {"ok": False, "reason": str(send_geometry.get("reason") or "send_geometry_invalid"), "geometry": geometry}
-        if strict_send_focus_guard_enabled():
-            focus_guard = foreground_window_matches_target(hwnd)
-            if not focus_guard.get("ok"):
-                return {"ok": False, **focus_guard, "geometry": geometry}
-    except Exception as exc:
-        return {"ok": False, "reason": "window_guard_failed", "error": repr(exc)}
-    return {"ok": True, "reason": "window_valid"}
-
-
-def send_window_guard_can_recover_by_activation(guard: dict[str, Any] | None) -> bool:
-    if not isinstance(guard, dict):
-        return False
-    reason = str(guard.get("reason") or "")
-    if reason in {"foreground_not_wechat_target", "foreground_probe_failed"}:
-        return True
-    geometry = guard.get("geometry") if isinstance(guard.get("geometry"), dict) else {}
-    left = int(geometry.get("left") or 0)
-    top = int(geometry.get("top") or 0)
-    width = int(geometry.get("width") or 0)
-    height = int(geometry.get("height") or 0)
-    offscreen_or_minimized = left <= -30000 or top <= -30000 or width <= 200 or height <= 80
-    return reason in {"window_too_small_for_safe_send", "send_geometry_invalid"} and offscreen_or_minimized
+    return foreground_window_matches_target(hwnd)
 
 
 def recover_send_window_guard(hwnd: int, *, max_attempts: int = 1) -> dict[str, Any]:
-    guard = basic_send_window_guard(hwnd)
-    if guard.get("ok"):
-        return guard
-    reason = str(guard.get("reason") or "")
-    if not send_window_guard_can_recover_by_activation(guard):
-        return guard
-    attempts = max(0, int(max_attempts))
-    if attempts <= 0:
-        return guard
-    last_guard = guard
-    for attempt in range(1, attempts + 1):
-        activate_window(hwnd)
-        delay_index = min(
-            attempt - 1,
-            len(SEND_WINDOW_FOCUS_RECOVERY_DELAYS_SECONDS) - 1,
-        )
-        time.sleep(SEND_WINDOW_FOCUS_RECOVERY_DELAYS_SECONDS[delay_index])
-        retry_guard = basic_send_window_guard(hwnd)
-        if retry_guard.get("ok"):
-            return {
-                **retry_guard,
-                "focus_recovered": True,
-                "focus_recovery_attempts": attempt,
-                "focus_recovery_from": reason,
-            }
-        last_guard = retry_guard
-    return {
-        **last_guard,
-        "focus_recovered": False,
-        "focus_recovery_attempts": attempts,
-        "focus_recovery_from": reason,
-    }
+    # Focus recovery is deliberately bounded and foreground-only.  It is
+    # allowed only for a focus mismatch; all other guard failures remain
+    # fail-closed and do not start a new UI action.
+    initial = basic_send_window_guard(hwnd)
+    if initial.get("ok"):
+        return {**initial, "focus_recovery_attempts": 0}
+    if str(initial.get("reason") or "") not in {
+        "foreground_not_wechat_target",
+        "foreground_probe_failed",
+    }:
+        return initial
+    try:
+        attempt_limit = max(1, min(int(max_attempts), 2))
+    except (TypeError, ValueError):
+        attempt_limit = 1
+    last = dict(initial)
+    for attempt in range(attempt_limit):
+        try:
+            activate_window(hwnd, foreground_only=True)
+        except Exception as exc:
+            last["focus_recovery_error"] = repr(exc)
+        humanized_action_sleep(200, 300)
+        refreshed = basic_send_window_guard(hwnd)
+        last = {
+            **refreshed,
+            "focus_recovery_attempts": attempt + 1,
+        }
+        if refreshed.get("ok"):
+            return last
+    return last
 
 
 def paste_text_in_chunks_with_humanized_pacing(text: str, settings: dict[str, Any]) -> dict[str, Any]:
@@ -10085,6 +12098,7 @@ def paste_text_with_confirmation(
     settings: dict[str, Any] | None = None,
     before_input_region_seed: dict[str, Any] | None = None,
     verified_input_point: tuple[int, int] | None = None,
+    verified_input_bounds: list[int] | tuple[int, int, int, int] | None = None,
 ) -> dict[str, Any]:
     timing: dict[str, Any] = {}
     ocr_trace_token = _ocr_trace_start()
@@ -10136,10 +12150,6 @@ def paste_text_with_confirmation(
             input_method = "clipboard_chunks"
     for attempt, mode in enumerate(attempts, start=1):
         timing["attempts_observed"] = attempt
-        activate_started = _sidecar_timing_start(timing, "activate_input_window")
-        activate_window(hwnd)
-        time.sleep(random.uniform(0.08, 0.18))
-        _sidecar_timing_finish(timing, "activate_input_window", activate_started)
         focus_guard_started = _sidecar_timing_start(timing, "focus_guard_before_input")
         focus_guard = recover_send_window_guard(hwnd, max_attempts=1)
         _sidecar_timing_finish(timing, "focus_guard_before_input", focus_guard_started)
@@ -10219,15 +12229,32 @@ def paste_text_with_confirmation(
         }
         if verified_input_point is not None:
             click_x, click_y = [int(value) for value in verified_input_point]
+            input_bounds = [int(value) for value in (verified_input_bounds or [])]
+            if len(input_bounds) != 4:
+                return finish({
+                    "ok": False,
+                    "reason": "verified_input_bounds_missing_before_type",
+                    "error_code": win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+                    "probe_token": probe_token,
+                    "probe_tokens": probe_tokens,
+                    "attempts": attempt,
+                    "copyback_enabled": allow_copyback,
+                    "input_region": before_input_region,
+                    "input_clear": clear_result,
+                    "input_mode": input_method,
+                    "input_result": last_input_result,
+                })
             last_input_click_evidence = {
                 "ok": True,
-                "reason": "uia_edit_control_bounds",
+                "reason": "verified_input_bounds",
                 "point": [click_x, click_y],
+                "click_bounds": input_bounds,
             }
             last_input_click = {
                 "ok": True,
-                "reason": "uia_edit_control_center",
+                "reason": "verified_input_point",
                 "point": [click_x, click_y],
+                "bounds": input_bounds,
             }
         else:
             last_input_click_evidence = input_surface_click_evidence(before_input_region)
@@ -10260,7 +12287,15 @@ def paste_text_with_confirmation(
                 })
             click_x, click_y = [int(value) for value in last_input_click["point"]]
         input_click_started = _sidecar_timing_start(timing, "input_click")
-        human_client_click(hwnd, click_x, click_y)
+        human_client_click(
+            hwnd,
+            click_x,
+            click_y,
+            bounds=list(last_input_click.get("bounds") or last_input_click_evidence.get("click_bounds") or []),
+            expected_snapshot_id=str(
+                (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+            ),
+        )
         time.sleep(random.uniform(0.12, 0.28))
         _sidecar_timing_finish(timing, "input_click", input_click_started)
         focus_guard_started = _sidecar_timing_start(timing, "focus_guard_after_input_click")
@@ -10439,7 +12474,17 @@ def paste_text_with_confirmation(
         post_input_ocr_items = ocr_items
         post_input_ocr_source = after_ocr_source
         _sidecar_timing_finish(timing, "after_ocr", after_ocr_started)
-        if input_area_contains_any_token(ocr_items, geometry=geometry, tokens=probe_tokens):
+        try:
+            current_input_bounds = win32_ocr_layout.input_text_detection_bounds(
+                layout_snapshot_for_image(screenshot)
+            )
+        except win32_ocr_layout.LayoutSnapshotError:
+            return {
+                "ok": False,
+                "reason": "WECHAT_UI_LAYOUT_UNRESOLVED",
+                "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            }
+        if input_area_contains_any_token(ocr_items, input_bounds=current_input_bounds, tokens=probe_tokens):
             return finish({
                 "ok": True,
                 "attempt": attempt,
@@ -10489,7 +12534,17 @@ def paste_text_with_confirmation(
             )
             _sidecar_timing_finish(timing, "after_ocr_full_fallback", fallback_started)
             timing["after_ocr_source"] = "roi_full_fallback"
-            if input_area_contains_any_token(full_ocr_items, geometry=geometry, tokens=probe_tokens):
+            try:
+                full_input_bounds = win32_ocr_layout.input_text_detection_bounds(
+                    layout_snapshot_for_image(screenshot)
+                )
+            except win32_ocr_layout.LayoutSnapshotError:
+                return {
+                    "ok": False,
+                    "reason": "WECHAT_UI_LAYOUT_UNRESOLVED",
+                    "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+                }
+            if input_area_contains_any_token(full_ocr_items, input_bounds=full_input_bounds, tokens=probe_tokens):
                 return finish({
                     "ok": True,
                     "attempt": attempt,
@@ -10768,7 +12823,15 @@ def confirm_exact_program_draft_focus(
     except Exception:
         previous_clipboard = None
     try:
-        human_client_click(hwnd, int(input_point[0]), int(input_point[1]))
+        human_client_click(
+            hwnd,
+            int(input_point[0]),
+            int(input_point[1]),
+            bounds=list((current_layout_snapshot(hwnd) or {}).get("input_bounds") or []),
+            expected_snapshot_id=str(
+                (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+            ),
+        )
         humanized_action_sleep(40, 80)
         window_guard = recover_send_window_guard(hwnd, max_attempts=1)
         if not window_guard.get("ok"):
@@ -10870,9 +12933,25 @@ def clear_confirmed_program_draft(
             "focus_check": exact_focus,
         }
     try:
-        human_client_click(hwnd, int(input_point[0]), int(input_point[1]))
-        hotkey(win32con.VK_CONTROL, ord("A"))
-        humanized_action_sleep(40, 80)
+        if value_readable:
+            # UIA proved the value but not the current focus.  Bind the one
+            # necessary click to the exact current frame before selecting it.
+            snapshot = current_layout_snapshot(hwnd) or {}
+            human_client_click(
+                hwnd,
+                int(input_point[0]),
+                int(input_point[1]),
+                bounds=list(snapshot.get("input_bounds") or []),
+                expected_snapshot_id=str(snapshot.get("layout_snapshot_id") or ""),
+            )
+            hotkey(win32con.VK_CONTROL, ord("A"))
+            humanized_action_sleep(40, 80)
+        else:
+            # The clipboard fallback above already clicked the input surface,
+            # selected all text and proved the exact program draft.  A second
+            # click would both discard that proof and reuse an invalidated
+            # layout snapshot, so clear the proven selection directly.
+            humanized_action_sleep(20, 45)
         key_press(win32con.VK_BACK)
         humanized_action_sleep(60, 120)
     except Exception as exc:
@@ -11017,6 +13096,28 @@ def execute_send_transaction(
             "physical_send_triggered": False,
         }
     input_point = tuple(int(value) for value in raw_input_point)
+    input_click = (
+        locator.get("input_click")
+        if isinstance(locator.get("input_click"), dict)
+        else {}
+    )
+    input_click_evidence = (
+        locator.get("input_click_evidence")
+        if isinstance(locator.get("input_click_evidence"), dict)
+        else {}
+    )
+    input_bounds = list(
+        input_click.get("bounds")
+        or input_click_evidence.get("click_bounds")
+        or []
+    )
+    if len(input_bounds) != 4:
+        return {
+            "ok": False,
+            "reason": "verified_input_bounds_missing",
+            "error_code": win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+            "physical_send_triggered": False,
+        }
     value_pattern = locator.get("value_pattern")
     settings = settings or adapt_humanized_input_settings(
         humanized_input_settings(),
@@ -11032,6 +13133,7 @@ def execute_send_transaction(
             settings=settings,
             before_input_region_seed=before_input_region_seed,
             verified_input_point=input_point,
+            verified_input_bounds=input_bounds,
         )
     except Exception as exc:
         paste_result = {
@@ -11251,12 +13353,42 @@ def send_with_visual_input(
     before_send_trigger_check: Any | None = None,
     action_journal_path: str = "",
 ) -> dict[str, Any]:
+    locator = locate_visual_send_input(
+        before_input_region_seed=before_input_region_seed,
+    )
+    if locator.get("ok"):
+        snapshot = current_layout_snapshot(hwnd) or {}
+        try:
+            mapped_input = win32_ocr_layout.map_reference_region_point(
+                snapshot, "input_focus"
+            )
+            input_bounds = win32_ocr_layout.required_region(snapshot, "input_bounds")
+            point = [int(value) for value in mapped_input["image_point"]]
+            locator["input_point"] = tuple(point)
+            locator["input_click_evidence"] = {
+                "ok": True,
+                "reason": "startup_calibration_input_bounds",
+                "point": point,
+                "click_bounds": input_bounds,
+                "calibration_id": str(mapped_input.get("calibration_id") or ""),
+            }
+            locator["input_click"] = {
+                "ok": True,
+                "reason": "startup_calibration_input_reference",
+                "point": point,
+                "bounds": input_bounds,
+            }
+        except win32_ocr_layout.LayoutSnapshotError as exc:
+            locator = {
+                "ok": False,
+                "reason": exc.reason,
+                "error_code": win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+                "physical_send_triggered": False,
+            }
     return execute_send_transaction(
         hwnd,
         text,
-        locator=locate_visual_send_input(
-            before_input_region_seed=before_input_region_seed,
-        ),
+        locator=locator,
         geometry=geometry,
         settings=settings,
         artifact_dir=artifact_dir,
@@ -11275,8 +13407,19 @@ def inspect_uia_send_capability(hwnd: int, geometry: dict[str, Any]) -> dict[str
     try:
         root = auto.ControlFromHandle(hwnd)
         controls = collect_uia_controls(root, max_depth=8, max_count=900)
-        edit = select_uia_edit_control(controls, geometry)
-        send_button = select_uia_send_button(controls, geometry)
+        snapshot = current_layout_snapshot(hwnd)
+        if snapshot is None or bool(snapshot.get("invalidated")) or not bool(snapshot.get("valid")):
+            return {
+                "ok": False,
+                "reason": "WECHAT_UI_LAYOUT_UNRESOLVED",
+                "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            }
+        image_input_bounds = win32_ocr_layout.required_region(snapshot, "input_bounds")
+        top_left = win32_ocr_layout.image_point_to_screen(snapshot, image_input_bounds[:2])
+        bottom_right = win32_ocr_layout.image_point_to_screen(snapshot, image_input_bounds[2:])
+        screen_input_bounds = [*top_left, *bottom_right]
+        edit = select_uia_edit_control(controls, screen_input_bounds)
+        send_button = select_uia_send_button(controls, screen_input_bounds)
         missing: list[str] = []
         if edit is None:
             missing.append("edit")
@@ -11312,22 +13455,31 @@ def collect_uia_controls(root: Any, *, max_depth: int, max_count: int) -> list[A
     return controls
 
 
-def select_uia_edit_control(controls: list[Any], geometry: dict[str, Any]) -> Any | None:
+def _screen_rect_inside_bounds(rect: dict[str, int], bounds: list[int]) -> bool:
+    return bool(
+        len(bounds) == 4
+        and int(rect.get("left") or 0) >= bounds[0]
+        and int(rect.get("top") or 0) >= bounds[1]
+        and int(rect.get("right") or 0) <= bounds[2]
+        and int(rect.get("bottom") or 0) <= bounds[3]
+    )
+
+
+def select_uia_edit_control(controls: list[Any], screen_input_bounds: list[int]) -> Any | None:
     candidates: list[tuple[float, Any]] = []
     for control in controls:
         if "edit" not in str(safe_uia_attr(control, "ControlTypeName")).lower():
             continue
         rect = uia_rect_to_dict(safe_uia_attr(control, "BoundingRectangle"))
-        if not rect_in_input_area(rect, geometry):
+        if not _screen_rect_inside_bounds(rect, screen_input_bounds):
             continue
-        rel = relative_rect(rect, geometry)
-        area = max(1, rel["width"]) * max(1, rel["height"])
-        score = area + rel["bottom"] * 2
+        area = max(1, rect["right"] - rect["left"]) * max(1, rect["bottom"] - rect["top"])
+        score = area + rect["bottom"] * 2
         candidates.append((score, control))
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-def select_uia_send_button(controls: list[Any], geometry: dict[str, Any]) -> Any | None:
+def select_uia_send_button(controls: list[Any], screen_input_bounds: list[int]) -> Any | None:
     candidates: list[tuple[float, Any]] = []
     for control in controls:
         control_type = str(safe_uia_attr(control, "ControlTypeName")).lower()
@@ -11337,10 +13489,9 @@ def select_uia_send_button(controls: list[Any], geometry: dict[str, Any]) -> Any
         if "发送" not in name and name.lower() not in {"send"}:
             continue
         rect = uia_rect_to_dict(safe_uia_attr(control, "BoundingRectangle"))
-        if not rect_in_input_toolbar(rect, geometry):
+        if not _screen_rect_inside_bounds(rect, screen_input_bounds):
             continue
-        rel = relative_rect(rect, geometry)
-        score = rel["right"] + rel["bottom"] * 2
+        score = rect["right"] + rect["bottom"] * 2
         candidates.append((score, control))
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
@@ -11374,14 +13525,6 @@ def uia_rect_to_dict(rect: Any) -> dict[str, int]:
 
 def relative_rect(rect: dict[str, int], geometry: dict[str, Any]) -> dict[str, int]:
     return win32_ocr_geometry.relative_rect(rect, geometry)
-
-
-def rect_in_input_area(rect: dict[str, int], geometry: dict[str, Any]) -> bool:
-    return win32_ocr_geometry.rect_in_input_area(rect, geometry)
-
-
-def rect_in_input_toolbar(rect: dict[str, int], geometry: dict[str, Any]) -> bool:
-    return win32_ocr_geometry.rect_in_input_toolbar(rect, geometry)
 
 
 def session_name_matches(name: str, target: str, *, exact: bool) -> bool:
@@ -11462,7 +13605,7 @@ def activate_session_candidate(
         timing["reason"] = "missing_center_y"
         return finish(False)
     choose_started = _sidecar_timing_start(timing, "activation_choose_click")
-    click_x, click_y, _click_meta = choose_session_row_click_point(
+    click_x, click_y, click_meta = choose_session_row_click_point(
         session,
         geometry,
         default_x=default_click_x,
@@ -11470,10 +13613,16 @@ def activate_session_candidate(
     _sidecar_timing_finish(timing, "activation_choose_click", choose_started)
     timing["activation_candidate_name"] = str(session.get("name") or "")
     timing["activation_click_point"] = [int(click_x), int(click_y)]
+    timing["activation_click_candidates"] = click_meta
     timing["activation_click_method"] = "human_window_image_click"
     if session_candidate_is_service_container_wrong_target(session, target):
         timing["reason"] = "service_container_candidate_wrong_target"
         timing["hard_stop"] = True
+        return finish(False)
+    session_bounds = list(session.get("click_bounds") or [])
+    snapshot_id = str(session.get("layout_snapshot_id") or "")
+    if len(session_bounds) < 4 or not snapshot_id or int(click_meta.get("candidate_count") or 0) <= 0:
+        timing["reason"] = "session_dynamic_click_target_unresolved"
         return finish(False)
     # Use exactly one human-like click per candidate. If the active-title
     # guard cannot confirm the switch, stop this RPA attempt and let the
@@ -11485,9 +13634,19 @@ def activate_session_candidate(
     # Session rows are parsed from screenshot/OCR coordinates. Use the same
     # window-image click path as search-result activation to avoid client
     # coordinate drift on Windows DPI / scaled WeChat windows.
-    human_window_image_click(hwnd, click_x, click_y)
-    timing["ui_click_performed"] = True
+    click_result = human_window_image_click(
+        hwnd,
+        click_x,
+        click_y,
+        bounds=session_bounds,
+        expected_snapshot_id=snapshot_id,
+    )
+    timing["ui_click_performed"] = bool(click_result.get("ok"))
+    timing["activation_click_result"] = click_result
     _sidecar_timing_finish(timing, "activation_click", click_started)
+    if not click_result.get("ok"):
+        timing["reason"] = "session_click_failed"
+        return finish(False)
     for attempt in range(target_switch_passive_confirm_attempts()):
         timing["activation_confirm_attempts_observed"] = attempt + 1
         if attempt == 0:
@@ -11642,10 +13801,17 @@ def visible_session_name_is_unambiguous(
 def detect_session_subview_back_target(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
-) -> dict[str, int] | None:
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     width, height = image_size
-    split_x = session_split_x(width)
-    header_limit = chat_header_cutoff_y(height) + max(42, int(height * 0.06))
+    snapshot = layout_snapshot if isinstance(layout_snapshot, dict) else {}
+    try:
+        header_bounds = win32_ocr_layout.required_region(snapshot, "sidebar_header_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return None
+    split_x = header_bounds[2]
+    header_limit = header_bounds[3]
     for item in ocr_items:
         text = normalize_ocr_text(item.get("text"))
         if not text:
@@ -11660,9 +13826,23 @@ def detect_session_subview_back_target(
             continue
         if not any(keyword in compact for keyword in ("服务号", "订阅号", "公众号")):
             continue
+        item_bounds = win32_ocr_layout.normalize_rect(
+            [item.get("left"), item.get("top"), item.get("right"), item.get("bottom")]
+        )
         return {
-            "x": bounded_int(int(float(item.get("left") or 0)) + 10, default=108, minimum=70, maximum=170),
-            "y": bounded_int(int(float(item.get("center_y") or 0)), default=124, minimum=86, maximum=220),
+            "x": bounded_int(
+                int(float(item.get("left") or 0)) + 10,
+                default=header_bounds[0] + 24 if header_bounds[2] > header_bounds[0] else 108,
+                minimum=header_bounds[0] if header_bounds[2] > header_bounds[0] else 70,
+                maximum=header_bounds[2] if header_bounds[2] > header_bounds[0] else 170,
+            ),
+            "y": bounded_int(
+                int(float(item.get("center_y") or 0)),
+                default=header_bounds[1] + 24 if header_bounds[3] > header_bounds[1] else 124,
+                minimum=header_bounds[1] if header_bounds[3] > header_bounds[1] else 86,
+                maximum=header_bounds[3] if header_bounds[3] > header_bounds[1] else 220,
+            ),
+            "bounds": item_bounds,
         }
     return None
 
@@ -11680,10 +13860,22 @@ def ensure_main_session_list(
     )
     hops = max(0, int(max_hops))
     for _ in range(hops):
-        back_target = detect_session_subview_back_target(ocr_items, screenshot.size)
+        back_target = detect_session_subview_back_target(
+            ocr_items,
+            screenshot.size,
+            layout_snapshot=(layout_snapshot_metadata(hwnd).get("snapshot") or {}),
+        )
         if not back_target:
             break
-        client_click(hwnd, int(back_target["x"]), int(back_target["y"]))
+        human_window_image_click(
+            hwnd,
+            int(back_target["x"]),
+            int(back_target["y"]),
+            bounds=list(back_target.get("bounds") or []),
+            expected_snapshot_id=str(
+                (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+            ),
+        )
         humanized_action_sleep(280, 480)
         screenshot, _path = capture_wechat(hwnd, artifact_dir=artifact_dir, label="open_chat_main_list")
         ocr_items, _enhanced_count = session_list_ocr_items(
@@ -11770,6 +13962,7 @@ def target_switch_surface_state(
             ocr_items,
             getattr(screenshot, "size", (0, 0)),
             target=target,
+            layout_snapshot=layout_snapshot_for_image(screenshot),
         )
         if service_probe.get("detected"):
             return {
@@ -11977,22 +14170,28 @@ def target_search_retry_after_search_enabled() -> bool:
     return env_flag("WECHAT_WIN32_OCR_TARGET_SEARCH_RETRY_AFTER_SEARCH", default=False)
 
 
-def sidebar_search_focus_indicator_detected(screenshot: Any, geometry: dict[str, Any] | None = None) -> bool:
+def sidebar_search_focus_indicator_detected(
+    screenshot: Any,
+    geometry: dict[str, Any] | None = None,
+) -> bool:
     if screenshot is None:
         return False
     try:
         image = screenshot.convert("RGB")
     except Exception:
         return False
-    data = geometry if isinstance(geometry, dict) else {}
-    width = int(data.get("width") or getattr(image, "width", 0) or 0)
-    if width <= 0:
+    try:
+        header = win32_ocr_layout.required_region(
+            layout_snapshot_for_image(screenshot), "sidebar_header_bounds"
+        )
+    except win32_ocr_layout.LayoutSnapshotError:
         return False
-    split_x = session_split_x(width)
-    left = 88
-    top = 48
-    right = min(max(160, split_x - 62), getattr(image, "width", width))
-    bottom = min(88, getattr(image, "height", 0) or 88)
+    header_width = max(1, header[2] - header[0])
+    header_height = max(1, header[3] - header[1])
+    left = header[0] + int(header_width * 0.10)
+    top = header[1] + int(header_height * 0.18)
+    right = header[0] + int(header_width * 0.82)
+    bottom = header[1] + int(header_height * 0.82)
     if right <= left or bottom <= top:
         return False
     active_pixels = 0
@@ -12026,14 +14225,18 @@ def sidebar_search_query_text(
     image_size: tuple[int, int],
     *,
     geometry: dict[str, Any] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> str:
-    width, _height = image_size
-    data = geometry if isinstance(geometry, dict) else {}
-    split_x = session_split_x(int(data.get("width") or width or 0))
-    left = 96
-    right = min(max(170, split_x - 72), int(width or split_x))
-    top = 48
-    bottom = 92
+    try:
+        header = win32_ocr_layout.required_region(layout_snapshot, "sidebar_header_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return ""
+    header_width = max(1, header[2] - header[0])
+    header_height = max(1, header[3] - header[1])
+    left = header[0] + int(header_width * 0.10)
+    right = header[0] + int(header_width * 0.82)
+    top = header[1] + int(header_height * 0.18)
+    bottom = header[1] + int(header_height * 0.82)
     parts: list[str] = []
     for item in sorted(ocr_items or [], key=lambda row: (float(row.get("center_y") or 0), float(row.get("left") or 0))):
         center_x = float(item.get("center_x") or 0)
@@ -12104,40 +14307,34 @@ def sidebar_search_input_target_from_ocr(
     image_size: tuple[int, int],
     *,
     geometry: dict[str, Any] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     width, height = image_size
     if width <= 0 or height <= 0:
         return None
-    active_geometry = geometry if isinstance(geometry, dict) else {"width": width, "height": height}
-    split_x = session_split_x(int(active_geometry.get("width") or width))
-    expected_x, expected_y = sidebar_search_input_focus_point_for_geometry(active_geometry)
-    candidates = []
-    for item in ocr_items or []:
-        center_x = float(item.get("center_x") or 0)
-        center_y = float(item.get("center_y") or 0)
-        text = voice_transcribe_compact_text(item.get("text"))
-        if not (48 <= center_x <= split_x - 44 and 38 <= center_y <= min(138, height * 0.18)):
-            continue
-        if text in {"+", "＋"}:
-            continue
-        candidates.append((abs(center_x - expected_x) + abs(center_y - expected_y) * 2.0, item))
-    if not candidates:
+    del ocr_items, geometry
+    try:
+        header_bounds = win32_ocr_layout.required_region(layout_snapshot, "sidebar_header_bounds")
+        mapped = win32_ocr_layout.map_reference_region_point(
+            layout_snapshot or {}, "sidebar_search"
+        )
+    except win32_ocr_layout.LayoutSnapshotError:
         return None
-    _, item = min(candidates, key=lambda entry: entry[0])
-    center_y = int(float(item.get("center_y") or expected_y))
+    point = [int(value) for value in mapped["image_point"]]
+    header_left, header_top, header_right, header_bottom = header_bounds
     bounds = [
-        max(44, int(float(item.get("left") or expected_x)) - 34),
-        max(38, int(float(item.get("top") or center_y)) - 12),
-        min(split_x - 48, max(int(float(item.get("right") or expected_x)) + 58, expected_x + 46)),
-        min(138, int(float(item.get("bottom") or center_y)) + 12),
+        header_left,
+        header_top,
+        max(header_left + 1, header_right - max(44, int((header_right - header_left) * 0.14))),
+        header_bottom,
     ]
-    if bounds[2] - bounds[0] < 54 or bounds[3] - bounds[1] < 18:
+    if not win32_ocr_layout.point_in_bounds(point, bounds):
         return None
     return {
-        "point": [min(max(expected_x, bounds[0] + 8), bounds[2] - 8), (bounds[1] + bounds[3]) // 2],
+        "point": point,
         "bounds": bounds,
-        "source": "fresh_ocr_sidebar_search_input",
-        "ocr_text": str(item.get("text") or ""),
+        "source": "startup_calibration_sidebar_search_reference",
+        "calibration_id": str(mapped.get("calibration_id") or ""),
     }
 
 
@@ -12160,21 +14357,31 @@ def dismiss_sidebar_search_state(
         result["attempts"] = attempt
         before_shot, before_path = capture_wechat(hwnd, artifact_dir=artifact_dir, label="open_chat_search_dismiss_before")
         before_items = run_ocr_traced(before_shot, "open_chat_search_dismiss_before", source="open_chat")
-        search_target = sidebar_search_input_target_from_ocr(before_items, before_shot.size, geometry=active_geometry)
+        current_snapshot = layout_snapshot_for_image(before_shot) or {}
+        search_target = sidebar_search_input_target_from_ocr(
+            before_items,
+            before_shot.size,
+            geometry=active_geometry,
+            layout_snapshot=current_snapshot,
+        )
         if not search_target:
-            fallback_x, fallback_y = sidebar_search_input_focus_point_for_geometry(active_geometry)
-            search_target = {
-                "point": [fallback_x, fallback_y],
-                "bounds": [max(44, fallback_x - 54), max(38, fallback_y - 22), min(session_split_x(before_shot.size[0]) - 48, fallback_x + 88), min(138, fallback_y + 24)],
-                "source": "geometry_fallback_with_post_verification",
-            }
-        human_window_image_click_in_bounds(
+            return {**result, "ok": False, "reason": "sidebar_search_target_unresolved"}
+        search_click = human_window_image_click_in_bounds(
             hwnd,
             int(search_target["point"][0]),
             int(search_target["point"][1]),
             bounds=search_target["bounds"],
             action_name="sidebar_search_dismiss_focus_fresh_target",
+            expected_snapshot_id=str(current_snapshot.get("layout_snapshot_id") or ""),
         )
+        if not search_click.get("ok"):
+            return {
+                **result,
+                "ok": False,
+                "reason": "sidebar_search_dismiss_focus_click_failed",
+                "click": search_click,
+                "search_target": search_target,
+            }
         humanized_action_sleep(180, 420)
         hotkey(win32con.VK_CONTROL, ord("A"))
         humanized_action_sleep(100, 260)
@@ -12182,16 +14389,33 @@ def dismiss_sidebar_search_state(
         humanized_action_sleep(260, 620)
         cleared_shot, _ = capture_wechat(hwnd, artifact_dir=artifact_dir, label="open_chat_search_dismiss_cleared")
         cleared_items = run_ocr_traced(cleared_shot, "open_chat_search_dismiss_cleared", source="open_chat")
-        blank_target = safe_window_header_blank_click_target(cleared_items, cleared_shot.size, geometry=active_geometry)
+        blank_target = safe_window_header_blank_click_target(
+            cleared_items,
+            cleared_shot.size,
+            geometry=active_geometry,
+            layout_snapshot=layout_snapshot_for_image(cleared_shot),
+        )
         if not blank_target:
             return {**result, "ok": False, "reason": "safe_header_blank_target_not_found", "search_target": search_target}
-        human_window_image_click_in_bounds(
+        blank_click = human_window_image_click_in_bounds(
             hwnd,
             int(blank_target["point"][0]),
             int(blank_target["point"][1]),
             bounds=blank_target["bounds"],
             action_name="sidebar_search_dismiss_header_blank_click",
+            expected_snapshot_id=str(
+                (layout_snapshot_for_image(cleared_shot) or {}).get("layout_snapshot_id") or ""
+            ),
         )
+        if not blank_click.get("ok"):
+            return {
+                **result,
+                "ok": False,
+                "reason": "sidebar_search_dismiss_header_blank_click_failed",
+                "click": blank_click,
+                "search_target": search_target,
+                "blank_target": blank_target,
+            }
         result["search_target"] = search_target
         result["blank_target"] = blank_target
         humanized_action_sleep(620, 1400)
@@ -12234,12 +14458,20 @@ def sidebar_search_box_evidence(
     ocr_items: list[dict[str, Any]],
     *,
     geometry: dict[str, Any],
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Require a currently visible sidebar search label before clicking."""
 
     width = int(geometry.get("width") or 0)
     height = int(geometry.get("height") or 0)
-    split_x = session_split_x(width)
+    try:
+        header_bounds = win32_ocr_layout.required_region(layout_snapshot, "sidebar_header_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return {"ok": False, "reason": "search_box_layout_unresolved"}
+    split_x = header_bounds[2]
+    header_left = header_bounds[0]
+    header_top = header_bounds[1]
+    header_bottom = header_bounds[3]
     if width <= 0 or height <= 0 or split_x <= 0:
         return {"ok": False, "reason": "search_box_evidence_geometry_invalid"}
     for item in ocr_items:
@@ -12255,13 +14487,13 @@ def sidebar_search_box_evidence(
             bottom = int(float(item.get("bottom") or 0))
         except (TypeError, ValueError):
             continue
-        if left < 32 or right > split_x - 12 or top < 28 or bottom > min(142, int(height * 0.20)):
+        if left < header_left or right > split_x - 12 or top < header_top or bottom > header_bottom:
             continue
         bounds = [
-            max(42, left - 58),
-            max(42, top - 24),
-            min(max(120, split_x - 34), right + 82),
-            min(132, bottom + 24),
+            max(header_left, left - 58),
+            max(header_top, top - 24),
+            min(split_x - 12, right + 82),
+            min(header_bottom, bottom + 24),
         ]
         if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
             continue
@@ -12317,7 +14549,11 @@ def clear_sidebar_search_box_without_select_all(
         screenshot_path=evidence_path,
         target=target_hint,
     )
-    search_box_evidence = sidebar_search_box_evidence(evidence_items, geometry=active_geometry)
+    search_box_evidence = sidebar_search_box_evidence(
+        evidence_items,
+        geometry=active_geometry,
+        layout_snapshot=(layout_snapshot_metadata(hwnd).get("snapshot") or {}),
+    )
     if not evidence_surface.get("ok") or not search_box_evidence.get("ok"):
         return {
             "ok": False,
@@ -12335,6 +14571,9 @@ def clear_sidebar_search_box_without_select_all(
         search_y,
         bounds=bounds,
         action_name="sidebar_search_box_click",
+        expected_snapshot_id=str(
+            (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+        ),
     )
     if not click_result.get("ok"):
         return {
@@ -12404,20 +14643,44 @@ def clear_sidebar_search_box_without_select_all(
         target="",
     )
     clear_state = sidebar_search_state_detected(clear_shot, clear_items, geometry=active_geometry)
-    clear_query_text = sidebar_search_query_text(clear_items, clear_shot.size, geometry=active_geometry)
+    clear_query_text = sidebar_search_query_text(
+        clear_items,
+        clear_shot.size,
+        geometry=active_geometry,
+        layout_snapshot=layout_snapshot_for_image(clear_shot),
+    )
     refocus_result: dict[str, Any] = {}
     if clear_surface.get("ok") and not clear_state.get("detected") and not clear_query_text:
-        if bounds[2] > bounds[0] and bounds[3] > bounds[1]:
-            refocus_click = human_window_image_click_in_bounds(
-                hwnd,
-                int(search_x),
-                int(search_y),
-                bounds=bounds,
-                action_name="sidebar_search_box_refocus_after_clear",
-            )
-        else:
-            human_window_image_click(hwnd, search_x, search_y)
-            refocus_click = {"ok": True, "x": search_x, "y": search_y}
+        clear_snapshot = layout_snapshot_for_image(clear_shot) or {}
+        fresh_refocus_target = sidebar_search_input_target_from_ocr(
+            clear_items,
+            clear_shot.size,
+            geometry=active_geometry,
+            layout_snapshot=clear_snapshot,
+        )
+        if not fresh_refocus_target:
+            return {
+                "ok": False,
+                "reason": "sidebar_search_refocus_target_unresolved",
+                "surface": clear_surface,
+                "search_state": clear_state,
+                "screenshot_path": clear_path,
+            }
+        refocus_click = human_window_image_click_in_bounds(
+            hwnd,
+            int(fresh_refocus_target["point"][0]),
+            int(fresh_refocus_target["point"][1]),
+            bounds=list(fresh_refocus_target["bounds"]),
+            action_name="sidebar_search_box_refocus_after_clear",
+            expected_snapshot_id=str(clear_snapshot.get("layout_snapshot_id") or ""),
+        )
+        if not refocus_click.get("ok"):
+            return {
+                "ok": False,
+                "reason": "sidebar_search_refocus_click_failed",
+                "click": refocus_click,
+                "search_target": fresh_refocus_target,
+            }
         humanized_action_sleep(520, 1300)
         refocus_shot, refocus_path = capture_wechat(hwnd, artifact_dir=artifact_dir, label="open_chat_search_box_after_clear_refocus")
         refocus_items = run_ocr_traced(refocus_shot, "open_chat_search_box_after_clear_refocus", source="open_chat")
@@ -12437,7 +14700,12 @@ def clear_sidebar_search_box_without_select_all(
             target="",
         )
         refocus_state = sidebar_search_state_detected(refocus_shot, refocus_items, geometry=active_geometry)
-        refocus_query_text = sidebar_search_query_text(refocus_items, refocus_shot.size, geometry=active_geometry)
+        refocus_query_text = sidebar_search_query_text(
+            refocus_items,
+            refocus_shot.size,
+            geometry=active_geometry,
+            layout_snapshot=layout_snapshot_for_image(refocus_shot),
+        )
         refocus_result = {
             "click": refocus_click,
             "surface": refocus_surface,
@@ -12531,7 +14799,12 @@ def type_sidebar_search_query(
             target="",
         )
         search_state = sidebar_search_state_detected(verify_shot, verify_items, geometry=active_geometry)
-        query_text = sidebar_search_query_text(verify_items, verify_shot.size, geometry=active_geometry)
+        query_text = sidebar_search_query_text(
+            verify_items,
+            verify_shot.size,
+            geometry=active_geometry,
+            layout_snapshot=layout_snapshot_for_image(verify_shot),
+        )
         if not surface.get("ok") or not search_state.get("detected"):
             return {
                 "ok": False,
@@ -12619,7 +14892,12 @@ def nudge_sidebar_search_query_for_results(
         target="",
     )
     search_state = sidebar_search_state_detected(shot, items, geometry=active_geometry)
-    query_text = sidebar_search_query_text(items, shot.size, geometry=active_geometry)
+    query_text = sidebar_search_query_text(
+        items,
+        shot.size,
+        geometry=active_geometry,
+        layout_snapshot=layout_snapshot_for_image(shot),
+    )
     if not surface.get("ok") or not search_state.get("detected"):
         return {
             "ok": False,
@@ -12895,13 +15173,21 @@ def search_result_contact_candidates_matching_remark_code(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
     remark_code: str,
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     width, height = image_size
-    split_x = session_split_x(width)
-    left_panel_right = min(max(split_x + 170, 470), width - 40)
+    try:
+        panel = win32_ocr_layout.required_region(layout_snapshot, "session_list_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
+    left_panel_right = panel[2]
 
     def in_search_panel(item: dict[str, Any]) -> bool:
-        return float(item.get("left") or 0) < left_panel_right and float(item.get("center_y") or 0) >= 80
+        return (
+            panel[0] <= float(item.get("center_x") or 0) <= panel[2]
+            and panel[1] <= float(item.get("center_y") or 0) <= panel[3]
+        )
 
     headings: list[tuple[str, float]] = []
     for item in ocr_items or []:
@@ -12958,16 +15244,18 @@ def search_result_contact_candidates_matching_remark_code(
         bottom = max(float(other.get("bottom") or item.get("bottom") or 0) for other in row_items)
         text_center_x = int((float(item.get("left") or left) + float(item.get("right") or right)) / 2)
         bounds = [
-            max(88, int(left) - 74),
-            max(88, int(top) - 18),
+            max(panel[0], int(left) - 74),
+            max(panel[1], int(top) - 18),
             min(left_panel_right, max(int(right) + 150, int(left) + 210)),
-            min(height - 12, max(int(bottom) + 22, int(top) + 62)),
+            min(panel[3], max(int(bottom) + 22, int(top) + 62)),
         ]
-        click_points = [
-            [bounded_int(text_center_x, default=190, minimum=bounds[0] + 12, maximum=bounds[2] - 12), int(center_y)],
-            [bounded_int(int(right) + 24, default=text_center_x, minimum=bounds[0] + 12, maximum=bounds[2] - 12), int(center_y)],
-            [bounded_int(int(left) + 56, default=text_center_x, minimum=bounds[0] + 12, maximum=bounds[2] - 12), int(center_y)],
-        ]
+        try:
+            mapped_row = win32_ocr_layout.map_reference_region_point(
+                layout_snapshot or {}, "session_row_x", dynamic_axis_value=int(center_y)
+            )
+            click_points = [list(mapped_row["image_point"])]
+        except win32_ocr_layout.LayoutSnapshotError:
+            click_points = []
         matches.append(
             {
                 "name": name,
@@ -12993,6 +15281,7 @@ def search_result_contact_candidates_matching_remark_code(
                 "search_result_click_points": click_points,
                 "section": "contacts",
                 "c2_conversation_admission": admission,
+                "layout_snapshot_id": str((layout_snapshot or {}).get("layout_snapshot_id") or ""),
             }
         )
         consumed_rows.append(center_y)
@@ -13003,13 +15292,21 @@ def fallback_first_search_contact_candidate(
     ocr_items: list[dict[str, Any]],
     image_size: tuple[int, int],
     remark_code: str,
+    *,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     width, height = image_size
-    split_x = session_split_x(width)
-    left_panel_right = min(max(split_x + 170, 470), width - 40)
+    try:
+        panel = win32_ocr_layout.required_region(layout_snapshot, "session_list_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return None
+    left_panel_right = panel[2]
 
     def in_search_panel(item: dict[str, Any]) -> bool:
-        return float(item.get("left") or 0) < left_panel_right and float(item.get("center_y") or 0) >= 80
+        return (
+            panel[0] <= float(item.get("center_x") or 0) <= panel[2]
+            and panel[1] <= float(item.get("center_y") or 0) <= panel[3]
+        )
 
     headings: list[tuple[str, float]] = []
     for item in ocr_items or []:
@@ -13058,18 +15355,20 @@ def fallback_first_search_contact_candidate(
     top = min(float(item.get("top") or 0) for item in row_items)
     bottom = max(float(item.get("bottom") or 0) for item in row_items)
     bounds = [
-        max(88, int(left) - 74),
-        max(88, int(top) - 20),
+        max(panel[0], int(left) - 74),
+        max(panel[1], int(top) - 20),
         min(left_panel_right, max(int(right) + 150, int(left) + 240)),
-        min(height - 12, max(int(bottom) + 24, int(top) + 68)),
+        min(panel[3], max(int(bottom) + 24, int(top) + 68)),
     ]
     center_y = int((bounds[1] + bounds[3]) / 2)
     text_center_x = int((left + right) / 2)
-    click_points = [
-        [bounded_int(text_center_x, default=190, minimum=bounds[0] + 12, maximum=bounds[2] - 12), center_y],
-        [bounded_int(int(left) + 58, default=text_center_x, minimum=bounds[0] + 12, maximum=bounds[2] - 12), center_y],
-        [bounded_int(int(right) + 24, default=text_center_x, minimum=bounds[0] + 12, maximum=bounds[2] - 12), center_y],
-    ]
+    try:
+        mapped_row = win32_ocr_layout.map_reference_region_point(
+            layout_snapshot or {}, "session_row_x", dynamic_axis_value=center_y
+        )
+        click_points = [list(mapped_row["image_point"])]
+    except win32_ocr_layout.LayoutSnapshotError:
+        return None
     return {
         "name": name,
         "raw_title": raw_title,
@@ -13095,6 +15394,7 @@ def fallback_first_search_contact_candidate(
         "search_result_click_points": click_points,
         "section": "contacts",
         "c2_conversation_admission": admission,
+        "layout_snapshot_id": str((layout_snapshot or {}).get("layout_snapshot_id") or ""),
     }
 
 
@@ -13104,24 +15404,24 @@ def active_selected_session_matches(
     *,
     target: str,
     exact: bool,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     if not target:
         return False
     normalized_target = normalize_session_name(target)
     if not normalized_target:
         return False
-    width, height = image_size
-    split_x = session_split_x(width)
-    top_limit = 88
-    bottom_limit = min(height, 238)
+    try:
+        session_list = win32_ocr_layout.required_region(layout_snapshot, "session_list_bounds")
+    except win32_ocr_layout.LayoutSnapshotError:
+        return False
     for item in ocr_items or []:
         text = normalize_ocr_text(item.get("text"))
         if not text:
             continue
-        if float(item.get("center_x") or 0) >= split_x + 16:
-            continue
+        center_x = float(item.get("center_x") or 0)
         center_y = float(item.get("center_y") or 0)
-        if center_y < top_limit or center_y > bottom_limit:
+        if not win32_ocr_layout.point_in_bounds([center_x, center_y], session_list):
             continue
         candidates = {
             text,
@@ -13144,7 +15444,13 @@ def validate_active_selected_session_target(
 ) -> dict[str, Any]:
     screenshot, path = capture_wechat(hwnd, artifact_dir=artifact_dir, label="selected_session_guard")
     items = run_ocr_traced(screenshot, "selected_session_guard", source="validate_selected_session")
-    matched = active_selected_session_matches(items, screenshot.size, target=target, exact=exact)
+    matched = active_selected_session_matches(
+        items,
+        screenshot.size,
+        target=target,
+        exact=exact,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
+    )
     return {
         "ok": bool(matched),
         "online": True,
@@ -13216,8 +15522,32 @@ def activate_search_result_candidate(
     click_started = _sidecar_timing_start(timing, "search_result_click")
     # One fresh OCR row produces exactly one physical click. Slow UI updates
     # are handled by passive verification, never by probing more row points.
-    human_window_image_click(hwnd, x, y)
+    candidate_bounds = list(candidate.get("search_result_bounds") or candidate.get("click_bounds") or [])
+    if len(candidate_bounds) < 4:
+        candidate_bounds = [
+            int(float(candidate.get("left") or 0)),
+            int(float(candidate.get("top") or 0)),
+            int(float(candidate.get("right") or 0)),
+            int(float(candidate.get("bottom") or 0)),
+        ]
+    click_result = human_window_image_click_in_bounds(
+        hwnd,
+        x,
+        y,
+        bounds=candidate_bounds,
+        action_name="search_result_candidate_click",
+        expected_snapshot_id=str(candidate.get("layout_snapshot_id") or ""),
+    )
     _sidecar_timing_finish(timing, "search_result_click", click_started)
+    attempts.append({"point": [x, y], "click_method": "human_window_image_click", "click": click_result})
+    if not click_result.get("ok"):
+        return finish(
+            False,
+            "search_result_candidate_click_failed",
+            error_code=str(click_result.get("error_code") or "WECHAT_UI_CLICK_FAILED"),
+            click=click_result,
+            validation_skipped=True,
+        )
     last_validation: dict[str, Any] = {}
     for verification_index in range(2):
         humanized_action_sleep(520, 1050)
@@ -13229,7 +15559,7 @@ def activate_search_result_candidate(
         last_validation = validation
         attempts.append({
             "point": [x, y],
-            "click_method": "human_window_image_click" if verification_index == 0 else "passive_recheck",
+            "click_method": "post_click_validation" if verification_index == 0 else "passive_recheck",
             "validation": validation,
         })
         if c2_target_activation_confirmed(validation):
@@ -13246,6 +15576,10 @@ def open_chat_by_remark_code_search(
     remark_code: str,
     artifact_dir: str | None = None,
     sidecar_run_id: str = "",
+    expected_session_key: str = "",
+    baseline_screenshot: Any | None = None,
+    baseline_ocr_items: list[dict[str, Any]] | None = None,
+    baseline_geometry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     timing: dict[str, Any] = {}
     step_events: list[dict[str, Any]] = []
@@ -13348,9 +15682,20 @@ def open_chat_by_remark_code_search(
         return finish(False, "window_guard_failed_before_search", window_guard=guard)
 
     baseline_started = _sidecar_timing_start(timing, "search_by_remark_code_baseline")
-    baseline_shot, baseline_items = ensure_main_session_list(hwnd, artifact_dir=artifact_dir)
+    if baseline_screenshot is not None and baseline_ocr_items is not None:
+        baseline_shot = baseline_screenshot
+        baseline_items = list(baseline_ocr_items)
+        geometry = dict(baseline_geometry or get_window_geometry(hwnd))
+        timing["search_by_remark_code_baseline_reused"] = True
+        timing["search_by_remark_code_baseline_ocr_calls"] = 0
+    else:
+        baseline_shot, baseline_items = ensure_main_session_list(
+            hwnd,
+            artifact_dir=artifact_dir,
+        )
+        geometry = get_window_geometry(hwnd)
+        timing["search_by_remark_code_baseline_reused"] = False
     _sidecar_timing_finish(timing, "search_by_remark_code_baseline", baseline_started)
-    geometry = get_window_geometry(hwnd)
     baseline_surface = target_switch_surface_state(
         baseline_shot,
         baseline_items,
@@ -13364,11 +15709,16 @@ def open_chat_by_remark_code_search(
             str(baseline_surface.get("reason") or "search_baseline_surface_not_ok"),
             surface=baseline_surface,
         )
-    search_x, search_y = sidebar_search_input_focus_point_for_geometry(geometry)
-    search_target = sidebar_search_input_target_from_ocr(baseline_items, baseline_shot.size, geometry=geometry)
-    if search_target:
-        search_x, search_y = [int(value) for value in search_target["point"]]
-    session_click_x = session_click_x_for_geometry(geometry)
+    search_target = sidebar_search_input_target_from_ocr(
+        baseline_items,
+        baseline_shot.size,
+        geometry=geometry,
+        layout_snapshot=(layout_snapshot_metadata(hwnd).get("snapshot") or {}),
+    )
+    if not search_target:
+        return finish(False, "sidebar_search_target_unresolved")
+    search_x, search_y = [int(value) for value in search_target["point"]]
+    session_click_x = 0
     baseline_event: dict[str, Any] = {"ocr_count": len(baseline_items)}
     if artifact_dir:
         try:
@@ -13436,15 +15786,36 @@ def open_chat_by_remark_code_search(
 
     capture_started = _sidecar_timing_start(timing, "search_by_remark_code_capture_results")
     search_shot, search_path = capture_wechat_window_visible_screen(hwnd, artifact_dir=artifact_dir, label="messages_search_by_remark_code_results")
-    search_items = run_ocr_traced(search_shot, "messages_search_by_remark_code_results", source="messages_search")
+    search_items, search_ocr_plan = run_ocr_for_sidebar_search_results(
+        search_shot,
+        purpose="messages_search_by_remark_code_results",
+        source="messages_search",
+    )
     _sidecar_timing_finish(timing, "search_by_remark_code_capture_results", capture_started)
-    event("ocr_search_candidates", "completed", screenshot_path=search_path, ocr_count=len(search_items), capture_mode="wechat_window_visible_screen")
-    if not search_items:
-        return finish(False, "search_no_ocr_items", screenshot_path=search_path)
-
+    event(
+        "ocr_search_candidates",
+        "completed",
+        screenshot_path=search_path,
+        ocr_count=len(search_items),
+        ocr_plan=search_ocr_plan,
+        capture_mode="wechat_window_visible_screen",
+    )
+    # Sidebar OCR identifies candidates only. It cannot prove that the rest
+    # of the WeChat window is free of login screens, central dialogs or other
+    # blocking surfaces. Keep that global safety decision on full-frame OCR
+    # from these exact pixels.
+    global_safety_items = search_items
+    global_safety_ocr_performed = False
+    if str(search_ocr_plan.get("source") or "") == "sidebar_roi":
+        global_safety_items = run_ocr_traced(
+            search_shot,
+            "messages_search_by_remark_code_global_safety_full",
+            source="messages_search_global_safety",
+        )
+        global_safety_ocr_performed = True
     surface = target_switch_surface_state(
         search_shot,
-        search_items,
+        global_safety_items,
         geometry=geometry,
         screenshot_path=search_path,
         target="",
@@ -13454,10 +15825,69 @@ def open_chat_by_remark_code_search(
         return finish(False, str(surface.get("reason") or "search_surface_not_ok"), screenshot_path=search_path, surface=surface)
     event("search_surface_check", "completed", surface=surface)
 
-    contact_matches = search_result_contact_candidates_matching_remark_code(search_items, search_shot.size, clean_remark)
+    contact_matches = search_result_contact_candidates_matching_remark_code(
+        search_items,
+        search_shot.size,
+        clean_remark,
+        layout_snapshot=layout_snapshot_for_image(search_shot),
+    )
     sessions = parse_sessions_from_ocr(search_items, search_shot.size, screenshot=search_shot)
+    search_snapshot_id = str(
+        (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+    )
+    for candidate in sessions:
+        if isinstance(candidate, dict):
+            candidate["layout_snapshot_id"] = search_snapshot_id
+    for candidate in contact_matches:
+        if isinstance(candidate, dict):
+            candidate["layout_snapshot_id"] = search_snapshot_id
     session_matches = search_result_sessions_matching_remark_code(sessions, clean_remark)
     matches = contact_matches or session_matches
+    if (
+        not matches
+        and str(search_ocr_plan.get("source") or "") == "sidebar_roi"
+    ):
+        # The normal path reads only the calibrated sidebar.  When that is
+        # insufficient, run the prior full OCR against these exact pixels;
+        # never take a second screenshot and pretend it is the same frame.
+        search_items = list(global_safety_items)
+        search_ocr_plan = {
+            "source": "full_fallback",
+            "regions": ["full_frame"],
+            "ocr_call_count": int(
+                search_ocr_plan.get("ocr_call_count") or 0
+            ) + int(global_safety_ocr_performed),
+            "fallback_reason": "search_candidate_insufficient",
+        }
+        contact_matches = search_result_contact_candidates_matching_remark_code(
+            search_items,
+            search_shot.size,
+            clean_remark,
+            layout_snapshot=layout_snapshot_for_image(search_shot),
+        )
+        sessions = parse_sessions_from_ocr(
+            search_items,
+            search_shot.size,
+            screenshot=search_shot,
+        )
+        for candidate in sessions:
+            if isinstance(candidate, dict):
+                candidate["layout_snapshot_id"] = search_snapshot_id
+        for candidate in contact_matches:
+            if isinstance(candidate, dict):
+                candidate["layout_snapshot_id"] = search_snapshot_id
+        session_matches = search_result_sessions_matching_remark_code(
+            sessions,
+            clean_remark,
+        )
+        matches = contact_matches or session_matches
+        event(
+            "ocr_search_candidates_fallback_full",
+            "completed",
+            screenshot_path=search_path,
+            ocr_count=len(search_items),
+            ocr_plan=search_ocr_plan,
+        )
     fallback_candidate: dict[str, Any] | None = None
     nudge_result: dict[str, Any] = {}
     if not matches:
@@ -13484,18 +15914,32 @@ def open_chat_by_remark_code_search(
                 artifact_dir=artifact_dir,
                 label="messages_search_by_remark_code_results_after_nudge",
             )
-            search_items = run_ocr_traced(search_shot, "messages_search_by_remark_code_results_after_nudge", source="messages_search")
+            search_items, search_ocr_plan = run_ocr_for_sidebar_search_results(
+                search_shot,
+                purpose="messages_search_by_remark_code_results_after_nudge",
+                source="messages_search",
+            )
             _sidecar_timing_finish(timing, "search_by_remark_code_recapture_results_after_nudge", recapture_started)
             event(
                 "ocr_search_candidates_after_nudge",
                 "completed",
                 screenshot_path=search_path,
                 ocr_count=len(search_items),
+                ocr_plan=search_ocr_plan,
                 capture_mode="wechat_window_visible_screen",
             )
+            global_safety_items = search_items
+            global_safety_ocr_performed = False
+            if str(search_ocr_plan.get("source") or "") == "sidebar_roi":
+                global_safety_items = run_ocr_traced(
+                    search_shot,
+                    "messages_search_by_remark_code_global_safety_after_nudge_full",
+                    source="messages_search_global_safety",
+                )
+                global_safety_ocr_performed = True
             surface = target_switch_surface_state(
                 search_shot,
-                search_items,
+                global_safety_items,
                 geometry=geometry,
                 screenshot_path=search_path,
                 target="",
@@ -13504,12 +15948,52 @@ def open_chat_by_remark_code_search(
                 event("search_surface_check_after_nudge", "failed", surface=surface)
                 return finish(False, str(surface.get("reason") or "search_surface_not_ok_after_nudge"), screenshot_path=search_path, surface=surface, nudge=nudge_result)
             event("search_surface_check_after_nudge", "completed", surface=surface)
-            contact_matches = search_result_contact_candidates_matching_remark_code(search_items, search_shot.size, clean_remark)
+            contact_matches = search_result_contact_candidates_matching_remark_code(
+                search_items,
+                search_shot.size,
+                clean_remark,
+                layout_snapshot=layout_snapshot_for_image(search_shot),
+            )
             sessions = parse_sessions_from_ocr(search_items, search_shot.size, screenshot=search_shot)
             session_matches = search_result_sessions_matching_remark_code(sessions, clean_remark)
             matches = contact_matches or session_matches
+            if (
+                not matches
+                and str(search_ocr_plan.get("source") or "")
+                == "sidebar_roi"
+            ):
+                search_items = list(global_safety_items)
+                search_ocr_plan = {
+                    "source": "full_fallback",
+                    "regions": ["full_frame"],
+                    "ocr_call_count": int(
+                        search_ocr_plan.get("ocr_call_count") or 0
+                    ) + int(global_safety_ocr_performed),
+                    "fallback_reason": "search_candidate_insufficient_after_nudge",
+                }
+                contact_matches = search_result_contact_candidates_matching_remark_code(
+                    search_items,
+                    search_shot.size,
+                    clean_remark,
+                    layout_snapshot=layout_snapshot_for_image(search_shot),
+                )
+                sessions = parse_sessions_from_ocr(
+                    search_items,
+                    search_shot.size,
+                    screenshot=search_shot,
+                )
+                session_matches = search_result_sessions_matching_remark_code(
+                    sessions,
+                    clean_remark,
+                )
+                matches = contact_matches or session_matches
     if not matches:
-        fallback_candidate = fallback_first_search_contact_candidate(search_items, search_shot.size, clean_remark)
+        fallback_candidate = fallback_first_search_contact_candidate(
+            search_items,
+            search_shot.size,
+            clean_remark,
+            layout_snapshot=layout_snapshot_for_image(search_shot),
+        )
         if fallback_candidate:
             matches = [fallback_candidate]
     match_targets = [
@@ -13596,7 +16080,18 @@ def open_chat_by_remark_code_search(
     if not c2_target_activation_confirmed(validation):
         return finish(False, "active_title_remark_code_not_confirmed", screenshot_path=search_path, selected_candidate=selected, validation=validation)
 
-    _LAST_RPA_ACTION_STATE["active_session_key"] = str(selected.get("session_key") or "")
+    selected_session_key = str(
+        selected.get("session_key") or expected_session_key or ""
+    )
+    remember_target_switch_validation(
+        hwnd=hwnd,
+        target=clean_remark,
+        exact=False,
+        session_key=selected_session_key,
+        validation=validation,
+        geometry=geometry,
+    )
+    _LAST_RPA_ACTION_STATE["active_session_key"] = selected_session_key
     _LAST_RPA_ACTION_STATE["active_target"] = clean_target or clean_remark
     return finish(
         True,
@@ -13615,6 +16110,8 @@ def open_chat(
     artifact_dir: str | None = None,
     session_key: str = "",
     semantic_target: str = "",
+    sidecar_run_id: str = "",
+    allow_merged_remark_search: bool = False,
 ) -> bool:
     timing: dict[str, Any] = {}
     ocr_trace_token = _ocr_trace_start()
@@ -13666,11 +16163,14 @@ def open_chat(
     _sidecar_timing_finish(timing, "open_chat_main_list", main_list_started)
     geometry_started = _sidecar_timing_start(timing, "open_chat_geometry")
     geometry = geometry_for_seed if isinstance(geometry_for_seed, dict) else get_window_geometry(hwnd)
-    session_click_x = session_click_x_for_geometry(geometry)
-    search_x, search_y = sidebar_search_input_focus_point_for_geometry(geometry)
-    search_target = sidebar_search_input_target_from_ocr(ocr_items, screenshot.size, geometry=geometry)
-    if search_target:
-        search_x, search_y = [int(value) for value in search_target["point"]]
+    session_click_x = 0
+    search_target = sidebar_search_input_target_from_ocr(
+        ocr_items,
+        screenshot.size,
+        geometry=geometry,
+        layout_snapshot=(layout_snapshot_metadata(hwnd).get("snapshot") or {}),
+    )
+    search_x, search_y = ([int(value) for value in search_target["point"]] if search_target else [0, 0])
     _sidecar_timing_finish(timing, "open_chat_geometry", geometry_started)
     surface_started = _sidecar_timing_start(timing, "open_chat_surface")
     surface = target_switch_surface_state(screenshot, ocr_items, geometry=geometry, target=target)
@@ -13690,6 +16190,7 @@ def open_chat(
         screenshot.size,
         target=active_identity_target,
         exact=False if clean_semantic_target else exact,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
     )
     active_matches = bool(active_evidence.get("matched"))
     _sidecar_timing_finish(timing, "open_chat_active_match", active_match_started)
@@ -13751,6 +16252,54 @@ def open_chat(
         if semantic_match.get("ambiguous"):
             return finish(False, "semantic_candidate_ambiguous")
         if semantic_candidate is None:
+            if (
+                clean_semantic_target
+                and env_flag(
+                    "CHEJIN_C2_LOCATE_FRAME_REUSE_ENABLED",
+                    default=True,
+                )
+                and (
+                    allow_merged_remark_search
+                    or target_search_fallback_enabled()
+                )
+            ):
+                merged_search = open_chat_by_remark_code_search(
+                    hwnd,
+                    target=target,
+                    remark_code=clean_semantic_target,
+                    artifact_dir=artifact_dir,
+                    sidecar_run_id=sidecar_run_id,
+                    expected_session_key=clean_session_key,
+                    baseline_screenshot=screenshot,
+                    baseline_ocr_items=ocr_items,
+                    baseline_geometry=geometry,
+                )
+                nested_timing = (
+                    dict(merged_search.get("timing") or {})
+                    if isinstance(merged_search.get("timing"), dict)
+                    else {}
+                )
+                timing["open_chat_merged_remark_search_attempted"] = True
+                timing["open_chat_merged_remark_search_baseline_reused"] = bool(
+                    nested_timing.get(
+                        "search_by_remark_code_baseline_reused"
+                    )
+                )
+                timing["open_chat_merged_remark_search_reason"] = str(
+                    merged_search.get("reason") or ""
+                )
+                timing["open_chat_merged_remark_search"] = nested_timing
+                return finish(
+                    bool(merged_search.get("ok")),
+                    (
+                        "merged_remark_search_confirmed"
+                        if merged_search.get("ok")
+                        else str(
+                            merged_search.get("reason")
+                            or "merged_remark_search_failed"
+                        )
+                    ),
+                )
             return finish(False, "semantic_private_candidate_not_found")
         activation_started = _sidecar_timing_start(timing, "open_chat_activate_semantic_session")
         opened = activate_session_candidate(
@@ -13847,6 +16396,8 @@ def open_chat(
 
     # Search is the highest-risk cross-chat path. Do it at most once per open,
     # then click a visible OCR result instead of blindly pressing Enter/Down.
+    if search_target is None:
+        return finish(False, "sidebar_search_target_unresolved")
     search_clear_started = _sidecar_timing_start(timing, "open_chat_search_clear")
     clear_result = clear_sidebar_search_box_without_select_all(
         hwnd,
@@ -13896,7 +16447,13 @@ def open_chat(
     if not search_items:
         return finish(False, "search_no_ocr_items")
     search_active_started = _sidecar_timing_start(timing, "open_chat_search_active_match")
-    search_active_matches = active_chat_matches(search_items, search_shot.size, target=target, exact=exact)
+    search_active_matches = active_chat_matches(
+        search_items,
+        search_shot.size,
+        target=target,
+        exact=exact,
+        layout_snapshot=layout_snapshot_for_image(search_shot),
+    )
     _sidecar_timing_finish(timing, "open_chat_search_active_match", search_active_started)
     if search_active_matches:
         dismiss_started = _sidecar_timing_start(timing, "open_chat_search_active_match_dismiss")
@@ -14066,7 +16623,15 @@ def validate_active_send_target(
     timing["validate_active_send_target_screenshot_height"] = int(getattr(screenshot, "size", (0, 0))[1] or 0)
     if supplied_frame:
         ocr_items = list(ocr_items or [])
-        ocr_source = "supplied_full_frame"
+        ocr_source = (
+            "supplied_roi"
+            if any(
+                str(item.get("ocr_region_name") or "").strip()
+                for item in ocr_items
+                if isinstance(item, dict)
+            )
+            else "supplied_full_frame"
+        )
         roi_blank_render = None
     else:
         ocr_started = _sidecar_timing_start(timing, "validate_active_send_target_ocr")
@@ -14166,6 +16731,7 @@ def validate_active_send_target(
         ocr_items,
         getattr(screenshot, "size", (0, 0)),
         target=target,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
     )
     _sidecar_timing_finish(timing, "validate_active_send_target_service_container", service_container_started)
     timing["validate_active_send_target_service_container_detected"] = bool(service_container.get("detected"))
@@ -14194,14 +16760,31 @@ def validate_active_send_target(
             screenshot_path=path,
         )
     active_match_started = _sidecar_timing_start(timing, "validate_active_send_target_active_match")
-    title_evidence = active_chat_title_evidence(ocr_items, screenshot.size, target=target, exact=exact)
+    title_evidence = active_chat_title_evidence(
+        ocr_items,
+        screenshot.size,
+        target=target,
+        exact=exact,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
+    )
     active_match = bool(title_evidence.get("matched"))
     _sidecar_timing_finish(timing, "validate_active_send_target_active_match", active_match_started)
     if supplied_frame and not active_match:
         # Reuse the business screenshot, not its potentially incomplete
         # full-frame OCR result. A small right-panel ROI preserves the strict
         # title guard without paying for another window capture.
-        title_roi_bounds = active_send_target_roi_bounds(getattr(screenshot, "size", (0, 0)))
+        title_roi_bounds = active_send_target_roi_bounds(
+            getattr(screenshot, "size", (0, 0)),
+            layout_snapshot=layout_snapshot_for_image(screenshot),
+        )
+        if not title_roi_bounds:
+            return finish({
+                "ok": False,
+                "online": True,
+                "state": "send_layout_unresolved",
+                "reason": "WECHAT_UI_LAYOUT_UNRESOLVED",
+                "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            })
         timing["validate_active_send_target_supplied_frame_title_roi_bounds"] = list(title_roi_bounds)
         title_roi_started = _sidecar_timing_start(
             timing,
@@ -14224,6 +16807,7 @@ def validate_active_send_target(
             screenshot.size,
             target=target,
             exact=exact,
+            layout_snapshot=layout_snapshot_for_image(screenshot),
         )
         active_match = bool(title_evidence.get("matched"))
         timing["validate_active_send_target_supplied_frame_title_roi_match"] = bool(active_match)
@@ -14254,6 +16838,7 @@ def validate_active_send_target(
             image_size=screenshot.size,
             geometry=geometry,
             screenshot_path=path,
+            screenshot=screenshot,
         )
         _sidecar_timing_finish(timing, "validate_active_send_target_blind_guard", blind_guard_started)
         timing["validate_active_send_target_blind_guard_ok"] = bool(blind_guard.get("ok"))
@@ -14493,110 +17078,267 @@ def _send_ocr_text_correspondence(
     return result
 
 
-SEND_CONTEXT_ROW_KINDS = {
-    "text_bubble",
-    "voice_transcript",
-    "image_bubble",
-    "system_message",
-}
+def basic_chat_layout_evidence(screenshot: Any) -> dict[str, Any]:
+    """Return the three mandatory chat regions or one explicit layout error."""
 
-
-def _send_context_anchor_value(value: Any) -> str:
-    if value in (None, "", [], {}):
-        return ""
-    if isinstance(value, (dict, list)):
-        return hashlib.sha256(
-            json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-                "utf-8"
+    snapshot = layout_snapshot_for_image(screenshot)
+    if not isinstance(snapshot, dict) or not bool(snapshot.get("valid")):
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": "layout_snapshot_missing_or_invalid",
+            "layout_snapshot": dict(snapshot or {}),
+        }
+    regions: dict[str, list[int]] = {}
+    try:
+        for name in (
+            "chat_header_bounds",
+            "message_viewport_bounds",
+            "input_bounds",
+        ):
+            regions[name] = list(
+                win32_ocr_layout.required_region(snapshot, name)
             )
-        ).hexdigest()[:24]
-    return str(value).strip()
-
-
-def send_context_entry_from_observation(observation: dict[str, Any]) -> dict[str, str]:
-    row_kind = str(observation.get("row_kind") or "").strip().lower()
+    except win32_ocr_layout.LayoutSnapshotError as exc:
+        return {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": str(exc) or "required_chat_region_missing",
+            "layout_snapshot_id": str(
+                snapshot.get("layout_snapshot_id") or ""
+            ),
+            "layout_snapshot": dict(snapshot),
+        }
     return {
-        "row_kind": row_kind,
-        "sender_role": str(observation.get("sender_role") or "").strip().lower(),
-        "content_normalized": _normalized_send_ocr_correspondence_text(
-            observation.get("content_clean")
-        ),
-        "voice_anchor": _send_context_anchor_value(
-            observation.get("parent_voice_anchor_key")
-            or observation.get("voice_anchor_key")
-        ),
-        "image_anchor": _send_context_anchor_value(
-            observation.get("image_physical_anchor")
-        ),
+        "ok": True,
+        "layout_snapshot_id": str(snapshot.get("layout_snapshot_id") or ""),
+        **regions,
     }
+
+
+# Public compatibility names are aliases to the one shared business
+# implementation, not local wrappers with a second rule body.
+normalized_message_viewport_sequence = _shared_message_viewport_sequence
+normalized_business_message_sequence = _shared_business_message_sequence
+
+
+def build_message_viewport_change_evidence(
+    observations: list[dict[str, Any]] | None,
+    *,
+    screenshot: Any | None = None,
+    layout_evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    layout = (
+        dict(layout_evidence)
+        if isinstance(layout_evidence, dict)
+        else basic_chat_layout_evidence(screenshot)
+    )
+    if layout.get("ok") is not True:
+        return {
+            **layout,
+            "schema_version": MESSAGE_VIEWPORT_DIGEST_SCHEMA_VERSION,
+            "sequence": [],
+            "message_viewport_change_digest": "",
+        }
+    sequence = normalized_message_viewport_sequence(
+        observations,
+        message_viewport_bounds=layout.get("message_viewport_bounds"),
+    )
+    serialized = json.dumps(
+        sequence,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return {
+        "ok": True,
+        "schema_version": MESSAGE_VIEWPORT_DIGEST_SCHEMA_VERSION,
+        "layout_snapshot_id": str(layout.get("layout_snapshot_id") or ""),
+        "message_viewport_bounds": list(
+            layout.get("message_viewport_bounds") or []
+        ),
+        "sequence": sequence,
+        "message_count": len(sequence),
+        "message_viewport_change_digest": hashlib.sha256(
+            serialized.encode("utf-8")
+        ).hexdigest(),
+        "raw_rgb_hash_used": False,
+    }
+
+
+def build_image_frame_action_bindings(
+    observations: list[dict[str, Any]] | None,
+    *,
+    frame_id: str,
+    business_evidence: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Issue Worker action policies without creating image identity.
+
+    The prepare observation id and geometry are audit evidence only. Worker
+    authorizes one business occurrence; execute locates that occurrence in
+    its latest frame, and only the actual clipboard receipt may later receive
+    the reserved durable identity.
+    """
+
+    evidence = (
+        dict(business_evidence)
+        if isinstance(business_evidence, dict)
+        else {}
+    )
+    clean_frame_id = str(frame_id or "").strip()
+    viewport_digest = str(
+        evidence.get("message_viewport_change_digest") or ""
+    ).strip()
+    ordered = [
+        dict(item)
+        for item in (evidence.get("sequence") or [])
+        if isinstance(item, dict)
+    ]
+    ordered_observations = _shared_ordered_message_viewport_observations(
+        observations
+    )
+    order_by_observation_id = {
+        str(item.get("observation_id") or "").strip(): screen_order
+        for screen_order, item in enumerate(ordered_observations)
+        if str(item.get("observation_id") or "").strip()
+    }
+    candidates = [
+        item
+        for item in (observations or [])
+        if isinstance(item, dict)
+        and str(item.get("row_kind") or "").strip().lower()
+        == "image_bubble"
+        and str(item.get("sender_role") or "").strip().lower()
+        in {"customer", "self"}
+        and isinstance(item.get("image_physical_anchor"), dict)
+    ]
+    if (
+        not clean_frame_id
+        or not viewport_digest
+        or not ordered
+        or len(ordered) != len(ordered_observations)
+    ):
+        return {}
+    candidate_count = len(candidates)
+    bindings: dict[str, dict[str, Any]] = {}
+    for observation in candidates:
+        observation_id = str(
+            observation.get("observation_id") or ""
+        ).strip()
+        if not observation_id:
+            continue
+        selected_business_screen_order = order_by_observation_id.get(
+            observation_id
+        )
+        if selected_business_screen_order is None:
+            continue
+        local_target_material = {
+            "selected_business_screen_order": (
+                selected_business_screen_order
+            ),
+            "selected_business_fact": ordered[
+                selected_business_screen_order
+            ],
+            "preceding_business_fact": (
+                ordered[selected_business_screen_order - 1]
+                if selected_business_screen_order > 0
+                else None
+            ),
+            "following_business_fact": (
+                ordered[selected_business_screen_order + 1]
+                if selected_business_screen_order + 1 < len(ordered)
+                else None
+            ),
+        }
+        target_fingerprint = hashlib.sha256(
+            json.dumps(
+                local_target_material,
+                ensure_ascii=True,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        token = hashlib.sha256(
+            os.urandom(32)
+            + clean_frame_id.encode("utf-8")
+            + observation_id.encode("utf-8")
+            + target_fingerprint.encode("ascii")
+        ).hexdigest()
+        bindings[observation_id] = {
+            "schema_version": 1,
+            "status": "prepared",
+            "selection_policy": (
+                "worker_approved_current_business_occurrence"
+            ),
+            "selected_action_token": token,
+            "pre_frame_id": clean_frame_id,
+            "selected_pre_observation_id": observation_id,
+            "selected_target_fingerprint": target_fingerprint,
+            "candidate_group_count": candidate_count,
+            "ordered_frame_observations": ordered,
+            "message_viewport_change_digest": viewport_digest,
+            "selected_business_screen_order": (
+                selected_business_screen_order
+            ),
+            "physical_identity_inherited_from_prepare": False,
+            "sender_role": str(
+                observation.get("sender_role") or ""
+            ).strip().lower(),
+            "message_type": "image",
+        }
+    return bindings
 
 
 def build_send_context_guard(
     observations: list[dict[str, Any]] | None,
     *,
-    message_region_sha256: str = "",
-    message_region_bounds: list[int] | None = None,
+    screenshot: Any | None = None,
+    layout_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    sequence = [
-        send_context_entry_from_observation(observation)
-        for observation in (observations or [])
-        if isinstance(observation, dict)
-        and str(observation.get("row_kind") or "").strip().lower()
-        in SEND_CONTEXT_ROW_KINDS
-    ]
+    layout = (
+        dict(layout_evidence)
+        if isinstance(layout_evidence, dict)
+        else basic_chat_layout_evidence(screenshot)
+    )
+    if layout.get("ok") is not True:
+        return {
+            **layout,
+            "schema_version": SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION,
+            "sequence": [],
+            "message_count": 0,
+            "message_viewport_change_digest": "",
+            "sequence_sha256": "",
+            "bottom": None,
+            "raw_rgb_hash_used": False,
+            "tail_complete": False,
+        }
+    sequence = normalized_business_message_sequence(
+        observations,
+        message_viewport_bounds=layout.get("message_viewport_bounds"),
+    )
     serialized = json.dumps(
         sequence,
-        ensure_ascii=False,
+        ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),
     )
-    payload = {
-        "schema_version": 1,
-        "sequence": sequence,
-        "sequence_sha256": hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
-        "message_count": len(sequence),
-        "bottom": dict(sequence[-1]) if sequence else None,
-    }
-    clean_region_sha256 = str(message_region_sha256 or "").strip().lower()
-    if re.fullmatch(r"[0-9a-f]{64}", clean_region_sha256):
-        payload["message_region_sha256"] = clean_region_sha256
-        payload["message_region_bounds"] = list(message_region_bounds or [])
-    return payload
-
-
-def send_context_message_region_fingerprint(screenshot: Any) -> dict[str, Any]:
-    """Hash only the active chat message viewport, excluding sidebar and input.
-
-    Sidebar unread counters are unrelated to the active conversation and must
-    not invalidate a safe send.  The crop deliberately excludes the title,
-    scrollbar edge, toolbar and input surface; a changed viewport still falls
-    back to the existing strict observation-sequence comparison.
-    """
-
-    try:
-        image = screenshot.convert("RGB")
-        width = int(getattr(image, "width", 0) or 0)
-        height = int(getattr(image, "height", 0) or 0)
-    except Exception:
-        return {}
-    if width <= 0 or height <= 0:
-        return {}
-    input_top = input_text_region_bounds({"width": width, "height": height})[1]
-    left = min(width - 1, session_split_x(width) + 12)
-    top = min(height - 1, chat_header_cutoff_y(height) + 2)
-    right = max(left + 1, width - 18)
-    bottom = max(top + 1, min(height, input_top - 6))
-    if right <= left or bottom <= top:
-        return {}
-    crop = image.crop((left, top, right, bottom))
-    digest = hashlib.sha256()
-    digest.update(f"{crop.width}x{crop.height}:rgb:".encode("ascii"))
-    digest.update(crop.tobytes())
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     return {
-        "sha256": digest.hexdigest(),
-        "bounds": [left, top, right, bottom],
+        "ok": True,
+        "schema_version": SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION,
+        "layout_snapshot_id": str(layout.get("layout_snapshot_id") or ""),
+        "message_viewport_bounds": list(
+            layout.get("message_viewport_bounds") or []
+        ),
+        "sequence": sequence,
+        "message_count": len(sequence),
+        "message_viewport_change_digest": digest,
+        "sequence_sha256": digest,
+        "bottom": dict(sequence[-1]) if sequence else None,
+        "raw_rgb_hash_used": False,
+        # messages_payload replaces this with the actual capture-mode value.
+        "tail_complete": True,
     }
-
 
 def parse_expected_send_context_guard(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
@@ -14614,51 +17356,119 @@ def parse_expected_send_context_guard(value: Any) -> dict[str, Any]:
 def validate_send_context_guard(
     expected: dict[str, Any] | None,
     current: dict[str, Any] | None,
+    *,
+    current_observations: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
+    """Delegate S0/S1/S2 continuity to the sole Worker comparator.
+
+    This Sidecar adapter validates that both guards carry a projected
+    sequence, but it deliberately owns no cross-frame comparison algorithm.
+    Missing Worker code/evidence fails closed instead of falling back to a
+    local equality shortcut.
+    """
+
     expected_payload = expected if isinstance(expected, dict) else {}
     current_payload = current if isinstance(current, dict) else {}
     expected_sequence = expected_payload.get("sequence")
     current_sequence = current_payload.get("sequence")
-    if int(expected_payload.get("schema_version") or 0) != 1 or not isinstance(
-        expected_sequence, list
+    continuity_contract = (
+        expected_payload.get("worker_continuity_contract")
+        if isinstance(
+            expected_payload.get("worker_continuity_contract"), dict
+        )
+        else {}
+    )
+    if (
+        int(expected_payload.get("schema_version") or 0)
+        != SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION
+        or not isinstance(expected_sequence, list)
+        or int(continuity_contract.get("schema_version") or 0) != 1
+        or str(continuity_contract.get("comparator") or "").strip()
+        != "compare_business_viewport_continuity"
     ):
         return {
             "ok": False,
             "reason": "expected_context_guard_missing_or_invalid",
             "error_code": "C3_SEND_CONTEXT_GUARD_REQUIRED",
         }
-    if int(current_payload.get("schema_version") or 0) != 1 or not isinstance(
-        current_sequence, list
+    if (
+        int(current_payload.get("schema_version") or 0)
+        != SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION
+        or not isinstance(current_sequence, list)
+        or not isinstance(current_observations, list)
     ):
         return {
             "ok": False,
             "reason": "current_context_guard_invalid",
             "error_code": "C3_SEND_CONTEXT_GUARD_INVALID",
         }
-    expected_region_sha256 = str(
-        expected_payload.get("message_region_sha256") or ""
-    ).strip().lower()
-    current_region_sha256 = str(
-        current_payload.get("message_region_sha256") or ""
-    ).strip().lower()
-    if (
-        re.fullmatch(r"[0-9a-f]{64}", expected_region_sha256)
-        and re.fullmatch(r"[0-9a-f]{64}", current_region_sha256)
-        and expected_region_sha256 == current_region_sha256
-    ):
-        return {
-            "ok": True,
-            "reason": "message_region_unchanged",
-            "message_count": len(current_sequence),
-            "sequence_sha256": current_payload.get("sequence_sha256"),
-            "message_region_sha256": current_region_sha256,
-            "bottom": current_payload.get("bottom"),
-        }
-    if expected_sequence != current_sequence:
+    try:
+        from chejin_worker_client.message_viewport_projection import (
+            boundary_tokens_for_observations as worker_boundary_tokens,
+            compare_business_viewport_continuity as worker_compare,
+        )
+    except Exception as exc:
         return {
             "ok": False,
-            "reason": "message_sequence_changed",
+            "reason": "worker_continuity_comparator_unavailable",
+            "error_code": "C3_SEND_CONTEXT_GUARD_INVALID",
+            "worker_import_error_type": type(exc).__name__,
+        }
+    serialized_old_tokens = continuity_contract.get(
+        "old_boundary_tokens"
+    )
+    if not isinstance(serialized_old_tokens, dict):
+        return {
+            "ok": False,
+            "reason": "worker_continuity_boundary_evidence_invalid",
+            "error_code": "C3_SEND_CONTEXT_GUARD_INVALID",
+        }
+    old_tokens: dict[int, set[str]] = {}
+    for raw_index, raw_tokens in serialized_old_tokens.items():
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "reason": "worker_continuity_boundary_evidence_invalid",
+                "error_code": "C3_SEND_CONTEXT_GUARD_INVALID",
+            }
+        if str(index) != str(raw_index) or not isinstance(raw_tokens, list):
+            return {
+                "ok": False,
+                "reason": "worker_continuity_boundary_evidence_invalid",
+                "error_code": "C3_SEND_CONTEXT_GUARD_INVALID",
+            }
+        old_tokens[index] = {
+            str(token or "").strip()
+            for token in raw_tokens
+            if str(token or "").strip()
+        }
+    decision = worker_compare(
+        expected_sequence,
+        current_sequence,
+        old_boundary_tokens=old_tokens,
+        new_boundary_tokens=worker_boundary_tokens(
+            current_observations,
+            committed_only=False,
+        ),
+        old_top_boundary_complete=bool(
+            continuity_contract.get("old_top_boundary_complete")
+        ),
+        new_top_boundary_complete=bool(
+            continuity_contract.get("old_top_boundary_complete")
+            and not current_sequence
+        ),
+    )
+    relation = str(decision.get("relation") or "")
+    if relation != "business_sequence_equal":
+        return {
+            "ok": False,
+            "reason": "message_sequence_changed_or_unresolved",
             "error_code": "C3_CONTEXT_CHANGED_BEFORE_SEND",
+            "continuity_relation": relation,
+            "continuity_reason": str(decision.get("reason") or ""),
+            "worker_continuity_decision": decision,
             "expected_message_count": len(expected_sequence),
             "current_message_count": len(current_sequence),
             "expected_bottom": expected_payload.get("bottom"),
@@ -14672,6 +17482,8 @@ def validate_send_context_guard(
         "message_count": len(current_sequence),
         "sequence_sha256": current_payload.get("sequence_sha256"),
         "bottom": current_payload.get("bottom"),
+        "continuity_relation": relation,
+        "worker_continuity_decision": decision,
     }
 
 
@@ -14927,6 +17739,9 @@ def capture_send_fact_snapshot(
     artifact_dir: str | None,
     label: str,
     recover_expected_self_text: bool = False,
+    expected_context_guard: dict[str, Any] | None = None,
+    receipt_baseline_message_sequence: list[dict[str, Any]] | None = None,
+    receipt_text: str = "",
 ) -> dict[str, Any]:
     screenshot, path = capture_wechat(hwnd, artifact_dir=artifact_dir, label=label)
     return build_send_fact_snapshot_from_frame(
@@ -14939,6 +17754,9 @@ def capture_send_fact_snapshot(
         screenshot=screenshot,
         screenshot_path=path,
         recover_expected_self_text=recover_expected_self_text,
+        expected_context_guard=expected_context_guard,
+        receipt_baseline_message_sequence=receipt_baseline_message_sequence,
+        receipt_text=receipt_text,
     )
 
 
@@ -14954,14 +17772,40 @@ def build_send_fact_snapshot_from_frame(
     screenshot_path: str | None = None,
     ocr_items: list[dict[str, Any]] | None = None,
     recover_expected_self_text: bool = False,
+    expected_context_guard: dict[str, Any] | None = None,
+    receipt_baseline_message_sequence: list[dict[str, Any]] | None = None,
+    receipt_text: str = "",
 ) -> dict[str, Any]:
     supplied_ocr_items = ocr_items is not None
+    ocr_plan: dict[str, Any] = {
+        "source": "supplied",
+        "regions": ["caller_supplied"],
+        "ocr_call_count": 0,
+        "fallback_reason": "",
+    }
     if ocr_items is None:
-        ocr_items = run_ocr_traced(
-            screenshot,
-            f"{label}_full_ocr",
-            source="build_send_fact_snapshot_from_frame",
-        )
+        if env_flag(
+            "CHEJIN_C3_SEND_FRAME_LOCAL_REUSE_ENABLED",
+            default=True,
+        ):
+            ocr_items, ocr_plan = run_ocr_for_chat_fact_frame(
+                screenshot,
+                purpose=f"{label}_chat_fact",
+                source="build_send_fact_snapshot_from_frame",
+                enabled=True,
+            )
+        else:
+            ocr_items = run_ocr_traced(
+                screenshot,
+                f"{label}_full_ocr",
+                source="build_send_fact_snapshot_from_frame",
+            )
+            ocr_plan = {
+                "source": "full",
+                "regions": ["full_frame"],
+                "ocr_call_count": 1,
+                "fallback_reason": "formal_reuse_disabled",
+            }
     geometry = get_window_geometry(hwnd)
     validation = validate_active_send_target(
         hwnd,
@@ -14975,6 +17819,37 @@ def build_send_fact_snapshot_from_frame(
     snapshot_target_ok = bool(
         validation.get("ok") and active_send_guard_is_strong(validation)
     )
+    if (
+        not supplied_ocr_items
+        and str(ocr_plan.get("source") or "") == "chat_fact_roi"
+        and not snapshot_target_ok
+    ):
+        # Insufficient ROI evidence falls back on the same immutable pixels.
+        # A second physical capture here would mix timepoints and is forbidden.
+        ocr_items = run_ocr_traced(
+            screenshot,
+            f"{label}_chat_fact_fallback_full",
+            source="build_send_fact_snapshot_from_frame",
+        )
+        ocr_plan = {
+            "source": "full_fallback",
+            "regions": ["full_frame"],
+            "ocr_call_count": int(ocr_plan.get("ocr_call_count") or 0) + 1,
+            "fallback_reason": "target_confirmation_insufficient",
+        }
+        validation = validate_active_send_target(
+            hwnd,
+            target,
+            exact=exact,
+            artifact_dir=artifact_dir,
+            screenshot=screenshot,
+            ocr_items=ocr_items,
+            screenshot_path=screenshot_path,
+        )
+        snapshot_target_ok = bool(
+            validation.get("ok")
+            and active_send_guard_is_strong(validation)
+        )
     messages = parse_current_chat_frame_messages(
         ocr_items,
         screenshot.size,
@@ -15021,7 +17896,7 @@ def build_send_fact_snapshot_from_frame(
             message.get("recovered_from_structural_observation_id") or ""
         ).strip()
     }
-    message_region_fingerprint = send_context_message_region_fingerprint(screenshot)
+    layout_evidence = basic_chat_layout_evidence(screenshot)
     input_region = input_text_region_state(screenshot, ocr_items, geometry=geometry)
     message_sequence = [
         {
@@ -15060,15 +17935,20 @@ def build_send_fact_snapshot_from_frame(
     frame_observation.update(
         {
             "schema_version": 1,
-            "ocr_regions": ["full_frame"],
+            "ocr_regions": list(ocr_plan.get("regions") or []),
             "ocr_engine": "rapidocr",
-            "ocr_parameters": {"mode": "default"},
+            "ocr_parameters": {
+                "mode": "default",
+                "source": str(ocr_plan.get("source") or ""),
+            },
             "ocr_cache_key": (
-                f"{frame_observation['frame_id']}:full_frame:rapidocr:default"
+                f"{frame_observation['frame_id']}:"
+                f"{'+'.join(ocr_plan.get('regions') or ['unknown'])}:"
+                "rapidocr:default"
             ),
         }
     )
-    return {
+    snapshot = {
         "ok": snapshot_target_ok,
         "screenshot_path": screenshot_path,
         "validation": validation,
@@ -15079,12 +17959,8 @@ def build_send_fact_snapshot_from_frame(
         "observations": observations,
         "send_context_guard": build_send_context_guard(
             observations,
-            message_region_sha256=str(
-                message_region_fingerprint.get("sha256") or ""
-            ),
-            message_region_bounds=list(
-                message_region_fingerprint.get("bounds") or []
-            ),
+            screenshot=screenshot,
+            layout_evidence=layout_evidence,
         ),
         "message_sequence": message_sequence,
         "matching_self_messages": [
@@ -15100,6 +17976,7 @@ def build_send_fact_snapshot_from_frame(
             )["accepted"]
         ],
         "frame_observation": frame_observation,
+        "ocr_plan": ocr_plan,
         "frame_local_reuse": {
             "fast_path_attempted": env_flag(
                 "CHEJIN_C3_SEND_FRAME_LOCAL_REUSE_ENABLED", default=True
@@ -15116,10 +17993,109 @@ def build_send_fact_snapshot_from_frame(
                 else "frame_main_ocr_created_for_this_snapshot"
             ),
             "frame_digest_equal": True,
-            "ocr_call_count": 0 if supplied_ocr_items else 1,
+            "ocr_call_count": int(ocr_plan.get("ocr_call_count") or 0),
             "ocr_total_duration_ms": None,
         },
     }
+    same_frame_fallback_reason = ""
+    if (
+        not supplied_ocr_items
+        and str(ocr_plan.get("source") or "") == "chat_fact_roi"
+    ):
+        if isinstance(expected_context_guard, dict):
+            context_check = validate_send_context_guard(
+                expected_context_guard,
+                snapshot.get("send_context_guard"),
+                current_observations=(
+                    snapshot.get("observations")
+                    if isinstance(snapshot.get("observations"), list)
+                    else None
+                ),
+            )
+            if context_check.get("ok") is not True:
+                same_frame_fallback_reason = (
+                    "message_context_evidence_insufficient"
+                )
+        if (
+            not same_frame_fallback_reason
+            and receipt_baseline_message_sequence is not None
+        ):
+            input_blank = not bool(
+                (snapshot.get("input_region") or {}).get("has_visible_text")
+            )
+            receipt_message = find_new_matching_self_message(
+                list(receipt_baseline_message_sequence),
+                list(snapshot.get("message_sequence") or []),
+                receipt_text,
+            )
+            if not input_blank or receipt_message is None:
+                same_frame_fallback_reason = (
+                    "send_receipt_evidence_insufficient"
+                )
+    if same_frame_fallback_reason:
+        # Retry OCR, not the UI: this is the exact same in-memory S0/S1/S2
+        # screenshot.  The full-frame pass may recover evidence hidden by an
+        # ROI miss, but the existing context/receipt decisions remain the
+        # only authority to continue or stop the send transaction.
+        full_ocr_items = run_ocr_traced(
+            screenshot,
+            f"{label}_chat_fact_fallback_full",
+            source="build_send_fact_snapshot_from_frame",
+        )
+        full_snapshot = build_send_fact_snapshot_from_frame(
+            hwnd,
+            target=target,
+            text=text,
+            exact=exact,
+            artifact_dir=artifact_dir,
+            label=label,
+            screenshot=screenshot,
+            screenshot_path=screenshot_path,
+            ocr_items=full_ocr_items,
+            recover_expected_self_text=recover_expected_self_text,
+            expected_context_guard=expected_context_guard,
+            receipt_baseline_message_sequence=receipt_baseline_message_sequence,
+            receipt_text=receipt_text,
+        )
+        full_ocr_plan = {
+            "source": "full_fallback",
+            "regions": ["full_frame"],
+            "ocr_call_count": int(ocr_plan.get("ocr_call_count") or 0) + 1,
+            "fallback_reason": same_frame_fallback_reason,
+        }
+        full_snapshot["ocr_plan"] = full_ocr_plan
+        full_frame_observation = (
+            full_snapshot.get("frame_observation")
+            if isinstance(full_snapshot.get("frame_observation"), dict)
+            else {}
+        )
+        if full_frame_observation:
+            full_frame_observation["ocr_regions"] = ["full_frame"]
+            full_frame_observation["ocr_parameters"] = {
+                "mode": "default",
+                "source": "full_fallback",
+            }
+            full_frame_observation["ocr_cache_key"] = (
+                f"{full_frame_observation.get('frame_id') or ''}:"
+                "full_frame:rapidocr:default"
+            )
+        full_frame_reuse = (
+            full_snapshot.get("frame_local_reuse")
+            if isinstance(full_snapshot.get("frame_local_reuse"), dict)
+            else {}
+        )
+        full_frame_reuse.update(
+            {
+                "fast_path_attempted": True,
+                "fast_path_used": False,
+                "fallback_reason": same_frame_fallback_reason,
+                "frame_digest_equal": True,
+                "ocr_call_count": int(full_ocr_plan["ocr_call_count"]),
+            }
+        )
+        full_snapshot["frame_local_reuse"] = full_frame_reuse
+        return full_snapshot
+    return snapshot
 
 
 def find_new_matching_self_message(
@@ -15235,6 +18211,10 @@ def confirm_reply_sent(
                     artifact_dir=artifact_dir,
                     label=f"send_result_confirm_{attempt}",
                     recover_expected_self_text=True,
+                    receipt_baseline_message_sequence=list(
+                        baseline_message_sequence or []
+                    ),
+                    receipt_text=text,
                 )
         except Exception as exc:
             attempts.append({"attempt": attempt, "ok": False, "error": repr(exc)})
@@ -15284,16 +18264,6 @@ def get_window_geometry(hwnd: int) -> dict[str, int]:
     return win32_ocr_window_metrics.get_window_geometry(hwnd, win32gui_module=win32gui)
 
 
-def screen_point_to_client(hwnd: int, screen_x: int, screen_y: int) -> tuple[int, int]:
-    if win32gui is None or not hasattr(win32gui, "ScreenToClient"):
-        raise RuntimeError("win32_screen_to_client_unavailable")
-    client_x, client_y = win32gui.ScreenToClient(
-        int(hwnd),
-        (int(screen_x), int(screen_y)),
-    )
-    return int(client_x), int(client_y)
-
-
 def get_window_client_geometry(hwnd: int) -> dict[str, int]:
     return win32_ocr_window_metrics.get_window_client_geometry(hwnd, win32gui_module=win32gui)
 
@@ -15311,122 +18281,20 @@ def validate_send_geometry(geometry: dict[str, Any]) -> dict[str, Any]:
     return win32_ocr_geometry.validate_send_geometry(geometry)
 
 
-def calculate_send_points(geometry: dict[str, Any]) -> dict[str, Any]:
-    return win32_ocr_geometry.calculate_send_points(geometry)
-
-
-def _spread_points_in_rect(
-    left: int,
-    top: int,
-    right: int,
-    bottom: int,
-    *,
-    min_points: int = 10,
-) -> list[tuple[int, int]]:
-    return win32_ocr_geometry._spread_points_in_rect(left, top, right, bottom, min_points=min_points)
-
-
-def input_click_candidate_points(geometry: dict[str, Any], *, min_points: int = 10) -> list[tuple[int, int]]:
-    return win32_ocr_geometry.input_click_candidate_points(geometry, min_points=min_points)
-
-
-def send_click_candidate_points(geometry: dict[str, Any], *, min_points: int = 10) -> list[tuple[int, int]]:
-    return win32_ocr_geometry.send_click_candidate_points(geometry, min_points=min_points)
-
-
 def rpa_click_surface_jitter_enabled() -> bool:
     return env_flag("WECHAT_WIN32_OCR_CLICK_SURFACE_JITTER_ENABLED", default=True)
 
 
 def jitter_client_click_surface_point(hwnd: int, x: int, y: int) -> tuple[int, int, dict[str, Any]]:
-    """Apply a final low-risk spread so fixed caller coordinates do not leak through."""
+    """Apply tiny generic jitter; target bounds are enforced by the caller."""
     original_x = int(x)
     original_y = int(y)
     if not rpa_click_surface_jitter_enabled():
         return original_x, original_y, {"enabled": False, "original": [original_x, original_y], "final": [original_x, original_y]}
-    role = "generic"
-    jitter_x = 3
-    jitter_y = 2
-    min_x = 0
-    min_y = 0
-    max_x = max(0, original_x + jitter_x)
-    max_y = max(0, original_y + jitter_y)
-    try:
-        geometry = get_window_geometry(hwnd)
-        width = int(geometry.get("width") or 0)
-        height = int(geometry.get("height") or 0)
-        if width > 0 and height > 0:
-            split_x = session_split_x(width)
-            max_x = max(0, width - 1)
-            max_y = max(0, height - 1)
-            if original_x > split_x + 40 and original_y > int(height * 0.70):
-                role = "input_area"
-                jitter_x = bounded_int(
-                    os.getenv("WECHAT_WIN32_OCR_CLICK_SURFACE_INPUT_JITTER_X"),
-                    default=12,
-                    minimum=0,
-                    maximum=36,
-                )
-                jitter_y = bounded_int(
-                    os.getenv("WECHAT_WIN32_OCR_CLICK_SURFACE_INPUT_JITTER_Y"),
-                    default=7,
-                    minimum=0,
-                    maximum=20,
-                )
-                min_x = max(split_x + 35, int(width * 0.48))
-                max_x = min(width - 78, max(min_x, original_x + max(jitter_x, 1)))
-                min_y = max(int(height * 0.73), height - 228)
-                max_y = min(height - 82, max(min_y, original_y + max(jitter_y, 1)))
-            elif original_x < split_x and original_y > 86:
-                role = "session_or_sidebar"
-                jitter_x = bounded_int(
-                    os.getenv("WECHAT_WIN32_OCR_CLICK_SURFACE_SESSION_JITTER_X"),
-                    default=9,
-                    minimum=0,
-                    maximum=24,
-                )
-                jitter_y = bounded_int(
-                    os.getenv("WECHAT_WIN32_OCR_CLICK_SURFACE_SESSION_JITTER_Y"),
-                    default=6,
-                    minimum=0,
-                    maximum=16,
-                )
-                min_x = 65
-                max_x = max(min_x, min(split_x - 38, original_x + max(jitter_x, 1)))
-                min_y = 84
-                max_y = max(min_y, min(height - 20, original_y + max(jitter_y, 1)))
-            elif original_x < split_x and original_y <= 86:
-                role = "search_or_header"
-                jitter_x = bounded_int(
-                    os.getenv("WECHAT_WIN32_OCR_CLICK_SURFACE_HEADER_JITTER_X"),
-                    default=3,
-                    minimum=0,
-                    maximum=8,
-                )
-                jitter_y = bounded_int(
-                    os.getenv("WECHAT_WIN32_OCR_CLICK_SURFACE_HEADER_JITTER_Y"),
-                    default=2,
-                    minimum=0,
-                    maximum=5,
-                )
-                min_x = 70
-                max_x = max(min_x, min(split_x - 28, original_x + max(jitter_x, 1)))
-                min_y = 38
-                max_y = max(min_y, min(88, original_y + max(jitter_y, 1)))
-    except Exception:
-        pass
-    final_x = bounded_int(
-        original_x + random.randint(-jitter_x, jitter_x),
-        default=original_x,
-        minimum=max(0, min_x),
-        maximum=max(max_x, min_x),
-    )
-    final_y = bounded_int(
-        original_y + random.randint(-jitter_y, jitter_y),
-        default=original_y,
-        minimum=max(0, min_y),
-        maximum=max(max_y, min_y),
-    )
+    role = "bounded_target"
+    jitter_x, jitter_y = 3, 2
+    final_x = original_x + random.randint(-jitter_x, jitter_x)
+    final_y = original_y + random.randint(-jitter_y, jitter_y)
     return final_x, final_y, {
         "enabled": True,
         "role": role,
@@ -15459,70 +18327,10 @@ def jitter_window_image_click_surface_point(hwnd: int, x: int, y: int) -> tuple[
     original_y = int(y)
     if not rpa_click_surface_jitter_enabled():
         return original_x, original_y, {"enabled": False, "original": [original_x, original_y], "final": [original_x, original_y]}
-    role = "window_image"
-    jitter_x = bounded_int(os.getenv("WECHAT_WIN32_OCR_WINDOW_IMAGE_CLICK_JITTER_X"), default=5, minimum=0, maximum=16)
-    jitter_y = bounded_int(os.getenv("WECHAT_WIN32_OCR_WINDOW_IMAGE_CLICK_JITTER_Y"), default=4, minimum=0, maximum=12)
-    min_x = 0
-    min_y = 0
-    max_x = max(0, original_x + jitter_x)
-    max_y = max(0, original_y + jitter_y)
-    try:
-        geometry = get_window_geometry(hwnd)
-        width = int(geometry.get("width") or 0)
-        height = int(geometry.get("height") or 0)
-        if width > 0 and height > 0:
-            split_x = session_split_x(width)
-            max_x = max(0, width - 1)
-            max_y = max(0, height - 1)
-            if original_x < split_x and original_y <= 92:
-                role = "search_or_header_window"
-                jitter_x = bounded_int(os.getenv("WECHAT_WIN32_OCR_WINDOW_IMAGE_HEADER_JITTER_X"), default=7, minimum=0, maximum=18)
-                jitter_y = bounded_int(os.getenv("WECHAT_WIN32_OCR_WINDOW_IMAGE_HEADER_JITTER_Y"), default=5, minimum=0, maximum=14)
-                min_x = 55
-                max_x = max(min_x, min(split_x - 22, original_x + max(jitter_x, 1)))
-                min_y = 34
-                max_y = max(min_y, min(98, original_y + max(jitter_y, 1)))
-                search_x, _search_y = search_box_point_for_geometry(geometry)
-                windows_plus_x, windows_plus_y = add_friend_windows_plus_button_point_for_geometry(geometry)
-                is_windows_plus_entry = (
-                    abs(original_x - windows_plus_x) <= 20
-                    and abs(original_y - windows_plus_y) <= 18
-                    and original_x >= search_x + 130
-                )
-                if original_x >= split_x - 34 or is_windows_plus_entry:
-                    role = "plus_entry_button"
-                    jitter_x = bounded_int(os.getenv("WECHAT_WIN32_OCR_PLUS_ENTRY_JITTER_X"), default=3, minimum=0, maximum=8)
-                    jitter_y = bounded_int(os.getenv("WECHAT_WIN32_OCR_PLUS_ENTRY_JITTER_Y"), default=3, minimum=0, maximum=8)
-                    if is_windows_plus_entry:
-                        min_x = max(55, original_x - 10)
-                        max_x = min(split_x - 22, original_x + 10)
-                    else:
-                        min_x = max(55, split_x - 34)
-                        max_x = max(min_x, min(split_x - 8, original_x + max(jitter_x, 1)))
-                    min_y = max(34, original_y - 8)
-                    max_y = max(min_y, min(108, original_y + max(jitter_y, 1)))
-            elif original_x < split_x:
-                role = "session_or_sidebar_window"
-                jitter_x = bounded_int(os.getenv("WECHAT_WIN32_OCR_WINDOW_IMAGE_SESSION_JITTER_X"), default=8, minimum=0, maximum=20)
-                jitter_y = bounded_int(os.getenv("WECHAT_WIN32_OCR_WINDOW_IMAGE_SESSION_JITTER_Y"), default=5, minimum=0, maximum=14)
-                min_x = 65
-                max_x = max(min_x, min(split_x - 30, original_x + max(jitter_x, 1)))
-                min_y = 82
-                max_y = max(min_y, min(height - 22, original_y + max(jitter_y, 1)))
-    except Exception:
-        pass
-    final_x = bounded_int(
-        original_x + random.randint(-jitter_x, jitter_x),
-        default=original_x,
-        minimum=max(0, min_x),
-        maximum=max(max_x, min_x),
-    )
-    final_y = bounded_int(
-        original_y + random.randint(-jitter_y, jitter_y),
-        default=original_y,
-        minimum=max(0, min_y),
-        maximum=max(max_y, min_y),
-    )
+    role = "bounded_target"
+    jitter_x, jitter_y = 3, 2
+    final_x = original_x + random.randint(-jitter_x, jitter_x)
+    final_y = original_y + random.randint(-jitter_y, jitter_y)
     return final_x, final_y, {
         "enabled": True,
         "role": role,
@@ -15855,6 +18663,7 @@ def active_chat_title_evidence(
     *,
     target: str,
     exact: bool,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized_target = normalize_session_name(target)
     if not normalized_target:
@@ -15868,11 +18677,24 @@ def active_chat_title_evidence(
             "admission_allowed": False,
         }
     width, height = image_size
-    split_x = session_split_x(width)
-    title_left = active_chat_title_left_x(width)
-    title_right = active_chat_title_right_x(width)
-    title_top = active_chat_title_top_y(height)
-    title_bottom = active_chat_title_bottom_y(height)
+    snapshot = layout_snapshot if isinstance(layout_snapshot, dict) else {}
+    title_bounds = win32_ocr_layout.normalize_rect(snapshot.get("chat_header_bounds"))
+    if not bool(snapshot.get("valid")) or title_bounds[2] <= title_bounds[0]:
+        return {
+            "matched": False,
+            "conversation_type": "unknown",
+            "reason": "layout_snapshot_missing_for_title",
+            "raw_title": "",
+            "title_candidates": [],
+            "short_code_confirmed": False,
+            "admission_allowed": False,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+        }
+    split_x = title_bounds[0]
+    title_left = title_bounds[0]
+    title_right = title_bounds[2]
+    title_top = title_bounds[1]
+    title_bottom = title_bounds[3]
     x_tolerance = 24
     y_tolerance = 8
     title_items: list[dict[str, Any]] = []
@@ -15978,8 +18800,21 @@ def active_chat_title_evidence(
     return result
 
 
-def active_chat_matches(ocr_items: list[dict[str, Any]], image_size: tuple[int, int], *, target: str, exact: bool) -> bool:
-    evidence = active_chat_title_evidence(ocr_items, image_size, target=target, exact=exact)
+def active_chat_matches(
+    ocr_items: list[dict[str, Any]],
+    image_size: tuple[int, int],
+    *,
+    target: str,
+    exact: bool,
+    layout_snapshot: dict[str, Any] | None = None,
+) -> bool:
+    evidence = active_chat_title_evidence(
+        ocr_items,
+        image_size,
+        target=target,
+        exact=exact,
+        layout_snapshot=layout_snapshot,
+    )
     return bool(evidence.get("matched"))
 
 
@@ -15992,22 +18827,51 @@ def target_switch_passive_confirm_attempts() -> int:
     )
 
 
+def _current_message_viewport_scroll_point(hwnd: int) -> tuple[int, int, int, int, list[int], str]:
+    current = current_layout_snapshot(hwnd) or {}
+    snapshot, failure = _current_click_snapshot(
+        hwnd,
+        expected_snapshot_id=str(current.get("layout_snapshot_id") or ""),
+    )
+    if failure or snapshot is None:
+        raise RuntimeError(
+            f"{(failure or {}).get('error_code') or win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED}:"
+            f"{(failure or {}).get('reason') or 'layout_snapshot_missing'}"
+        )
+    bounds = win32_ocr_layout.required_region(snapshot, "message_viewport_bounds")
+    x = int((bounds[0] + bounds[2]) / 2)
+    y = int((bounds[1] + bounds[3]) / 2)
+    mapped = win32_ocr_layout.transform_target_to_screen(
+        snapshot,
+        point=[x, y],
+        bounds=bounds,
+    )
+    return (
+        x,
+        y,
+        int(mapped["screen_point"][0]),
+        int(mapped["screen_point"][1]),
+        bounds,
+        str(snapshot.get("layout_snapshot_id") or ""),
+    )
+
+
 def scroll_chat_history(hwnd: int, load_times: int, *, wheel_units: int = 8, delay_seconds: float = 0.18) -> None:
-    rect = win32gui.GetWindowRect(hwnd)
-    x = max(380, int((rect[2] - rect[0]) * 0.6)) + random.randint(-12, 12)
-    y = max(180, int((rect[3] - rect[1]) * 0.45)) + random.randint(-10, 10)
+    x, y, screen_x, screen_y, bounds, snapshot_id = _current_message_viewport_scroll_point(hwnd)
     require_active_ui_action_budget(
         "scroll_chat_history",
         metadata={
             "load_times": int(load_times or 0),
             "cursor": [int(x), int(y)],
+            "screen_cursor": [screen_x, screen_y],
+            "bounds": bounds,
+            "layout_snapshot_id": snapshot_id,
             "wheel_units": int(wheel_units or 0),
         },
     )
-    activate_window(hwnd)
     ensure_left_button_released()
-    screen_x, screen_y = win32gui.ClientToScreen(hwnd, (x, y))
     win32api.SetCursorPos((screen_x, screen_y))
+    invalidate_layout_snapshot(hwnd, reason="scroll_started")
     humanized_action_sleep(45, 110)
     wheel_message = getattr(win32con, "WM_MOUSEWHEEL", 0x020A)
     lparam = ((int(screen_y) & 0xFFFF) << 16) | (int(screen_x) & 0xFFFF)
@@ -16027,17 +18891,21 @@ def scroll_chat_to_latest(hwnd: int, *, attempts: int = 16) -> None:
     requested_attempts = max(0, int(attempts or 0))
     spread = 2 if requested_attempts >= 10 else 1
     actual_attempts = max(1, requested_attempts + random.randint(-spread, spread))
-    rect = win32gui.GetWindowRect(hwnd)
-    x = max(380, int((rect[2] - rect[0]) * 0.6)) + random.randint(-12, 12)
-    y = max(180, int((rect[3] - rect[1]) * 0.55)) + random.randint(-10, 10)
+    x, y, screen_x, screen_y, bounds, snapshot_id = _current_message_viewport_scroll_point(hwnd)
     require_active_ui_action_budget(
         "scroll_chat_to_latest",
-        metadata={"attempts": requested_attempts, "actual_attempts": actual_attempts, "cursor": [int(x), int(y)]},
+        metadata={
+            "attempts": requested_attempts,
+            "actual_attempts": actual_attempts,
+            "cursor": [int(x), int(y)],
+            "screen_cursor": [screen_x, screen_y],
+            "bounds": bounds,
+            "layout_snapshot_id": snapshot_id,
+        },
     )
-    activate_window(hwnd)
     ensure_left_button_released()
-    screen_x, screen_y = win32gui.ClientToScreen(hwnd, (x, y))
     win32api.SetCursorPos((screen_x, screen_y))
+    invalidate_layout_snapshot(hwnd, reason="scroll_started")
     humanized_action_sleep(45, 110)
     wheel_message = getattr(win32con, "WM_MOUSEWHEEL", 0x020A)
     lparam = ((int(screen_y) & 0xFFFF) << 16) | (int(screen_x) & 0xFFFF)
@@ -16051,32 +18919,516 @@ def scroll_chat_to_latest(hwnd: int, *, attempts: int = 16) -> None:
     ensure_left_button_released()
 
 
+def _register_layout_snapshot(
+    hwnd: int,
+    image: Any,
+    *,
+    capture_mode: str,
+    screenshot_path: str,
+    capture_screen_origin: list[int] | tuple[int, int] | None,
+    generic_popup: bool = False,
+) -> dict[str, Any]:
+    image_size = getattr(image, "size", (0, 0))
+    geometry = get_window_geometry(hwnd)
+    client_geometry = get_window_client_geometry(hwnd)
+    client_origin = None
+    if isinstance(client_geometry, dict):
+        if client_geometry.get("screen_left") is not None and client_geometry.get("screen_top") is not None:
+            client_origin = [
+                int(client_geometry.get("screen_left") or 0),
+                int(client_geometry.get("screen_top") or 0),
+            ]
+    if generic_popup:
+        width, height = [int(value or 0) for value in image_size[:2]]
+        layout = {
+            "ok": bool(width > 0 and height > 0),
+            "regions": {"surface_bounds": [0, 0, width, height]},
+            "anchors": [{"name": "popup_window_bounds", "confidence": 1.0}],
+            "confidence": 1.0 if width > 0 and height > 0 else 0.0,
+            "conflicts": [] if width > 0 and height > 0 else ["popup_surface_empty"],
+            "vertical_candidates": [],
+        }
+        required_region_names = win32_ocr_layout.POPUP_LAYOUT_REGION_NAMES
+        surface_kind = "popup"
+        calibration: dict[str, Any] = {}
+    else:
+        calibration = (
+            win32_ocr_layout.read_startup_layout_calibration(STARTUP_CALIBRATION_PATH)
+            or {}
+        )
+        current_process_id = 0
+        try:
+            current_process_id = int(win32process.GetWindowThreadProcessId(int(hwnd))[1] or 0)
+        except Exception:
+            current_process_id = 0
+        current_dpi = window_dpi_scale(hwnd)
+        calibration_matches = bool(
+            calibration.get("executable")
+            and int(calibration.get("hwnd") or 0) == int(hwnd)
+            and int(calibration.get("process_id") or 0) == current_process_id
+            and int(calibration.get("image_width") or 0) == int(image_size[0] or 0)
+            and int(calibration.get("image_height") or 0) == int(image_size[1] or 0)
+            and abs(float(calibration.get("dpi_scale") or 0.0) - current_dpi) <= 0.01
+        )
+        layout = {
+            "ok": calibration_matches,
+            "regions": {
+                name: list(calibration.get(name) or [])
+                for name in win32_ocr_layout.REQUIRED_LAYOUT_REGION_NAMES
+            },
+            "anchors": list(calibration.get("anchors") or []),
+            "confidence": float(calibration.get("confidence") or 0.0),
+            "conflicts": [] if calibration_matches else ["startup_calibration_missing_or_stale"],
+            "vertical_candidates": [],
+        }
+        required_region_names = win32_ocr_layout.REQUIRED_LAYOUT_REGION_NAMES
+        surface_kind = "wechat_main_business_frame"
+    screen_profile = screen_work_area(hwnd)
+    window_structure = str(os.getenv("WECHAT_WIN32_OCR_WINDOW_STRUCTURE") or "").strip()
+    if not window_structure and win32gui is not None:
+        try:
+            window_structure = str(win32gui.GetClassName(int(hwnd)) or "").strip()
+        except Exception:
+            window_structure = ""
+    device_profile = win32_ocr_device_profile.build_device_profile(
+        route="layout_snapshot",
+        geometry=geometry,
+        screenshot_size=(int(image_size[0] or 0), int(image_size[1] or 0)),
+        client_rect=client_geometry,
+        dpi_scale=window_dpi_scale(hwnd),
+        screen=screen_profile,
+        sidebar_bounds=list((layout.get("regions") or {}).get("sidebar_bounds") or []),
+        wechat_version=str(os.getenv("WECHAT_WIN32_OCR_WECHAT_VERSION") or "").strip(),
+        window_structure=window_structure,
+    )
+    snapshot = win32_ocr_layout.build_layout_snapshot(
+        hwnd=int(hwnd),
+        frame_id=win32_ocr_layout.new_frame_id(int(hwnd)),
+        capture_mode=capture_mode,
+        image_size=(int(image_size[0] or 0), int(image_size[1] or 0)),
+        capture_screen_origin=capture_screen_origin,
+        window_rect=geometry,
+        client_rect=client_geometry,
+        client_screen_origin=client_origin,
+        dpi_scale=window_dpi_scale(hwnd),
+        regions=layout.get("regions") or {},
+        anchors=layout.get("anchors") or [],
+        confidence=float(layout.get("confidence") or 0.0),
+        conflicts=list(layout.get("conflicts") or []),
+        executable=bool(layout.get("ok")),
+        screenshot_path=screenshot_path,
+        surface_kind=surface_kind,
+        required_region_names=required_region_names,
+    )
+    snapshot["layout_builder"] = {
+        "ok": bool(layout.get("ok")),
+        "confidence": float(layout.get("confidence") or 0.0),
+        "conflicts": list(layout.get("conflicts") or []),
+        "vertical_candidates": list(layout.get("vertical_candidates") or []),
+    }
+    snapshot["calibration_id"] = str(calibration.get("calibration_id") or "")
+    snapshot["coordinate_map"] = {
+        "owner": "omniauto",
+        "calibration_schema_version": str(calibration.get("schema_version") or ""),
+        "reference_map_revision": str(calibration.get("reference_map_revision") or ""),
+        "device_profile": device_profile,
+    }
+    previous_id = _LATEST_LAYOUT_SNAPSHOT_BY_HWND.get(int(hwnd))
+    if previous_id:
+        _LAYOUT_SNAPSHOT_STORE.invalidate(previous_id, reason="new_frame_captured")
+    _LAYOUT_SNAPSHOT_STORE.put(snapshot)
+    _LATEST_LAYOUT_SNAPSHOT_BY_HWND[int(hwnd)] = str(snapshot["layout_snapshot_id"])
+    _LAYOUT_SNAPSHOT_ID_BY_IMAGE_ID[id(image)] = str(snapshot["layout_snapshot_id"])
+    return snapshot
+
+
+def current_layout_snapshot(hwnd: int) -> dict[str, Any] | None:
+    snapshot_id = _LATEST_LAYOUT_SNAPSHOT_BY_HWND.get(int(hwnd or 0))
+    if not snapshot_id:
+        return None
+    return _LAYOUT_SNAPSHOT_STORE.get(snapshot_id)
+
+
+def layout_snapshot_for_image(image: Any) -> dict[str, Any] | None:
+    snapshot_id = _LAYOUT_SNAPSHOT_ID_BY_IMAGE_ID.get(id(image))
+    if not snapshot_id:
+        return None
+    return _LAYOUT_SNAPSHOT_STORE.get(snapshot_id)
+
+
+def finalize_add_friend_entry_layout_snapshot(
+    image: Any,
+    items: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the existing business frame; startup owns global regions."""
+
+    del items
+    return layout_snapshot_for_image(image)
+
+
+def _sidebar_search_semantic_candidates(
+    items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Collect search candidates with the proven 0.9.20 OCR semantics.
+
+    In particular, OCR outputs such as ``Q搜索`` remain valid. Pixel-derived
+    layout boundaries select the topmost sidebar operation row afterward.
+    """
+
+    anchors: list[dict[str, Any]] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        compact = win32_ocr_add_friend_windows.add_friend_ocr_compact(
+            item.get("text")
+        )
+        if "搜索" not in compact:
+            continue
+        try:
+            left = int(float(item.get("left") or 0))
+            top = int(float(item.get("top") or 0))
+            right = int(float(item.get("right") or left))
+            bottom = int(float(item.get("bottom") or top))
+        except (TypeError, ValueError):
+            continue
+        if right <= left or bottom <= top:
+            continue
+        anchors.append(dict(item))
+    return anchors
+
+
+def _finalize_layout_snapshot_ocr_anchors(image: Any, items: list[dict[str, Any]]) -> None:
+    # OCR on a business frame locates dynamic content only. It must never
+    # rebuild the startup shell regions or replace calibration_id.
+    del image, items
+
+
+def layout_snapshot_metadata(hwnd: int) -> dict[str, Any]:
+    snapshot = current_layout_snapshot(hwnd)
+    if snapshot is None:
+        return {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            "reason": "layout_snapshot_missing",
+        }
+    return {"ok": True, "snapshot": snapshot}
+
+
+def invalidate_layout_snapshot(hwnd: int, *, reason: str) -> None:
+    snapshot_id = _LATEST_LAYOUT_SNAPSHOT_BY_HWND.get(int(hwnd or 0))
+    if snapshot_id:
+        _LAYOUT_SNAPSHOT_STORE.invalidate(snapshot_id, reason=reason)
+
+
+def invalidate_all_layout_snapshots(*, reason: str) -> None:
+    _LAYOUT_SNAPSHOT_STORE.invalidate_all(reason=reason)
+
+
+def _current_click_snapshot(hwnd: int, *, expected_snapshot_id: str = "") -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not str(expected_snapshot_id or "").strip():
+        return None, {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+            "reason": "expected_layout_snapshot_id_missing",
+        }
+    snapshot = current_layout_snapshot(hwnd)
+    if snapshot is None:
+        return None, {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            "reason": "layout_snapshot_missing",
+        }
+    if bool(snapshot.get("invalidated")):
+        return None, {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_STALE,
+            "reason": str(snapshot.get("invalidated_reason") or "layout_snapshot_invalidated"),
+            "layout_snapshot_id": str(snapshot.get("layout_snapshot_id") or ""),
+        }
+    if expected_snapshot_id and str(snapshot.get("layout_snapshot_id") or "") != str(expected_snapshot_id):
+        return None, {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_STALE,
+            "reason": "layout_snapshot_id_mismatch",
+            "expected_layout_snapshot_id": str(expected_snapshot_id),
+            "actual_layout_snapshot_id": str(snapshot.get("layout_snapshot_id") or ""),
+        }
+    if not bool(snapshot.get("executable")) or not bool(snapshot.get("clickable")):
+        return None, {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+            "reason": "layout_snapshot_not_executable",
+            "layout_snapshot_id": str(snapshot.get("layout_snapshot_id") or ""),
+            "conflicts": list(snapshot.get("conflicts") or []),
+        }
+    return snapshot, None
+
+
+def _layout_region_for_point(snapshot: dict[str, Any], x: int, y: int, bounds: list[int] | None) -> list[int]:
+    if isinstance(bounds, list) and len(bounds) >= 4:
+        normalized = win32_ocr_layout.normalize_rect(bounds)
+        if not win32_ocr_layout.point_in_bounds([x, y], normalized):
+            raise win32_ocr_layout.LayoutSnapshotError(
+                "target_point_outside_target_bounds",
+                code=win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+            )
+        for region_name in tuple(snapshot.get("action_region_names") or []):
+            region = win32_ocr_layout.normalize_rect(snapshot.get(region_name))
+            if (
+                region[0] <= normalized[0]
+                and region[1] <= normalized[1]
+                and region[2] >= normalized[2]
+                and region[3] >= normalized[3]
+            ):
+                return normalized
+        raise win32_ocr_layout.LayoutSnapshotError(
+            "target_bounds_outside_dynamic_layout_regions",
+            code=win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+        )
+    for region_name in tuple(snapshot.get("action_region_names") or []):
+        region = snapshot.get(region_name)
+        if win32_ocr_layout.point_in_bounds([x, y], region):
+            return win32_ocr_layout.normalize_rect(region)
+    raise win32_ocr_layout.LayoutSnapshotError(
+        "target_point_outside_layout_regions",
+        code=win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+    )
+
+
+def _map_window_image_target(
+    hwnd: int,
+    x: int,
+    y: int,
+    *,
+    bounds: list[int] | None = None,
+    expected_snapshot_id: str = "",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    snapshot, failure = _current_click_snapshot(hwnd, expected_snapshot_id=expected_snapshot_id)
+    if failure:
+        return None, failure
+    assert snapshot is not None
+    try:
+        target_bounds = _layout_region_for_point(snapshot, int(x), int(y), bounds)
+        mapped = win32_ocr_layout.transform_target_to_screen(
+            snapshot,
+            point=[int(x), int(y)],
+            bounds=target_bounds,
+        )
+        mapped["image_bounds"] = target_bounds
+        return mapped, None
+    except win32_ocr_layout.LayoutSnapshotError as exc:
+        return None, {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID,
+            "reason": exc.reason,
+            "details": exc.details,
+            "layout_snapshot_id": str(snapshot.get("layout_snapshot_id") or ""),
+        }
+
+
 def capture_wechat(hwnd: int, *, artifact_dir: str | None = None, label: str = "wechat") -> tuple[Any, str]:
-    image = capture_window_image(hwnd)
-    if image is None:
-        candidates = capture_window_by_rect(hwnd)
-        if not candidates:
-            raise RuntimeError("capture_wechat_failed: no screenshot candidate is available")
-        image = win32_ocr_capture.select_best_capture_candidate(candidates, score=image_information_score)
+    client_geometry = get_window_client_geometry(hwnd)
+    rect = (
+        int(client_geometry.get("screen_left") or 0),
+        int(client_geometry.get("screen_top") or 0),
+        int(client_geometry.get("screen_left") or 0) + int(client_geometry.get("width") or 0),
+        int(client_geometry.get("screen_top") or 0) + int(client_geometry.get("height") or 0),
+    )
+    image = try_image_grab(rect)
+    capture_mode = win32_ocr_layout.CAPTURE_MODE_CLIENT_AREA
+    expected_size = (max(0, rect[2] - rect[0]), max(0, rect[3] - rect[1]))
+    capture_origin: list[int] | None = (
+        [rect[0], rect[1]]
+        if image is not None and tuple(getattr(image, "size", (0, 0))[:2]) == expected_size
+        else None
+    )
+    if image is None or tuple(getattr(image, "size", (0, 0))[:2]) != expected_size:
+        raise RuntimeError("capture_wechat_failed: exact visible client-area capture unavailable")
     saved = save_screenshot_artifact(image, artifact_dir=artifact_dir, label=label)
+    _register_layout_snapshot(
+        hwnd,
+        image,
+        capture_mode=capture_mode,
+        screenshot_path=saved,
+        capture_screen_origin=capture_origin,
+    )
     return image, saved
 
 
-def capture_visible_screen(*, artifact_dir: str | None = None, label: str = "screen_visible") -> tuple[Any, str]:
+def build_and_store_startup_calibration(
+    hwnd: int,
+    *,
+    artifact_dir: str | None = None,
+) -> dict[str, Any]:
+    """Capture one exact client frame and build the sole v0.9.35 shell map."""
+
+    dpi_awareness = ensure_dpi_awareness_status()
+    if not dpi_awareness.get("per_monitor_aware"):
+        return {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_STARTUP_CALIBRATION_FAILED,
+            "reason": "per_monitor_dpi_awareness_not_verified",
+            "dpi_awareness": dpi_awareness,
+            "no_clicks_performed": True,
+            "ocr_call_count": 0,
+            "screenshot_call_count": 0,
+        }
+
+    client_geometry = get_window_client_geometry(hwnd)
+    origin = [
+        int(client_geometry.get("screen_left") or 0),
+        int(client_geometry.get("screen_top") or 0),
+    ]
+    width = int(client_geometry.get("width") or 0)
+    height = int(client_geometry.get("height") or 0)
+    rect = (origin[0], origin[1], origin[0] + width, origin[1] + height)
+    image = try_image_grab(rect)
+    if image is None or tuple(getattr(image, "size", (0, 0))[:2]) != (width, height):
+        return {
+            "ok": False,
+            "error_code": win32_ocr_layout.ERROR_STARTUP_CALIBRATION_FAILED,
+            "reason": "exact_visible_client_capture_unavailable",
+            "no_clicks_performed": True,
+        }
+    screenshot_path = save_screenshot_artifact(
+        image,
+        artifact_dir=artifact_dir,
+        label="startup_layout_calibration",
+    )
+    enhanced = ImageEnhance.Contrast(image.convert("RGB")).enhance(1.35)
+    global _OCR_ENGINE
+    ocr_items, _OCR_ENGINE = win32_ocr_engine.run_ocr_with_cache(
+        enhanced,
+        engine_factory=RapidOCR,
+        engine=_OCR_ENGINE,
+        import_error=_OCR_IMPORT_ERROR,
+        min_confidence=OCR_MIN_CONFIDENCE,
+    )
+    try:
+        process_id = int(win32process.GetWindowThreadProcessId(int(hwnd))[1] or 0)
+    except Exception:
+        process_id = 0
+    calibration = win32_ocr_layout.build_startup_layout_calibration(
+        hwnd=int(hwnd),
+        process_id=process_id,
+        image=image,
+        ocr_items=ocr_items,
+        window_rect=get_window_geometry(hwnd),
+        client_rect=client_geometry,
+        client_screen_origin=origin,
+        dpi_scale=window_dpi_scale(hwnd),
+        capture_mode=win32_ocr_layout.CAPTURE_MODE_CLIENT_AREA,
+        screenshot_path=screenshot_path,
+    )
+    win32_ocr_layout.write_startup_layout_calibration(
+        STARTUP_CALIBRATION_PATH,
+        calibration,
+    )
+    return {
+        "ok": bool(calibration.get("executable")),
+        "error_code": str(calibration.get("error_code") or ""),
+        "reason": "startup_layout_calibrated" if calibration.get("executable") else "startup_layout_unresolved",
+        "startup_layout_calibration": calibration,
+        "ocr_call_count": 1,
+        "screenshot_call_count": 1,
+        "no_clicks_performed": True,
+    }
+
+
+def validate_startup_calibration_state(hwnd: int) -> dict[str, Any]:
+    calibration = (
+        win32_ocr_layout.read_startup_layout_calibration(STARTUP_CALIBRATION_PATH)
+        or {}
+    )
+    if not calibration.get("executable"):
+        return {"ok": False, "reason": "startup_calibration_missing", "calibration": calibration}
+    try:
+        process_id = int(win32process.GetWindowThreadProcessId(int(hwnd))[1] or 0)
+    except Exception:
+        process_id = 0
+    client = get_window_client_geometry(hwnd)
+    window = get_window_geometry(hwnd)
+    current = {
+        "hwnd": int(hwnd),
+        "process_id": process_id,
+        "client_width": int(client.get("width") or 0),
+        "client_height": int(client.get("height") or 0),
+        "dpi_scale": window_dpi_scale(hwnd),
+        "window_rect": win32_ocr_layout.normalize_rect(window),
+    }
+    expected_client = calibration.get("client_rect") or []
+    expected_width, expected_height = win32_ocr_layout.rect_size(expected_client)
+    # get_window_client_geometry is represented as width/height in production;
+    # calibration stores a normalized rect for contract transport.
+    matches = bool(
+        int(calibration.get("hwnd") or 0) == current["hwnd"]
+        and int(calibration.get("process_id") or 0) == process_id
+        and int(calibration.get("image_width") or 0) == current["client_width"]
+        and int(calibration.get("image_height") or 0) == current["client_height"]
+        and abs(float(calibration.get("dpi_scale") or 0.0) - float(current["dpi_scale"])) <= 0.01
+        and list(calibration.get("window_rect") or []) == current["window_rect"]
+    )
+    del expected_width, expected_height
+    return {
+        "ok": matches,
+        "reason": "startup_calibration_current" if matches else "startup_calibration_state_changed",
+        "calibration": calibration,
+        "current": current,
+    }
+
+
+def capture_visible_screen(
+    *,
+    artifact_dir: str | None = None,
+    label: str = "screen_visible",
+    hwnd: int = 0,
+) -> tuple[Any, str]:
     try:
         image = ImageGrab.grab()
     except Exception as exc:
         raise RuntimeError(f"capture_visible_screen_failed: {exc!r}") from exc
     saved = save_screenshot_artifact(image, artifact_dir=artifact_dir, label=label)
+    # A desktop-sized capture is evidence only: its origin is not proof for a
+    # WeChat HWND click.  It therefore creates no actionable snapshot and also
+    # invalidates the prior one, forcing a fresh window capture before any
+    # later physical action.
+    if int(hwnd or 0):
+        invalidate_layout_snapshot(int(hwnd), reason="desktop_evidence_frame_captured")
+    else:
+        invalidate_all_layout_snapshots(reason="desktop_evidence_frame_captured")
     return image, saved
 
 
-def capture_wechat_window_visible_screen(hwnd: int, *, artifact_dir: str | None = None, label: str = "wechat_window_visible") -> tuple[Any, str]:
+def capture_wechat_window_visible_screen(
+    hwnd: int,
+    *,
+    artifact_dir: str | None = None,
+    label: str = "wechat_window_visible",
+    popup_window: bool = False,
+) -> tuple[Any, str]:
+    if not popup_window:
+        # Main-window business frames share the startup calibration's exact
+        # visible client-area coordinate system. Including the title bar here
+        # would make every valid calibration appear 30-50 px stale.
+        return capture_wechat(hwnd, artifact_dir=artifact_dir, label=label)
     rect = win32gui.GetWindowRect(hwnd)
     image = try_image_grab((int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])))
     if image is None:
         raise RuntimeError("capture_wechat_window_visible_screen_failed")
     saved = save_screenshot_artifact(image, artifact_dir=artifact_dir, label=label)
+    expected_size = (max(0, int(rect[2] - rect[0])), max(0, int(rect[3] - rect[1])))
+    _register_layout_snapshot(
+        hwnd,
+        image,
+        capture_mode=win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+        screenshot_path=saved,
+        capture_screen_origin=(
+            [int(rect[0]), int(rect[1])]
+            if tuple(getattr(image, "size", (0, 0))[:2]) == expected_size
+            else None
+        ),
+        generic_popup=popup_window,
+    )
     return image, saved
 
 
@@ -16120,6 +19472,7 @@ def run_ocr(image: Any) -> list[dict[str, Any]]:
         import_error=_OCR_IMPORT_ERROR,
         min_confidence=OCR_MIN_CONFIDENCE,
     )
+    _finalize_layout_snapshot_ocr_anchors(image, items)
     return items
 
 
@@ -16146,18 +19499,21 @@ def sidebar_visible_list_enhanced_ocr_items(
     image_size: tuple[int, int],
     *,
     ocr_runner: Callable[[Any], list[dict[str, Any]]] | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if screenshot is None or not hasattr(screenshot, "crop"):
         return []
     width, height = image_size
     if width <= 0 or height <= 0:
         return []
-    split_x = session_split_x(width)
-    min_header_y = chat_header_cutoff_y(height)
-    crop_left = 0
-    crop_top = max(0, min_header_y - 14)
-    crop_right = min(width, split_x + max(4, int(width * 0.02)))
-    crop_bottom = max(crop_top + 1, height - 20)
+    snapshot = layout_snapshot or layout_snapshot_for_image(screenshot) or {}
+    session_bounds = win32_ocr_layout.normalize_rect(snapshot.get("session_list_bounds"))
+    if not bool(snapshot.get("valid")) or session_bounds[2] <= session_bounds[0]:
+        return []
+    crop_left = session_bounds[0]
+    crop_top = session_bounds[1]
+    crop_right = session_bounds[2]
+    crop_bottom = session_bounds[3]
     if crop_right <= crop_left or crop_bottom <= crop_top:
         return []
     try:
@@ -16209,7 +19565,11 @@ def session_list_ocr_items(
     if existing_enhanced:
         return items, len(existing_enhanced)
     image_size = getattr(screenshot, "size", (0, 0))
-    enhanced_items = sidebar_visible_list_enhanced_ocr_items(screenshot, image_size)
+    enhanced_items = sidebar_visible_list_enhanced_ocr_items(
+        screenshot,
+        image_size,
+        layout_snapshot=layout_snapshot_for_image(screenshot),
+    )
     if enhanced_items:
         items.extend(enhanced_items)
     return items, len(enhanced_items)
@@ -16233,11 +19593,12 @@ def blind_target_confirmation_guard(
     image_size: tuple[int, int],
     geometry: dict[str, Any],
     screenshot_path: str,
+    screenshot: Any | None = None,
 ) -> dict[str, Any]:
     if not allow_blind_target_confirmation(target):
         return {"ok": False}
     sidebar_match_count = 0
-    sidebar_sessions = parse_sessions_from_ocr(ocr_items, image_size)
+    sidebar_sessions = parse_sessions_from_ocr(ocr_items, image_size, screenshot=screenshot)
     for session in sidebar_sessions:
         if session_name_matches(str(session.get("name") or ""), target, exact=exact):
             sidebar_match_count += 1
@@ -16262,13 +19623,19 @@ def parse_sessions_from_ocr(
     image_size: tuple[int, int],
     *,
     screenshot: Any | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     width, height = image_size
-    split_x = session_split_x(width)
-    min_header_y = chat_header_cutoff_y(height)
-    left_min = max(42, int(width * 0.09))
-    left_max = split_x - max(36, int(width * 0.07))
-    right_limit = split_x + max(12, int(width * 0.03))
+    snapshot = layout_snapshot or layout_snapshot_for_image(screenshot) or {}
+    session_bounds = win32_ocr_layout.normalize_rect(snapshot.get("session_list_bounds"))
+    if not bool(snapshot.get("valid")) or session_bounds[2] <= session_bounds[0]:
+        return []
+    split_x = session_bounds[2]
+    snapshot_id = str(snapshot.get("layout_snapshot_id") or "")
+    min_header_y = session_bounds[1]
+    left_min = session_bounds[0]
+    left_max = session_bounds[2]
+    right_limit = session_bounds[2]
     min_session_row_gap = max(34, int(height * 0.048))
     geometric_items: list[dict[str, Any]] = []
     for item in ocr_items:
@@ -16359,6 +19726,7 @@ def parse_sessions_from_ocr(
                 "top": float(item.get("top") or 0),
                 "bottom": float(item.get("bottom") or 0),
                 "source_adapter": "win32_ocr",
+                "layout_snapshot_id": snapshot_id,
             }
         )
     enrich_sessions_with_sidebar_signals(
@@ -16368,7 +19736,21 @@ def parse_sessions_from_ocr(
         screenshot=screenshot,
         min_header_y=min_header_y,
         split_x=split_x,
+        session_list_bounds=session_bounds,
     )
+    try:
+        mapped_row = win32_ocr_layout.map_reference_region_point(
+            snapshot, "session_row_x"
+        )
+        reference_x = int(mapped_row["image_point"][0])
+    except win32_ocr_layout.LayoutSnapshotError:
+        return []
+    for session in sessions:
+        session["reference_click_point"] = [
+            reference_x,
+            int(float(session.get("center_y") or 0)),
+        ]
+        session["calibration_id"] = str(snapshot.get("calibration_id") or "")
     return sessions
 
 
@@ -16498,6 +19880,7 @@ def enrich_sessions_with_sidebar_signals(
     screenshot: Any | None,
     min_header_y: int,
     split_x: int,
+    session_list_bounds: list[int],
 ) -> None:
     if not sessions:
         return
@@ -16509,6 +19892,14 @@ def enrich_sessions_with_sidebar_signals(
         next_y = centers[index + 1] if index + 1 < len(centers) else min(float(height - 18), center_y + 52)
         row_top = max(float(min_header_y), (previous_y + center_y) / 2.0 if index > 0 else center_y - 38)
         row_bottom = min(float(height - 18), (center_y + next_y) / 2.0 if index + 1 < len(centers) else center_y + 44)
+        row_bounds = [
+            int(session_list_bounds[0]),
+            int(row_top),
+            int(session_list_bounds[2]),
+            int(row_bottom),
+        ]
+        session["row_bounds"] = row_bounds
+        session["click_bounds"] = row_bounds
         preview, time_text = session_preview_and_time(
             ocr_items,
             session,
@@ -16640,10 +20031,20 @@ def parse_messages_from_ocr(
     *,
     target: str,
     screenshot: Any | None = None,
+    layout_snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     width, height = image_size
-    split_x = session_split_x(width)
-    header_cutoff = chat_header_cutoff_y(height)
+    snapshot = layout_snapshot or layout_snapshot_for_image(screenshot) or {}
+    dynamic_regions = {
+        name: snapshot.get(name)
+        for name in win32_ocr_layout.REQUIRED_LAYOUT_REGION_NAMES
+    }
+    message_bounds = win32_ocr_layout.normalize_rect(snapshot.get("message_viewport_bounds"))
+    input_bounds = win32_ocr_layout.normalize_rect(snapshot.get("input_bounds"))
+    if not bool(snapshot.get("valid")) or message_bounds[2] <= message_bounds[0]:
+        return []
+    split_x = message_bounds[0]
+    header_cutoff = message_bounds[1]
     geometry = {"left": 0, "top": 0, "right": width, "bottom": height, "width": width, "height": height}
     bottom_exclude_px = bounded_int(
         os.getenv("WECHAT_WIN32_OCR_MESSAGE_BOTTOM_EXCLUDE_PX"),
@@ -16659,13 +20060,13 @@ def parse_messages_from_ocr(
             continue
         if item["center_y"] < header_cutoff:
             continue
-        if item["center_y"] > height - bottom_exclude_px:
+        if item["center_y"] > message_bounds[3]:
             continue
         if item["left"] < split_x - 5:
             continue
         if is_message_noise(text):
             continue
-        side_details = classify_message_side_details(item, width=width)
+        side_details = classify_message_side_details(item, width=width, boundary_x=split_x)
         rect = {
             "left": int(float(item.get("left") or 0)),
             "top": int(float(item.get("top") or 0)),
@@ -16676,6 +20077,7 @@ def parse_messages_from_ocr(
             screenshot,
             [rect["left"], rect["top"], rect["right"], rect["bottom"]],
             image_size,
+            layout_snapshot=snapshot,
         )
         avatar_role = str(avatar_alignment.get("role") or "")
         top_edge_guard = header_cutoff + max(4, int(height * 0.008))
@@ -16697,7 +20099,11 @@ def parse_messages_from_ocr(
         # The composer draft box lives above the send button, not only in the
         # final bottom strip.  Exclude left/unknown-side OCR there so failed or
         # partial drafts cannot be fed back to the LLM as customer messages.
-        if side != "self" and rect_in_input_area(rect, geometry):
+        in_dynamic_input = bool(
+            int(input_bounds[0]) <= rect["left"] < int(input_bounds[2])
+            and int(input_bounds[1]) <= (rect["top"] + rect["bottom"]) / 2 <= int(input_bounds[3])
+        )
+        if side != "self" and in_dynamic_input:
             continue
         rows.append(
             {
@@ -16932,8 +20338,19 @@ def message_line_continues_voice_transcript_group(
     return abs(current_left - previous_left) <= 36.0
 
 
-def classify_message_side_details(item: dict[str, Any], *, width: int) -> dict[str, Any]:
-    split_x = session_split_x(width)
+def classify_message_side_details(
+    item: dict[str, Any],
+    *,
+    width: int,
+    boundary_x: int | None = None,
+) -> dict[str, Any]:
+    if boundary_x is None:
+        return {
+            "side": "unknown",
+            "confidence": 0.0,
+            "evidence": ["dynamic_chat_boundary_missing"],
+        }
+    split_x = int(boundary_x)
     left = float(item.get("left") or 0)
     right = float(item.get("right") or 0)
     center_x = float(item.get("center_x") or 0)
@@ -17225,6 +20642,7 @@ def capture_c2_window_context(
         "hwnd": hwnd,
         "capture_mode": capture_mode,
         "screen_origin": screen_origin,
+        "layout_snapshot": layout_snapshot_for_image(image),
         "validation": validation,
         "image_persisted": False,
     }
@@ -17359,14 +20777,25 @@ def focus_wechat_window(probe: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def activate_window(hwnd: int) -> None:
+def activate_window(hwnd: int, *, foreground_only: bool = False) -> None:
     if not hwnd:
         return
     activation_settings = win32_ocr_window_state.activate_window_settings(
-        aggressive_focus=env_flag("WECHAT_WIN32_OCR_AGGRESSIVE_FOCUS", default=False),
-        attach_thread_input=env_flag("WECHAT_WIN32_OCR_ATTACH_THREAD_INPUT", default=False),
+        aggressive_focus=(
+            False
+            if foreground_only
+            else env_flag("WECHAT_WIN32_OCR_AGGRESSIVE_FOCUS", default=False)
+        ),
+        attach_thread_input=(
+            False
+            if foreground_only
+            else env_flag("WECHAT_WIN32_OCR_ATTACH_THREAD_INPUT", default=False)
+        ),
         debounce_seconds=env_float("WECHAT_WIN32_OCR_ACTIVATE_DEBOUNCE_SECONDS", 2.5),
     )
+    def reject_unmapped_focus_click(_x: int, _y: int) -> None:
+        raise RuntimeError(win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID)
+
     deps = win32_ocr_window_activation.ActivateWindowDependencies(
         user32=ctypes.windll.user32,
         win32gui=win32gui,
@@ -17377,8 +20806,10 @@ def activate_window(hwnd: int) -> None:
         require_active_ui_action_budget=require_active_ui_action_budget,
         humanized_action_sleep=humanized_action_sleep,
         coordinate_rpa_action=coordinate_rpa_action,
-        focus_click_fallback_enabled=focus_click_fallback_enabled,
-        click=click,
+        # A focus fallback click has no screenshot-bound target. Refuse it so
+        # every physical click remains behind the layout converter.
+        focus_click_fallback_enabled=lambda: False,
+        click=reject_unmapped_focus_click,
         monotonic=time.monotonic,
     )
     win32_ocr_window_activation.activate_window_with_dependencies(
@@ -17389,14 +20820,115 @@ def activate_window(hwnd: int) -> None:
     )
 
 
-def configure_dpi_awareness() -> None:
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
+def configure_dpi_awareness(
+    *,
+    user32: Any | None = None,
+    shcore: Any | None = None,
+) -> dict[str, Any]:
+    """Set and verify the process is actually per-monitor DPI aware."""
+
+    global _DPI_AWARENESS_STATUS
+    windll = getattr(ctypes, "windll", None)
+    user32_api = user32 if user32 is not None else getattr(windll, "user32", None)
+    shcore_api = shcore if shcore is not None else getattr(windll, "shcore", None)
+    attempts: list[dict[str, Any]] = []
+
+    if user32_api is not None and hasattr(user32_api, "SetProcessDpiAwarenessContext"):
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+            applied = bool(
+                user32_api.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            )
+            attempts.append(
+                {
+                    "method": "SetProcessDpiAwarenessContext",
+                    "requested": "per_monitor_aware_v2",
+                    "applied": applied,
+                }
+            )
+        except Exception as exc:
+            attempts.append(
+                {
+                    "method": "SetProcessDpiAwarenessContext",
+                    "requested": "per_monitor_aware_v2",
+                    "applied": False,
+                    "error": repr(exc),
+                }
+            )
+
+    if shcore_api is not None and hasattr(shcore_api, "SetProcessDpiAwareness"):
+        try:
+            result = int(shcore_api.SetProcessDpiAwareness(2))
+            attempts.append(
+                {
+                    "method": "SetProcessDpiAwareness",
+                    "requested": "per_monitor_aware",
+                    "result": result,
+                    "applied": result == 0,
+                }
+            )
+        except Exception as exc:
+            attempts.append(
+                {
+                    "method": "SetProcessDpiAwareness",
+                    "requested": "per_monitor_aware",
+                    "applied": False,
+                    "error": repr(exc),
+                }
+            )
+
+    awareness: int | None = None
+    query_method = ""
+    query_error = ""
+    if (
+        user32_api is not None
+        and hasattr(user32_api, "GetThreadDpiAwarenessContext")
+        and hasattr(user32_api, "GetAwarenessFromDpiAwarenessContext")
+    ):
+        try:
+            context = user32_api.GetThreadDpiAwarenessContext()
+            awareness = int(
+                user32_api.GetAwarenessFromDpiAwarenessContext(context)
+            )
+            query_method = "GetThreadDpiAwarenessContext"
+        except Exception as exc:
+            query_error = repr(exc)
+    if awareness is None and shcore_api is not None and hasattr(shcore_api, "GetProcessDpiAwareness"):
+        try:
+            value = ctypes.c_int(-1)
+            result = int(shcore_api.GetProcessDpiAwareness(None, ctypes.byref(value)))
+            if result == 0:
+                awareness = int(value.value)
+                query_method = "GetProcessDpiAwareness"
+            else:
+                query_error = f"GetProcessDpiAwareness returned {result}"
+        except Exception as exc:
+            query_error = repr(exc)
+
+    per_monitor_aware = awareness == 2
+    _DPI_AWARENESS_STATUS = {
+        "ok": per_monitor_aware,
+        "per_monitor_aware": per_monitor_aware,
+        "awareness": awareness,
+        "awareness_name": (
+            "per_monitor_aware"
+            if awareness == 2
+            else "system_aware"
+            if awareness == 1
+            else "unaware"
+            if awareness == 0
+            else "unverified"
+        ),
+        "query_method": query_method,
+        "query_error": query_error,
+        "attempts": attempts,
+    }
+    return dict(_DPI_AWARENESS_STATUS)
+
+
+def ensure_dpi_awareness_status() -> dict[str, Any]:
+    if not _DPI_AWARENESS_STATUS:
+        return configure_dpi_awareness()
+    return dict(_DPI_AWARENESS_STATUS)
 
 
 def ensure_left_button_released() -> None:
@@ -17415,130 +20947,141 @@ def ensure_left_button_released() -> None:
         pass
 
 
-def client_click(hwnd: int, x: int, y: int) -> None:
-    """Click a WeChat client coordinate without relying on global DPI math."""
-    click_x, click_y, jitter_meta = jitter_client_click_surface_point(hwnd, int(x), int(y))
-    require_active_ui_action_budget(
-        "client_click",
-        metadata={"hwnd": int(hwnd or 0), "x": click_x, "y": click_y, "jitter": jitter_meta},
+def client_click(
+    hwnd: int,
+    x: int,
+    y: int,
+    *,
+    bounds: list[int] | None = None,
+    expected_snapshot_id: str = "",
+) -> None:
+    """Stable API alias; coordinates are current screenshot coordinates only."""
+    human_window_image_click(
+        hwnd,
+        int(x),
+        int(y),
+        bounds=list(bounds or []),
+        expected_snapshot_id=expected_snapshot_id,
     )
-    activate_window(hwnd)
-    ensure_left_button_released()
-    lparam = ((int(click_y) & 0xFFFF) << 16) | (int(click_x) & 0xFFFF)
-    win32gui.SendMessage(hwnd, win32con.WM_MOUSEMOVE, 0, lparam)
-    humanized_action_sleep(20, 55)
-    win32gui.SendMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
-    humanized_action_sleep(45, 100)
-    win32gui.SendMessage(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
-    humanized_action_sleep(80, 170)
 
 
-def human_client_click(hwnd: int, x: int, y: int) -> None:
-    """Move the real cursor with small jitter before clicking a client point."""
-    click_x, click_y, jitter_meta = jitter_client_click_surface_point(hwnd, int(x), int(y))
-    require_active_ui_action_budget(
-        "human_client_click",
-        metadata={"hwnd": int(hwnd or 0), "x": click_x, "y": click_y, "jitter": jitter_meta},
+def human_client_click(
+    hwnd: int,
+    x: int,
+    y: int,
+    *,
+    bounds: list[int] | None = None,
+    expected_snapshot_id: str = "",
+) -> None:
+    """Click a screenshot-space point through the single layout-bound path.
+
+    The public name remains for the stable Sidecar API; it no longer accepts
+    or converts an independent client-coordinate system.
+    """
+    human_window_image_click(
+        hwnd,
+        int(x),
+        int(y),
+        bounds=list(bounds or []),
+        expected_snapshot_id=expected_snapshot_id,
     )
-    activate_window(hwnd)
-    ensure_left_button_released()
-    left_down_sent = False
-    try:
-        screen_x, screen_y = client_to_screen(hwnd, int(click_x), int(click_y))
-        start_x, start_y = win32api.GetCursorPos()
-        steps = random.randint(5, 9)
-        for step in range(1, steps + 1):
-            ratio = step / steps
-            ease = ratio * ratio * (3 - 2 * ratio)
-            jitter_x = random.randint(-2, 2) if step < steps else 0
-            jitter_y = random.randint(-2, 2) if step < steps else 0
-            next_x = int(start_x + (screen_x - start_x) * ease) + jitter_x
-            next_y = int(start_y + (screen_y - start_y) * ease) + jitter_y
-            win32api.SetCursorPos((next_x, next_y))
-            time.sleep(random.uniform(0.015, 0.045))
-        time.sleep(random.uniform(0.04, 0.12))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        left_down_sent = True
-        time.sleep(random.uniform(0.05, 0.12))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-        left_down_sent = False
-        time.sleep(random.uniform(0.12, 0.28))
-    except Exception:
-        # Some desktop policies deny SetCursorPos; fall back to PostMessage clicks.
-        client_click(hwnd, click_x, click_y)
-    finally:
-        if left_down_sent:
-            ensure_left_button_released()
 
 
-def human_window_image_hover(hwnd: int, x: int, y: int) -> dict[str, Any]:
+def human_window_image_hover(hwnd: int, x: int, y: int, *, expected_snapshot_id: str = "") -> dict[str, Any]:
     """Move the real cursor toward a screenshot-space point without clicking."""
-    target_x, target_y, jitter_meta = jitter_window_image_click_surface_point(hwnd, int(x), int(y))
+    mapped, failure = _map_window_image_target(hwnd, int(x), int(y), expected_snapshot_id=expected_snapshot_id)
+    if failure:
+        return failure
+    assert mapped is not None
+    target_x, target_y = mapped["image_point"]
+    screen_x, screen_y = mapped["screen_point"]
     require_active_ui_action_budget(
         "human_window_image_hover",
-        metadata={"hwnd": int(hwnd or 0), "x": target_x, "y": target_y, "jitter": jitter_meta},
+        metadata={
+            "hwnd": int(hwnd or 0),
+            "x": target_x,
+            "y": target_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        },
     )
-    activate_window(hwnd)
     ensure_left_button_released()
     try:
-        left, top, _right, _bottom = win32gui.GetWindowRect(hwnd)
-        screen_x = int(left) + int(target_x)
-        screen_y = int(top) + int(target_y)
-        start_x, start_y = win32api.GetCursorPos()
-        steps = random.randint(8, 14)
-        for step in range(1, steps + 1):
-            ratio = step / steps
-            ease = ratio * ratio * (3 - 2 * ratio)
-            drift_x = random.randint(-3, 3) if step < steps else 0
-            drift_y = random.randint(-3, 3) if step < steps else 0
-            next_x = int(start_x + (screen_x - start_x) * ease) + drift_x
-            next_y = int(start_y + (screen_y - start_y) * ease) + drift_y
-            win32api.SetCursorPos((next_x, next_y))
-            time.sleep(random.uniform(0.018, 0.055))
-        time.sleep(random.uniform(0.18, 0.55))
-        return {"ok": True, "x": target_x, "y": target_y, "screen_x": screen_x, "screen_y": screen_y, "steps": steps, "jitter": jitter_meta}
+        result = human_screen_hover(screen_x, screen_y, action_name="human_window_image_hover")
+        return {
+            **result,
+            "x": target_x,
+            "y": target_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+            "frame_id": mapped.get("frame_id"),
+        }
     except Exception as exc:
-        return {"ok": False, "x": target_x, "y": target_y, "error": repr(exc), "jitter": jitter_meta}
+        return {
+            "ok": False,
+            "x": target_x,
+            "y": target_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "error": repr(exc),
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        }
 
 
-def human_window_image_click(hwnd: int, x: int, y: int) -> None:
+def human_window_image_click(
+    hwnd: int,
+    x: int,
+    y: int,
+    *,
+    bounds: list[int] | None = None,
+    expected_snapshot_id: str = "",
+) -> dict[str, Any]:
     """Click a point measured in the same coordinate space as screenshots."""
-    click_x, click_y, jitter_meta = jitter_window_image_click_surface_point(hwnd, int(x), int(y))
+    if not isinstance(bounds, list) or len(bounds) < 4:
+        raise RuntimeError(f"{win32_ocr_layout.ERROR_COORDINATE_MAPPING_INVALID}:target_bounds_missing")
+    mapped, failure = _map_window_image_target(
+        hwnd,
+        int(x),
+        int(y),
+        bounds=list(bounds),
+        expected_snapshot_id=expected_snapshot_id,
+    )
+    if failure:
+        raise RuntimeError(f"{failure.get('error_code')}: {failure.get('reason')}")
+    assert mapped is not None
+    click_x, click_y = mapped["image_point"]
+    screen_x, screen_y = mapped["screen_point"]
     require_active_ui_action_budget(
         "human_window_image_click",
-        metadata={"hwnd": int(hwnd or 0), "x": click_x, "y": click_y, "jitter": jitter_meta},
+        metadata={
+            "hwnd": int(hwnd or 0),
+            "x": click_x,
+            "y": click_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        },
     )
-    activate_window(hwnd)
+    invalidate_layout_snapshot(hwnd, reason="physical_click_started")
     ensure_left_button_released()
-    left_down_sent = False
-    try:
-        left, top, _right, _bottom = win32gui.GetWindowRect(hwnd)
-        screen_x = int(left) + int(click_x)
-        screen_y = int(top) + int(click_y)
-        start_x, start_y = win32api.GetCursorPos()
-        steps = random.randint(5, 9)
-        for step in range(1, steps + 1):
-            ratio = step / steps
-            ease = ratio * ratio * (3 - 2 * ratio)
-            jitter_x = random.randint(-2, 2) if step < steps else 0
-            jitter_y = random.randint(-2, 2) if step < steps else 0
-            next_x = int(start_x + (screen_x - start_x) * ease) + jitter_x
-            next_y = int(start_y + (screen_y - start_y) * ease) + jitter_y
-            win32api.SetCursorPos((next_x, next_y))
-            time.sleep(random.uniform(0.015, 0.045))
-        time.sleep(random.uniform(0.04, 0.12))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        left_down_sent = True
-        time.sleep(random.uniform(0.05, 0.12))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-        left_down_sent = False
-        time.sleep(random.uniform(0.12, 0.28))
-    except Exception:
-        screen_x, screen_y = client_to_screen(hwnd, int(click_x), int(click_y))
-        click(screen_x, screen_y)
-    finally:
-        if left_down_sent:
-            ensure_left_button_released()
+    result = human_screen_click_in_bounds(
+        screen_x,
+        screen_y,
+        bounds=list(mapped["screen_bounds"]),
+        action_name="human_window_image_click",
+    )
+    if not result.get("ok"):
+        raise RuntimeError(str(result.get("error") or "bounded_screen_click_failed"))
+    return {
+        "ok": True,
+        "image_point": [int(click_x), int(click_y)],
+        "screen_point": [int(screen_x), int(screen_y)],
+        "screen_bounds": list(mapped["screen_bounds"]),
+        "layout_snapshot_id": str(mapped.get("layout_snapshot_id") or ""),
+        "frame_id": str(mapped.get("frame_id") or ""),
+    }
 
 
 def human_window_image_click_in_bounds(
@@ -17548,56 +21091,70 @@ def human_window_image_click_in_bounds(
     *,
     bounds: list[int],
     action_name: str = "human_window_image_click_in_bounds",
+    expected_snapshot_id: str = "",
+    preserve_layout_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Click a screenshot-space point, clamped to a known safe window rectangle."""
-    raw_x, raw_y, jitter_meta = jitter_window_image_click_surface_point(hwnd, int(x), int(y))
-    click_x, click_y = clamp_point_to_bounds(raw_x, raw_y, bounds)
+    mapped, failure = _map_window_image_target(
+        hwnd,
+        int(x),
+        int(y),
+        bounds=list(bounds or []),
+        expected_snapshot_id=expected_snapshot_id,
+    )
+    if failure:
+        return failure
+    assert mapped is not None
+    click_x, click_y = mapped["image_point"]
+    screen_x, screen_y = mapped["screen_point"]
     require_active_ui_action_budget(
         action_name,
-        metadata={"hwnd": int(hwnd or 0), "x": click_x, "y": click_y, "bounds": bounds, "jitter": jitter_meta},
-    )
-    activate_window(hwnd)
-    ensure_left_button_released()
-    left_down_sent = False
-    try:
-        left, top, _right, _bottom = win32gui.GetWindowRect(hwnd)
-        screen_x = int(left) + int(click_x)
-        screen_y = int(top) + int(click_y)
-        start_x, start_y = win32api.GetCursorPos()
-        steps = random.randint(6, 11)
-        for step in range(1, steps + 1):
-            ratio = step / steps
-            ease = ratio * ratio * (3 - 2 * ratio)
-            jitter_x = random.randint(-2, 2) if step < steps else 0
-            jitter_y = random.randint(-2, 2) if step < steps else 0
-            next_x = int(start_x + (screen_x - start_x) * ease) + jitter_x
-            next_y = int(start_y + (screen_y - start_y) * ease) + jitter_y
-            win32api.SetCursorPos((next_x, next_y))
-            time.sleep(random.uniform(0.016, 0.052))
-        time.sleep(random.uniform(0.08, 0.22))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        left_down_sent = True
-        time.sleep(random.uniform(0.055, 0.145))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-        left_down_sent = False
-        time.sleep(random.uniform(0.16, 0.34))
-        return {
-            "ok": True,
+        metadata={
+            "hwnd": int(hwnd or 0),
             "x": click_x,
             "y": click_y,
             "screen_x": screen_x,
             "screen_y": screen_y,
-            "raw_x": raw_x,
-            "raw_y": raw_y,
             "bounds": bounds,
-            "steps": steps,
-            "jitter": jitter_meta,
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        },
+    )
+    if not preserve_layout_snapshot:
+        invalidate_layout_snapshot(hwnd, reason="physical_click_started")
+    ensure_left_button_released()
+    try:
+        result = human_screen_click_in_bounds(
+            screen_x,
+            screen_y,
+            bounds=list(mapped["screen_bounds"]),
+            action_name=action_name,
+        )
+        return {
+            **result,
+            "x": click_x,
+            "y": click_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "raw_x": int(x),
+            "raw_y": int(y),
+            "bounds": bounds,
+            "image_bounds": mapped.get("image_bounds"),
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+            "frame_id": mapped.get("frame_id"),
         }
     except Exception as exc:
-        return {"ok": False, "x": click_x, "y": click_y, "bounds": bounds, "error": repr(exc), "jitter": jitter_meta}
+        return {
+            "ok": False,
+            "x": click_x,
+            "y": click_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "bounds": bounds,
+            "error": repr(exc),
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        }
     finally:
-        if left_down_sent:
-            ensure_left_button_released()
+        ensure_left_button_released()
 
 
 def human_window_image_right_click_in_bounds(
@@ -17607,21 +21164,37 @@ def human_window_image_right_click_in_bounds(
     *,
     bounds: list[int],
     action_name: str = "human_window_image_right_click_in_bounds",
+    expected_snapshot_id: str = "",
 ) -> dict[str, Any]:
     """Right-click a screenshot-space point, clamped to a known safe window rectangle."""
-    raw_x, raw_y, jitter_meta = jitter_window_image_click_surface_point(hwnd, int(x), int(y))
-    click_x, click_y = clamp_point_to_bounds(raw_x, raw_y, bounds)
+    mapped, failure = _map_window_image_target(
+        hwnd,
+        int(x),
+        int(y),
+        bounds=list(bounds or []),
+        expected_snapshot_id=expected_snapshot_id,
+    )
+    if failure:
+        return failure
+    assert mapped is not None
+    click_x, click_y = mapped["image_point"]
+    screen_x, screen_y = mapped["screen_point"]
     require_active_ui_action_budget(
         action_name,
-        metadata={"hwnd": int(hwnd or 0), "x": click_x, "y": click_y, "bounds": bounds, "jitter": jitter_meta},
+        metadata={
+            "hwnd": int(hwnd or 0),
+            "x": click_x,
+            "y": click_y,
+            "screen_x": screen_x,
+            "screen_y": screen_y,
+            "bounds": bounds,
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        },
     )
-    activate_window(hwnd)
+    invalidate_layout_snapshot(hwnd, reason="physical_right_click_started")
     ensure_left_button_released()
     right_down_sent = False
     try:
-        left, top, _right, _bottom = win32gui.GetWindowRect(hwnd)
-        screen_x = int(left) + int(click_x)
-        screen_y = int(top) + int(click_y)
         start_x, start_y = win32api.GetCursorPos()
         steps = random.randint(6, 11)
         for step in range(1, steps + 1):
@@ -17646,14 +21219,22 @@ def human_window_image_right_click_in_bounds(
             "y": click_y,
             "screen_x": screen_x,
             "screen_y": screen_y,
-            "raw_x": raw_x,
-            "raw_y": raw_y,
+            "raw_x": int(x),
+            "raw_y": int(y),
             "bounds": bounds,
             "steps": steps,
-            "jitter": jitter_meta,
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+            "frame_id": mapped.get("frame_id"),
         }
     except Exception as exc:
-        return {"ok": False, "x": click_x, "y": click_y, "bounds": bounds, "error": repr(exc), "jitter": jitter_meta}
+        return {
+            "ok": False,
+            "x": click_x,
+            "y": click_y,
+            "bounds": bounds,
+            "error": repr(exc),
+            "layout_snapshot_id": mapped.get("layout_snapshot_id"),
+        }
     finally:
         if right_down_sent:
             try:
@@ -17683,39 +21264,6 @@ def human_screen_hover(x: int, y: int, *, action_name: str = "human_screen_hover
         return {"ok": True, "screen_x": target_x, "screen_y": target_y, "steps": steps, "jitter": jitter_meta}
     except Exception as exc:
         return {"ok": False, "screen_x": target_x, "screen_y": target_y, "error": repr(exc), "jitter": jitter_meta}
-
-
-def human_screen_click(x: int, y: int, *, action_name: str = "human_screen_click") -> dict[str, Any]:
-    """Click a screen-space point after a short human-like cursor movement."""
-    target_x, target_y, jitter_meta = jitter_screen_click_surface_point(int(x), int(y))
-    require_active_ui_action_budget(action_name, metadata={"x": target_x, "y": target_y, "jitter": jitter_meta})
-    ensure_left_button_released()
-    left_down_sent = False
-    try:
-        start_x, start_y = win32api.GetCursorPos()
-        steps = random.randint(4, 8)
-        for step in range(1, steps + 1):
-            ratio = step / steps
-            ease = ratio * ratio * (3 - 2 * ratio)
-            drift_x = random.randint(-2, 2) if step < steps else 0
-            drift_y = random.randint(-2, 2) if step < steps else 0
-            next_x = int(start_x + (target_x - start_x) * ease) + drift_x
-            next_y = int(start_y + (target_y - start_y) * ease) + drift_y
-            win32api.SetCursorPos((next_x, next_y))
-            time.sleep(random.uniform(0.016, 0.05))
-        time.sleep(random.uniform(0.08, 0.22))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-        left_down_sent = True
-        time.sleep(random.uniform(0.055, 0.14))
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-        left_down_sent = False
-        time.sleep(random.uniform(0.16, 0.34))
-        return {"ok": True, "screen_x": target_x, "screen_y": target_y, "steps": steps, "jitter": jitter_meta}
-    except Exception as exc:
-        return {"ok": False, "screen_x": target_x, "screen_y": target_y, "error": repr(exc), "jitter": jitter_meta}
-    finally:
-        if left_down_sent:
-            ensure_left_button_released()
 
 
 def human_screen_click_in_bounds(
@@ -17770,25 +21318,9 @@ def human_screen_click_in_bounds(
             ensure_left_button_released()
 
 
-def client_to_screen(hwnd: int, x: int, y: int) -> tuple[int, int]:
-    point = wintypes.POINT(int(x), int(y))
-    ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(point))
-    return int(point.x), int(point.y)
-
-
-def click(x: int, y: int) -> None:
-    click_x, click_y, jitter_meta = jitter_screen_click_surface_point(int(x), int(y))
-    require_active_ui_action_budget("screen_click", metadata={"x": click_x, "y": click_y, "jitter": jitter_meta})
-    ensure_left_button_released()
-    win32api.SetCursorPos((int(click_x), int(click_y)))
-    humanized_action_sleep(20, 55)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    humanized_action_sleep(35, 85)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-    ensure_left_button_released()
-
-
-def hotkey(modifier: int, key: int) -> None:
+def hotkey(modifier: int, key: int, *, invalidate_layout: bool = True) -> None:
+    if invalidate_layout:
+        invalidate_all_layout_snapshots(reason="keyboard_input_started")
     coordinate_rpa_action("hotkey", metadata={"modifier": int(modifier), "key": int(key)})
     win32api.keybd_event(modifier, 0, 0, 0)
     humanized_action_sleep(16, 42)
@@ -17799,7 +21331,9 @@ def hotkey(modifier: int, key: int) -> None:
     humanized_action_sleep(8, 28)
 
 
-def key_press(key: int) -> None:
+def key_press(key: int, *, invalidate_layout: bool = True) -> None:
+    if invalidate_layout:
+        invalidate_all_layout_snapshots(reason="keyboard_input_started")
     coordinate_rpa_action("key_press", metadata={"key": int(key)})
     win32api.keybd_event(key, 0, 0, 0)
     humanized_action_sleep(24, 70)
@@ -17893,13 +21427,33 @@ def ensure_quick_login_if_available(
             "reason": "quick_login_detected_no_auto_enter",
         }
     enter_item = next((item for item in ocr_items if "进入微信" in str(item.get("text") or "")), None)
-    if enter_item:
-        click_x = int(float(enter_item.get("center_x") or (geometry["width"] * 0.5)))
-        click_y = int(float(enter_item.get("center_y") or (geometry["height"] * 0.74)))
-    else:
-        click_x = int(geometry["width"] * 0.5)
-        click_y = int(geometry["height"] * 0.74)
-    human_client_click(hwnd, click_x, click_y)
+    if not enter_item:
+        return {
+            "attempted": False,
+            "detected": True,
+            "auto_enter_enabled": True,
+            "geometry": geometry,
+            "screenshot_path": path,
+            "reason": "WECHAT_UI_LAYOUT_UNRESOLVED",
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_UNRESOLVED,
+        }
+    click_x = int(float(enter_item.get("center_x") or 0))
+    click_y = int(float(enter_item.get("center_y") or 0))
+    enter_bounds = [
+        int(float(enter_item.get("left") or click_x)),
+        int(float(enter_item.get("top") or click_y)),
+        int(float(enter_item.get("right") or click_x)),
+        int(float(enter_item.get("bottom") or click_y)),
+    ]
+    human_client_click(
+        hwnd,
+        click_x,
+        click_y,
+        bounds=enter_bounds,
+        expected_snapshot_id=str(
+            (layout_snapshot_metadata(hwnd).get("snapshot") or {}).get("layout_snapshot_id") or ""
+        ),
+    )
     humanized_action_sleep(500, 850)
     return {
         "attempted": True,
@@ -17910,105 +21464,113 @@ def ensure_quick_login_if_available(
         "screenshot_path": path,
         "reason": "quick_login_enter_clicked",
     }
-def session_split_x(width: int) -> int:
-    return win32_ocr_geometry.session_split_x(width)
-
-
-def chat_header_cutoff_y(height: int) -> int:
-    return win32_ocr_geometry.chat_header_cutoff_y(height)
-
-
-def active_chat_title_cutoff_y(height: int) -> int:
-    return win32_ocr_geometry.active_chat_title_cutoff_y(height)
-
-
-def active_chat_title_top_cutoff_y(height: int) -> int:
-    return win32_ocr_geometry.active_chat_title_top_cutoff_y(height)
-
-
-def active_chat_title_left_x(width: int) -> int:
-    return win32_ocr_geometry.active_chat_title_left_x(width)
-
-
-def active_chat_title_right_x(width: int) -> int:
-    return win32_ocr_geometry.active_chat_title_right_x(width)
-
-
-def active_chat_title_top_y(height: int) -> int:
-    return win32_ocr_geometry.active_chat_title_top_y(height)
-
-
-def active_chat_title_bottom_y(height: int) -> int:
-    return win32_ocr_geometry.active_chat_title_bottom_y(height)
-
-
-def search_box_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    return win32_ocr_geometry.search_box_point_for_geometry(geometry)
-
-
-def sidebar_search_input_focus_point_for_geometry(geometry: dict[str, Any]) -> tuple[int, int]:
-    """Return a point inside the sidebar search text-input area.
-
-    The historical search-box point is also used as a geometry reference for
-    the nearby plus-entry locator. Keep that contract stable, and use this
-    separate point when the intent is to focus the search input itself.
-    """
-    anchor_x, anchor_y = search_box_point_for_geometry(geometry)
-    width = int(geometry.get("width") or 0)
-    split_x = session_split_x(width)
-    minimum = max(96, int(anchor_x) + 42)
-    maximum = max(minimum, min(split_x - 96, int(anchor_x) + 110))
-    focus_x = bounded_int(
-        int(split_x * 0.52),
-        default=int(anchor_x) + 68,
-        minimum=minimum,
-        maximum=maximum,
-    )
-    return focus_x, int(anchor_y)
-
-
-def session_click_x_for_geometry(geometry: dict[str, Any]) -> int:
-    return win32_ocr_geometry.session_click_x_for_geometry(geometry)
-
-
-def normalize_wechat_window(hwnd: int) -> dict[str, Any]:
-    enabled = env_flag("WECHAT_WIN32_OCR_WINDOW_NORMALIZE", default=True)
-    before = get_window_geometry(hwnd)
-    dpi_scale = window_dpi_scale(hwnd)
-    if not enabled:
-        return {"ok": True, "enabled": False, "applied": False, "before": before}
-
-    enforce_recommended = env_flag("WECHAT_WIN32_OCR_ENFORCE_RECOMMENDED_WINDOW", default=True)
-    fixed_origin = env_flag("WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN", default=False)
+def screen_work_area(hwnd: int = 0) -> dict[str, int]:
+    """Return the HWND monitor work area; never substitute the primary screen."""
     try:
         user32 = ctypes.windll.user32
-        screen_width = int(user32.GetSystemMetrics(0) or 0)
-        screen_height = int(user32.GetSystemMetrics(1) or 0)
-        screen_metrics_available = True
+        if int(hwnd or 0) > 0 and hasattr(user32, "MonitorFromWindow") and hasattr(user32, "GetMonitorInfoW"):
+            monitor_default_to_nearest = 2
+            monitor = user32.MonitorFromWindow(int(hwnd), monitor_default_to_nearest)
+            if monitor:
+                class MONITORINFO(ctypes.Structure):
+                    _fields_ = [
+                        ("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD),
+                    ]
+
+                info = MONITORINFO()
+                info.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                    return {
+                        "left": int(info.rcWork.left),
+                        "top": int(info.rcWork.top),
+                        "right": int(info.rcWork.right),
+                        "bottom": int(info.rcWork.bottom),
+                        "width": max(0, int(info.rcWork.right - info.rcWork.left)),
+                        "height": max(0, int(info.rcWork.bottom - info.rcWork.top)),
+                        "source": "MonitorFromWindow_GetMonitorInfoW",
+                    }
     except Exception:
-        screen_width = 0
-        screen_height = 0
-        screen_metrics_available = False
+        pass
+    return {
+        "left": 0,
+        "top": 0,
+        "right": 0,
+        "bottom": 0,
+        "width": 0,
+        "height": 0,
+        "source": "current_monitor_work_area_unavailable",
+    }
+
+
+def normalize_wechat_window(hwnd: int, *, allow_move: bool = True) -> dict[str, Any]:
+    before = get_window_geometry(hwnd)
+    before_client = get_window_client_geometry(hwnd)
+    dpi_scale = window_dpi_scale(hwnd)
+
+    enforce_recommended = True
+    fixed_origin = True
+    # Normalization can move or resize the window. Any frame captured before
+    # this gate is therefore unusable even when the planner later decides no
+    # physical MoveWindow call is necessary.
+    invalidate_layout_snapshot(hwnd, reason="window_normalization_started")
+    try:
+        is_maximized = bool(win32gui.IsZoomed(hwnd))
+    except Exception:
+        is_maximized = False
+    if is_maximized:
+        if not allow_move:
+            return {
+                "ok": False,
+                "enabled": True,
+                "applied": False,
+                "before": before,
+                "dpi_scale": dpi_scale,
+                "fixed_origin": fixed_origin,
+                "error_code": win32_ocr_layout.ERROR_LAYOUT_STALE,
+                "reason": "window_maximized_during_active_flow",
+            }
+        try:
+            win32gui.ShowWindow(hwnd, getattr(win32con, "SW_RESTORE", 9))
+            humanized_action_sleep(90, 180)
+            before = get_window_geometry(hwnd)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "enabled": True,
+                "applied": False,
+                "before": before,
+                "dpi_scale": dpi_scale,
+                "fixed_origin": fixed_origin,
+                "error": repr(exc),
+                "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+                "reason": "restore_from_maximized_failed",
+            }
+    work_area = screen_work_area(hwnd)
+    screen_width = int(work_area.get("width") or 0)
+    screen_height = int(work_area.get("height") or 0)
+    screen_metrics_available = screen_width > 0 and screen_height > 0
+    if not screen_metrics_available:
+        return {
+            "ok": False,
+            "enabled": True,
+            "applied": False,
+            "before": before,
+            "dpi_scale": dpi_scale,
+            "fixed_origin": fixed_origin,
+            "work_area": work_area,
+            "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+            "reason": "screen_work_area_unavailable",
+        }
 
     plan = win32_ocr_window_actions.plan_normalize_wechat_window(
         before,
-        enabled=True,
         dpi_scale=dpi_scale,
-        requested_width=os.getenv("WECHAT_WIN32_OCR_WINDOW_WIDTH"),
-        requested_height=os.getenv("WECHAT_WIN32_OCR_WINDOW_HEIGHT"),
-        requested_left=os.getenv("WECHAT_WIN32_OCR_WINDOW_LEFT"),
-        requested_top=os.getenv("WECHAT_WIN32_OCR_WINDOW_TOP"),
-        enforce_recommended=enforce_recommended,
-        fixed_origin=fixed_origin,
-        screen_width=screen_width,
-        screen_height=screen_height,
-        screen_metrics_available=screen_metrics_available,
-        default_width=DEFAULT_SAFE_WINDOW_WIDTH,
-        default_height=DEFAULT_SAFE_WINDOW_HEIGHT,
-        min_width=MIN_SAFE_WINDOW_WIDTH,
-        min_height=MIN_SAFE_WINDOW_HEIGHT,
-        max_width=MAX_SAFE_WINDOW_WIDTH,
-        max_height=MAX_SAFE_WINDOW_HEIGHT,
+        work_area=work_area,
+        minimum_client_width=MIN_SAFE_WINDOW_WIDTH,
+        minimum_client_height=MIN_SAFE_WINDOW_HEIGHT,
     )
     left = int(plan.get("left") or 0)
     top = int(plan.get("top") or 0)
@@ -18017,14 +21579,35 @@ def normalize_wechat_window(hwnd: int) -> dict[str, Any]:
     effective_target = dict(plan.get("target") or {})
     requested_target = dict(plan.get("requested_target") or {})
     recommended_floor_applied = bool(plan.get("recommended_floor_applied"))
-    resolution_scale = float(plan.get("resolution_scale") or 1.0)
-    if not bool(plan.get("move")):
+    resolution_scale = float(plan.get("fit_scale") or 1.0)
+
+    def verify_normalized_geometry(
+        after_geometry: dict[str, Any],
+        after_client_geometry: dict[str, Any],
+        after_dpi_scale: float,
+    ) -> tuple[bool, str]:
+        geometry_matches = (
+            abs(int(after_geometry.get("left") or 0) - left) <= 6
+            and abs(int(after_geometry.get("top") or 0) - top) <= 6
+            and abs(int(after_geometry.get("width") or 0) - safe_width) <= 6
+            and abs(int(after_geometry.get("height") or 0) - safe_height) <= 6
+        )
+        if not geometry_matches:
+            return False, "window_geometry_did_not_match_normalization_target"
+        if abs(float(after_dpi_scale or 0.0) - float(dpi_scale or 0.0)) > 0.01:
+            return False, "window_dpi_changed_during_normalization"
+        client_width = int(after_client_geometry.get("width") or 0)
+        client_height = int(after_client_geometry.get("height") or 0)
+        if client_width < MIN_SAFE_WINDOW_WIDTH or client_height < MIN_SAFE_WINDOW_HEIGHT:
+            return False, "window_client_geometry_below_700x720_after_normalization"
+        return True, "normalized_geometry_verified"
+
+    if not bool(plan.get("ok")):
         return {
-            "ok": True,
+            "ok": False,
             "enabled": True,
             "applied": False,
             "before": before,
-            "after": before,
             "target": effective_target,
             "requested_target": requested_target,
             "dpi_scale": dpi_scale,
@@ -18033,6 +21616,74 @@ def normalize_wechat_window(hwnd: int) -> dict[str, Any]:
             "recommended_floor_applied": recommended_floor_applied,
             "fixed_origin": fixed_origin,
             "screen": {"width": screen_width, "height": screen_height},
+            "work_area": work_area,
+            "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+            "reason": str(plan.get("reason") or "window_normalization_plan_failed"),
+        }
+    if bool(plan.get("move")) and not allow_move:
+        return {
+            "ok": False,
+            "enabled": True,
+            "applied": False,
+            "before": before,
+            "before_client": before_client,
+            "target": effective_target,
+            "requested_target": requested_target,
+            "dpi_scale": dpi_scale,
+            "resolution_scale": resolution_scale,
+            "fixed_origin": fixed_origin,
+            "screen": {"width": screen_width, "height": screen_height},
+            "work_area": work_area,
+            "error_code": win32_ocr_layout.ERROR_LAYOUT_STALE,
+            "reason": "window_geometry_changed_during_active_flow",
+        }
+    if not bool(plan.get("move")):
+        after = get_window_geometry(hwnd)
+        after_client = get_window_client_geometry(hwnd)
+        after_dpi_scale = window_dpi_scale(hwnd)
+        matches_plan, verification_reason = verify_normalized_geometry(
+            after,
+            after_client,
+            after_dpi_scale,
+        )
+        if not matches_plan:
+            return {
+                "ok": False,
+                "enabled": True,
+                "applied": False,
+                "before": before,
+                "before_client": before_client,
+                "after": after,
+                "after_client": after_client,
+                "after_dpi_scale": after_dpi_scale,
+                "target": effective_target,
+                "requested_target": requested_target,
+                "dpi_scale": dpi_scale,
+                "resolution_scale": resolution_scale,
+                "fixed_origin": fixed_origin,
+                "screen": {"width": screen_width, "height": screen_height},
+                "work_area": work_area,
+                "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+                "reason": verification_reason,
+            }
+        return {
+            "ok": True,
+            "enabled": True,
+            "applied": False,
+            "before": before,
+            "before_client": before_client,
+            "after": after,
+            "after_client": after_client,
+            "after_dpi_scale": after_dpi_scale,
+            "target": effective_target,
+            "requested_target": requested_target,
+            "dpi_scale": dpi_scale,
+            "resolution_scale": resolution_scale,
+            "enforce_recommended": enforce_recommended,
+            "recommended_floor_applied": recommended_floor_applied,
+            "fixed_origin": fixed_origin,
+            "screen": {"width": screen_width, "height": screen_height},
+            "work_area": work_area,
             "reason": "already_near_target",
         }
 
@@ -18040,18 +21691,50 @@ def normalize_wechat_window(hwnd: int) -> dict[str, Any]:
         win32gui.MoveWindow(hwnd, left, top, safe_width, safe_height, True)
         humanized_action_sleep(90, 180)
         after = get_window_geometry(hwnd)
+        after_client = get_window_client_geometry(hwnd)
+        after_dpi_scale = window_dpi_scale(hwnd)
         applied = (
             abs(int(after.get("width") or 0) - int(before.get("width") or 0)) > 4
             or abs(int(after.get("height") or 0) - int(before.get("height") or 0)) > 4
             or abs(int(after.get("left") or 0) - int(before.get("left") or 0)) > 4
             or abs(int(after.get("top") or 0) - int(before.get("top") or 0)) > 4
         )
+        matches_plan, verification_reason = verify_normalized_geometry(
+            after,
+            after_client,
+            after_dpi_scale,
+        )
+        if not matches_plan:
+            return {
+                "ok": False,
+                "enabled": True,
+                "applied": applied,
+                "before": before,
+                "before_client": before_client,
+                "after": after,
+                "after_client": after_client,
+                "after_dpi_scale": after_dpi_scale,
+                "target": effective_target,
+                "requested_target": requested_target,
+                "dpi_scale": dpi_scale,
+                "resolution_scale": resolution_scale,
+                "enforce_recommended": enforce_recommended,
+                "recommended_floor_applied": recommended_floor_applied,
+                "fixed_origin": fixed_origin,
+                "screen": {"width": screen_width, "height": screen_height},
+                "work_area": work_area,
+                "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
+                "reason": verification_reason,
+            }
         return {
             "ok": True,
             "enabled": True,
             "applied": applied,
             "before": before,
+            "before_client": before_client,
             "after": after,
+            "after_client": after_client,
+            "after_dpi_scale": after_dpi_scale,
             "target": effective_target,
             "requested_target": requested_target,
             "dpi_scale": dpi_scale,
@@ -18060,6 +21743,7 @@ def normalize_wechat_window(hwnd: int) -> dict[str, Any]:
             "recommended_floor_applied": recommended_floor_applied,
             "fixed_origin": fixed_origin,
             "screen": {"width": screen_width, "height": screen_height},
+            "work_area": work_area,
             "reason": "normalized" if applied else "move_attempt_no_change",
         }
     except Exception as exc:
@@ -18076,6 +21760,7 @@ def normalize_wechat_window(hwnd: int) -> dict[str, Any]:
             "recommended_floor_applied": recommended_floor_applied,
             "fixed_origin": fixed_origin,
             "error": repr(exc),
+            "error_code": win32_ocr_layout.ERROR_WINDOW_NORMALIZATION_FAILED,
             "reason": "normalize_failed",
         }
 
@@ -18127,6 +21812,7 @@ def args_for_daemon_request(request: dict[str, Any]) -> list[str]:
         ("selected_pre_observation_id", "--selected-pre-observation-id"),
         ("selected_action_token", "--selected-action-token"),
         ("selected_target_fingerprint", "--selected-target-fingerprint"),
+        ("message_viewport_change_digest", "--message-viewport-change-digest"),
     ):
         value = str(request.get(key) or "").strip()
         if action == "voice-transcribe" and value:
@@ -18228,6 +21914,23 @@ def args_for_daemon_request(request: dict[str, Any]) -> list[str]:
             argv.append("--restore-to-latest")
         elif request.get("restore_to_latest") is False:
             argv.append("--no-restore-to-latest")
+    if (
+        action in {"messages", "open-chat"}
+        and request.get("chat_fact_roi_ocr") is True
+    ):
+        argv.append("--chat-fact-roi-ocr")
+    same_frame_evidence = request.get("same_frame_full_ocr_evidence")
+    if action == "messages" and isinstance(same_frame_evidence, dict):
+        argv.extend(
+            [
+                "--same-frame-full-ocr-evidence",
+                json.dumps(
+                    same_frame_evidence,
+                    ensure_ascii=True,
+                    sort_keys=True,
+                ),
+            ]
+        )
     artifact_dir = str(request.get("artifact_dir") or "").strip()
     if artifact_dir:
         argv.extend(["--artifact-dir", artifact_dir])
@@ -18275,6 +21978,7 @@ def run_daemon_loop() -> int:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = old_value
+        payload = sanitize_sidecar_contract_output(payload)
         print(json.dumps(payload, ensure_ascii=True), flush=True)
     return 0
 
@@ -18291,6 +21995,7 @@ def run_sidecar_cli(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--selected-pre-observation-id", default="")
     parser.add_argument("--selected-action-token", default="")
     parser.add_argument("--selected-target-fingerprint", default="")
+    parser.add_argument("--message-viewport-change-digest", default="")
     parser.add_argument("--target", help="Chat name for messages/send.")
     parser.add_argument("--session-key", default="", help="Internal session key for row-level RPA targeting.")
     parser.add_argument("--target-mode", default="", help="Targeting mode for messages, e.g. search_by_remark_code.")
@@ -18332,6 +22037,22 @@ def run_sidecar_cli(argv: list[str] | None = None) -> dict[str, Any]:
         help="Skip rate guard reservation for controlled loopback simulation only.",
     )
     parser.add_argument("--history-load-times", type=int, default=0, help="Scroll upward this many times before reading messages.")
+    parser.add_argument(
+        "--chat-fact-roi-ocr",
+        action="store_true",
+        help=(
+            "For one-frame C3 pre-send reads, OCR only the calibrated title, "
+            "message viewport and input regions of the captured frame."
+        ),
+    )
+    parser.add_argument(
+        "--same-frame-full-ocr-evidence",
+        default="",
+        help=(
+            "Authenticated JSON evidence for full OCR replay of the exact "
+            "persisted pre-send frame."
+        ),
+    )
     parser.add_argument("--history-mode", default="", help="History loading strategy, e.g. anchor_until_found.")
     parser.add_argument("--anchor-id", action="append", default=[], help="Message id anchor to stop bounded history search.")
     parser.add_argument("--anchor-content-key", action="append", default=[], help="Normalized customer message content key anchor.")
@@ -18359,7 +22080,7 @@ def run_sidecar_cli(argv: list[str] | None = None) -> dict[str, Any]:
     if args.daemon:
         return {"ok": False, "state": "daemon_reentry_not_supported"}
     configure_dpi_awareness()
-    return run_action(args)
+    return sanitize_sidecar_contract_output(run_action(args))
 
 
 if __name__ == "__main__":
@@ -18369,5 +22090,6 @@ if __name__ == "__main__":
         payload = run_sidecar_cli()
     except Exception as exc:
         payload = exception_payload_for_sidecar(exc, state="win32_ocr_failed")
+    payload = sanitize_sidecar_contract_output(payload)
     print(json.dumps(payload, ensure_ascii=True))
     raise SystemExit(0 if bool(payload.get("ok")) else 1)

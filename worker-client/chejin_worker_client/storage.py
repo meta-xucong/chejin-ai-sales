@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -24,6 +25,8 @@ RETENTION_DAYS = 30
 MAX_C2_LEDGER_ROWS_PER_CONVERSATION = 2000
 DEFAULT_ACCEPT_SCHEDULE = {"enabled": False, "start": "09:00", "end": "21:00"}
 RUNTIME_CONTROL_KEY = "runtime_control_v1"
+LEGACY_MEDIA_CUTOVER_KEY = "legacy_media_recovery_cutover_v1"
+LEGACY_MEDIA_RECOVERY_STATE_PREFIX = "legacy_media_recovery_v1:"
 DEFAULT_RUNTIME_CONTROL = {
     "pause_requested": False,
     "pause_requested_at": None,
@@ -162,6 +165,25 @@ def init_db(conn: sqlite3.Connection) -> None:
           updated_at TEXT NOT NULL
         )
         """
+    )
+    # This marker is written exactly once on the first 0.9.31-capable open.
+    # Rows/files older than it are eligible for the bounded cross-version
+    # recovery path; records produced afterwards must satisfy the current
+    # identity contract and are never silently downgraded to "legacy".
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO c2_runtime_state (key, value, updated_at)
+        VALUES (?, ?, ?)
+        """,
+        (
+            LEGACY_MEDIA_CUTOVER_KEY,
+            json.dumps(
+                {"cutover_at": utc_now_iso()},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            utc_now_iso(),
+        ),
     )
     conn.execute(
         """
@@ -667,6 +689,188 @@ def clear_c2_state(key: str) -> None:
         conn.commit()
 
 
+def legacy_media_recovery_cutover_at() -> str:
+    state = load_c2_state(LEGACY_MEDIA_CUTOVER_KEY)
+    return str(state.get("cutover_at") or "").strip()
+
+
+def legacy_media_recovery_state_key(flow_id: str) -> str:
+    clean_flow_id = str(flow_id or "").strip()
+    if not clean_flow_id:
+        raise ValueError("LEGACY_MEDIA_FLOW_ID_MISSING")
+    return f"{LEGACY_MEDIA_RECOVERY_STATE_PREFIX}{clean_flow_id}"
+
+
+def load_legacy_media_recovery(flow_id: str) -> dict[str, Any]:
+    return load_c2_state(legacy_media_recovery_state_key(flow_id))
+
+
+def save_legacy_media_recovery_decision(
+    *,
+    flow_id: str,
+    legacy_record_digest: str,
+    decision: str,
+    conversation_id: str | None,
+    record_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist one immutable legacy classification before any side effect."""
+
+    clean_digest = str(legacy_record_digest or "").strip().lower()
+    clean_decision = str(decision or "").strip()
+    clean_conversation_id = str(conversation_id or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", clean_digest):
+        raise ValueError("LEGACY_MEDIA_RECORD_DIGEST_INVALID")
+    if clean_decision not in {
+        "legacy_cancelled_before_trigger",
+        "legacy_proven_identity_migration",
+        "legacy_identity_unresolved_handoff",
+        "legacy_owner_unknown_incident",
+    }:
+        raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_INVALID")
+    if (
+        clean_decision == "legacy_identity_unresolved_handoff"
+        and not clean_conversation_id
+    ):
+        raise ValueError("LEGACY_MEDIA_RECOVERY_CONVERSATION_MISSING")
+    now = utc_now_iso()
+
+    def update(current: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if current:
+            if (
+                str(current.get("legacy_record_digest") or "").strip()
+                != clean_digest
+                or str(current.get("decision") or "").strip()
+                != clean_decision
+                or str(current.get("conversation_id") or "").strip()
+                != clean_conversation_id
+            ):
+                raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_COLLISION")
+            return current, current
+        persisted = {
+            "schema_version": 1,
+            "flow_id": str(flow_id or "").strip(),
+            "legacy_record_digest": clean_digest,
+            "decision": clean_decision,
+            "conversation_id": clean_conversation_id or None,
+            "record_summary": dict(record_summary or {}),
+            "status": "classified",
+            "attempt_count": 0,
+            "next_attempt_at": None,
+            "last_error": None,
+            "classified_at": now,
+            "backend_confirmed_at": None,
+            "archived_at": None,
+        }
+        return persisted, persisted
+
+    return update_c2_state_atomic(
+        legacy_media_recovery_state_key(flow_id),
+        update,
+    )
+
+
+def mark_legacy_media_recovery_retry(
+    flow_id: str,
+    *,
+    error_code: str,
+) -> dict[str, Any]:
+    """Persist retry/backoff without changing the frozen classification."""
+
+    def update(current: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not current:
+            raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_MISSING")
+        attempt_count = int(current.get("attempt_count") or 0) + 1
+        updated = {
+            **current,
+            "status": "retry_waiting",
+            "attempt_count": attempt_count,
+            "next_attempt_at": _next_attempt_iso(attempt_count),
+            "last_error": str(error_code or "LEGACY_MEDIA_RECOVERY_RETRY"),
+        }
+        return updated, updated
+
+    return update_c2_state_atomic(
+        legacy_media_recovery_state_key(flow_id),
+        update,
+    )
+
+
+def mark_legacy_media_recovery_manual_review(
+    flow_id: str,
+    *,
+    error_code: str,
+    error_detail: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Stop automatic retry after a permanent contract/response failure."""
+
+    now = utc_now_iso()
+
+    def update(current: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not current:
+            raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_MISSING")
+        if current.get("status") in {"backend_confirmed", "archived"}:
+            raise ValueError("LEGACY_MEDIA_RECOVERY_ALREADY_CONFIRMED")
+        updated = {
+            **current,
+            "status": "manual_review_required",
+            "next_attempt_at": None,
+            "last_error": str(
+                error_code or "LEGACY_MEDIA_RECOVERY_PERMANENT_FAILURE"
+            ),
+            "manual_review_detail": dict(error_detail or {}),
+            "manual_review_required_at": (
+                current.get("manual_review_required_at") or now
+            ),
+        }
+        return updated, updated
+
+    return update_c2_state_atomic(
+        legacy_media_recovery_state_key(flow_id),
+        update,
+    )
+
+
+def mark_legacy_media_recovery_confirmed(
+    flow_id: str,
+    *,
+    backend_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+
+    def update(current: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not current:
+            raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_MISSING")
+        result = dict(backend_result or {})
+        decision = str(current.get("decision") or "").strip()
+        confirmed_resolution = str(result.get("resolution") or "").strip()
+        allowed_resolutions = {decision}
+        if decision == "legacy_identity_unresolved_handoff":
+            allowed_resolutions.add("legacy_owner_unknown_incident")
+        if (
+            result.get("confirmed") is not True
+            or str(result.get("legacy_record_digest") or "").strip()
+            != str(current.get("legacy_record_digest") or "").strip()
+            or confirmed_resolution not in allowed_resolutions
+        ):
+            raise ValueError("LEGACY_MEDIA_RECOVERY_CONFIRMATION_INVALID")
+        updated = {
+            **current,
+            "status": "backend_confirmed",
+            "next_attempt_at": None,
+            "last_error": None,
+            "backend_result": result,
+            "backend_confirmed_at": (
+                current.get("backend_confirmed_at") or now
+            ),
+        }
+        return updated, updated
+
+    return update_c2_state_atomic(
+        legacy_media_recovery_state_key(flow_id),
+        update,
+    )
+
+
 _OUTBOX_FORBIDDEN_KEYS = set(
     (c2_contract_v3().get("image_persistence_policy") or {}).get("forbidden_field_names") or []
 )
@@ -888,6 +1092,120 @@ def save_c2_ledger_terminal(
         conn.commit()
 
 
+def reconcile_waiting_c2_ledger_from_confirmed_action(
+    *,
+    conversation_id: str,
+    source_message_key: str,
+    origin_read_run_id: str,
+    message_type: str,
+    completed_result: dict[str, Any],
+) -> bool:
+    """Repair one pre-ack failed Ledger from a confirmed physical Journal.
+
+    This is deliberately narrower than ``save_c2_ledger_terminal``.  It is
+    only legal while the old local result is still waiting for backend ack;
+    backend-confirmed facts and every completed->failed transition remain
+    immutable.  The previous failed payload is retained inside the repaired
+    result so incident evidence is not destroyed.
+    """
+
+    clean_conversation_id = str(conversation_id or "").strip()
+    clean_source_key = str(source_message_key or "").strip()
+    clean_origin = str(origin_read_run_id or "").strip()
+    clean_message_type = str(message_type or "").strip().lower()
+    if not all(
+        (
+            clean_conversation_id,
+            clean_source_key,
+            clean_origin,
+            clean_message_type,
+        )
+    ):
+        raise ValueError("C2_LEDGER_RECONCILIATION_IDENTITY_MISSING")
+    if clean_message_type not in {"voice", "image"}:
+        raise ValueError("C2_LEDGER_RECONCILIATION_ACTION_KIND_INVALID")
+    if str(completed_result.get("state") or "").strip() != "completed":
+        raise ValueError("C2_LEDGER_RECONCILIATION_RESULT_INVALID")
+    _assert_outbox_text_only(
+        completed_result,
+        path="ledger_reconciliation_result",
+    )
+    now = utc_now_iso()
+    with db_connection() as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT origin_read_run_id, message_type, terminal_state,
+                       ingest_state, result_json
+                FROM c2_message_ledger
+                WHERE conversation_id = ? AND source_message_key = ?
+                """,
+                (clean_conversation_id, clean_source_key),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            if str(row["origin_read_run_id"] or "").strip() != clean_origin:
+                raise ValueError("C2_LEDGER_ORIGIN_READ_RUN_ID_CONFLICT")
+            if str(row["message_type"] or "").strip().lower() != clean_message_type:
+                raise ValueError("C2_LEDGER_RECONCILIATION_ACTION_KIND_CONFLICT")
+            old_terminal = str(row["terminal_state"] or "").strip()
+            old_ingest = str(row["ingest_state"] or "").strip()
+            if old_terminal != "failed" or old_ingest != "waiting":
+                raise ValueError("C2_LEDGER_RECONCILIATION_NOT_ALLOWED")
+            try:
+                previous_result = json.loads(row["result_json"] or "{}")
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ValueError("C2_LEDGER_RECONCILIATION_OLD_RESULT_INVALID") from exc
+            if not isinstance(previous_result, dict):
+                raise ValueError("C2_LEDGER_RECONCILIATION_OLD_RESULT_INVALID")
+            reconciled_result = {
+                **dict(completed_result),
+                "terminal_reconciliation": {
+                    "schema_version": 1,
+                    "basis": "confirmed_physical_action_journal",
+                    "previous_terminal_state": old_terminal,
+                    "previous_ingest_state": old_ingest,
+                    "previous_result": previous_result,
+                    "reconciled_at": now,
+                },
+            }
+            _assert_outbox_text_only(
+                reconciled_result,
+                path="ledger_reconciled_result",
+            )
+            cursor = conn.execute(
+                """
+                UPDATE c2_message_ledger
+                SET terminal_state = 'completed', result_json = ?,
+                    updated_at = ?
+                WHERE conversation_id = ? AND source_message_key = ?
+                  AND origin_read_run_id = ? AND message_type = ?
+                  AND terminal_state = 'failed' AND ingest_state = 'waiting'
+                """,
+                (
+                    json.dumps(
+                        reconciled_result,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    now,
+                    clean_conversation_id,
+                    clean_source_key,
+                    clean_origin,
+                    clean_message_type,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("C2_LEDGER_RECONCILIATION_RACE")
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def mark_c2_ledger_ingested(conversation_id: str, source_message_keys: list[str]) -> None:
     keys = [str(value).strip() for value in source_message_keys if str(value).strip()]
     if not keys:
@@ -1097,6 +1415,295 @@ def list_c2_action_journal(
     return results
 
 
+def c2_flow_conversation_ids(read_run_id: str) -> list[str]:
+    """Return durable conversation owners for one local C2 flow.
+
+    Restart reconciliation must not guess a conversation from UI state.  The
+    only admissible owners are the conversation ids already persisted by the
+    Ledger, Outbox or action journal for the exact read run.
+    """
+
+    clean_read_run_id = str(read_run_id or "").strip()
+    if not clean_read_run_id:
+        return []
+    with db_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT conversation_id
+            FROM c2_message_ledger
+            WHERE origin_read_run_id = ?
+            UNION
+            SELECT conversation_id
+            FROM c2_ingest_outbox
+            WHERE read_run_id = ?
+            UNION
+            SELECT conversation_id
+            FROM c2_action_journal
+            WHERE origin_read_run_id = ? OR flow_id = ?
+            ORDER BY conversation_id ASC
+            """,
+            (
+                clean_read_run_id,
+                clean_read_run_id,
+                clean_read_run_id,
+                clean_read_run_id,
+            ),
+        ).fetchall()
+    return sorted(
+        {
+            str(row["conversation_id"] or "").strip()
+            for row in rows
+            if str(row["conversation_id"] or "").strip()
+        }
+    )
+
+
+def legacy_media_flow_snapshot(read_run_id: str) -> dict[str, Any]:
+    """Load the immutable local facts used to classify one old media flow."""
+
+    clean_read_run_id = str(read_run_id or "").strip()
+    if not clean_read_run_id:
+        raise ValueError("LEGACY_MEDIA_FLOW_ID_MISSING")
+    with db_connection() as conn:
+        ledger_rows = conn.execute(
+            """
+            SELECT conversation_id, source_message_key, origin_read_run_id,
+                   dedupe_key, message_type, terminal_state, ingest_state,
+                   result_json, first_seen_at
+            FROM c2_message_ledger
+            WHERE origin_read_run_id = ?
+              AND message_type IN ('voice', 'image')
+            ORDER BY conversation_id, source_message_key
+            """,
+            (clean_read_run_id,),
+        ).fetchall()
+        action_rows = conn.execute(
+            """
+            SELECT flow_id, conversation_id, source_message_key,
+                   origin_read_run_id, outcome_json, created_at
+            FROM c2_action_journal
+            WHERE origin_read_run_id = ? OR flow_id = ?
+            ORDER BY conversation_id, source_message_key
+            """,
+            (clean_read_run_id, clean_read_run_id),
+        ).fetchall()
+        outbox_rows = conn.execute(
+            """
+            SELECT outbox_id, conversation_id, authorization_revision,
+                   read_run_id, payload_json, status, created_at
+            FROM c2_ingest_outbox
+            WHERE read_run_id = ?
+            ORDER BY outbox_id
+            """,
+            (clean_read_run_id,),
+        ).fetchall()
+
+    def decode_rows(
+        rows: list[sqlite3.Row],
+        *,
+        json_column: str,
+        decoded_column: str,
+    ) -> list[dict[str, Any]]:
+        decoded: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                value = json.loads(item.pop(json_column) or "{}")
+            except (json.JSONDecodeError, TypeError):
+                value = {}
+            item[decoded_column] = value if isinstance(value, dict) else {}
+            decoded.append(item)
+        return decoded
+
+    return {
+        "flow_id": clean_read_run_id,
+        "ledger": decode_rows(
+            ledger_rows,
+            json_column="result_json",
+            decoded_column="result",
+        ),
+        "action_journal": decode_rows(
+            action_rows,
+            json_column="outcome_json",
+            decoded_column="outcome",
+        ),
+        "outbox": decode_rows(
+            outbox_rows,
+            json_column="payload_json",
+            decoded_column="payload",
+        ),
+    }
+
+
+def flow_has_pre_cutover_media_records(read_run_id: str) -> bool:
+    """Return whether SQLite facts predate the 0.9.31 recovery cutover."""
+
+    clean_read_run_id = str(read_run_id or "").strip()
+    cutover_at = legacy_media_recovery_cutover_at()
+    if not clean_read_run_id or not cutover_at:
+        return False
+    with db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM (
+              SELECT first_seen_at AS created_at
+              FROM c2_message_ledger
+              WHERE origin_read_run_id = ?
+                AND message_type IN ('voice', 'image')
+              UNION ALL
+              SELECT created_at
+              FROM c2_action_journal
+              WHERE origin_read_run_id = ? OR flow_id = ?
+              UNION ALL
+              SELECT created_at
+              FROM c2_ingest_outbox
+              WHERE read_run_id = ?
+            ) AS legacy_candidates
+            WHERE created_at < ?
+            LIMIT 1
+            """,
+            (
+                clean_read_run_id,
+                clean_read_run_id,
+                clean_read_run_id,
+                clean_read_run_id,
+                cutover_at,
+            ),
+        ).fetchone()
+    return row is not None
+
+
+def archive_legacy_media_flow_records(
+    flow_id: str,
+    *,
+    legacy_record_digest: str,
+    resolution: str,
+    backend_result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically terminalize old local facts after the frozen exit is safe."""
+
+    clean_flow_id = str(flow_id or "").strip()
+    clean_digest = str(legacy_record_digest or "").strip().lower()
+    state_key = legacy_media_recovery_state_key(clean_flow_id)
+    now = utc_now_iso()
+    with db_connection() as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            state_row = conn.execute(
+                "SELECT value FROM c2_runtime_state WHERE key = ?",
+                (state_key,),
+            ).fetchone()
+            if not state_row:
+                raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_MISSING")
+            try:
+                state = json.loads(state_row["value"] or "{}")
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise ValueError("LEGACY_MEDIA_RECOVERY_STATE_INVALID") from exc
+            if str(state.get("legacy_record_digest") or "").strip() != clean_digest:
+                raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_COLLISION")
+            decision = str(state.get("decision") or "").strip()
+            clean_resolution = str(resolution or "").strip()
+            allowed_resolutions = {decision}
+            if decision == "legacy_identity_unresolved_handoff":
+                allowed_resolutions.add("legacy_owner_unknown_incident")
+            if clean_resolution not in allowed_resolutions:
+                raise ValueError("LEGACY_MEDIA_RECOVERY_DECISION_COLLISION")
+            if (
+                decision != "legacy_proven_identity_migration"
+                and str(state.get("status") or "").strip()
+                not in {"backend_confirmed", "archived"}
+            ):
+                raise ValueError(
+                    "LEGACY_MEDIA_RECOVERY_BACKEND_CONFIRMATION_MISSING"
+                )
+
+            ledger_rows = conn.execute(
+                """
+                SELECT conversation_id, source_message_key, result_json
+                FROM c2_message_ledger
+                WHERE origin_read_run_id = ?
+                  AND message_type IN ('voice', 'image')
+                  AND ingest_state != 'confirmed'
+                """,
+                (clean_flow_id,),
+            ).fetchall()
+            for row in ledger_rows:
+                try:
+                    result = json.loads(row["result_json"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    result = {}
+                if not isinstance(result, dict):
+                    result = {}
+                result["legacy_media_recovery"] = {
+                    "state": "archived",
+                    "resolution": clean_resolution,
+                    "legacy_record_digest": clean_digest,
+                    "archived_at": now,
+                }
+                conn.execute(
+                    """
+                    UPDATE c2_message_ledger
+                    SET ingest_state = 'not_required',
+                        result_json = ?, updated_at = ?
+                    WHERE conversation_id = ? AND source_message_key = ?
+                    """,
+                    (
+                        json.dumps(
+                            result,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ),
+                        now,
+                        str(row["conversation_id"]),
+                        str(row["source_message_key"]),
+                    ),
+                )
+            conn.execute(
+                "DELETE FROM c2_action_journal "
+                "WHERE origin_read_run_id = ? OR flow_id = ?",
+                (clean_flow_id, clean_flow_id),
+            )
+            conn.execute(
+                "DELETE FROM c2_ingest_outbox WHERE read_run_id = ?",
+                (clean_flow_id,),
+            )
+            archived = {
+                **state,
+                "status": "archived",
+                "next_attempt_at": None,
+                "last_error": None,
+                "backend_result": dict(
+                    backend_result
+                    if backend_result is not None
+                    else state.get("backend_result") or {}
+                ),
+                "backend_confirmed_at": (
+                    state.get("backend_confirmed_at")
+                    or (now if backend_result is not None else None)
+                ),
+                "archived_at": state.get("archived_at") or now,
+            }
+            conn.execute(
+                "UPDATE c2_runtime_state SET value = ?, updated_at = ? "
+                "WHERE key = ?",
+                (
+                    json.dumps(
+                        archived,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    now,
+                    state_key,
+                ),
+            )
+            conn.commit()
+            return archived
+        except Exception:
+            conn.rollback()
+            raise
+
+
 def clear_c2_action_journal(flow_id: str) -> None:
     with db_connection() as conn:
         conn.execute(
@@ -1106,7 +1713,155 @@ def clear_c2_action_journal(flow_id: str) -> None:
         conn.commit()
 
 
-def _c2_outbox_id(payload: dict[str, Any]) -> str:
+_OUTBOX_BATCH_NAMESPACE = "chejin:c2-local-outbox:v1"
+_OUTBOX_IMMUTABLE_MESSAGE_FIELDS = (
+    "source_message_key",
+    "dedupe_key",
+    "sender_role_hint",
+    "message_type",
+    "content",
+    "item_state",
+    "flow_state",
+)
+_OUTBOX_STABLE_VOICE_META_FIELDS = (
+    "state",
+    "action_phase",
+    "ui_action_performed",
+    "business_state",
+    "business_result_confirmed",
+    "canonical_voice_action_id",
+    "voice_action_stage",
+    "selected_pre_observation_id",
+    "selected_action_token",
+    "selected_target_fingerprint",
+    "message_viewport_change_digest",
+    "reserved_worker_stable_id",
+    "transcript_binding_status",
+    "transcript_binding_method",
+    "binding_candidate_count",
+    "native_source_message_id",
+    "confirmed_action_mapping",
+)
+_OUTBOX_STABLE_IMAGE_UNDERSTANDING_FIELDS = (
+    "schema_version",
+    "enabled",
+    "applied",
+    "adoptable",
+    "reason",
+    "vision_summary",
+    "image_ocr_text",
+    "classification",
+    "entities",
+    "intent_hints",
+    "bridge",
+    "catalog_alignment",
+)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _sorted_unique_strings(values: Any) -> list[str]:
+    return sorted(
+        {
+            str(value or "").strip()
+            for value in (values if isinstance(values, list) else [])
+            if str(value or "").strip()
+        }
+    )
+
+
+def _c2_outbox_message_keys(payload: dict[str, Any]) -> list[str]:
+    evidence = (
+        payload.get("evidence")
+        if isinstance(payload.get("evidence"), dict)
+        else {}
+    )
+    partition = (
+        evidence.get("ingest_partition")
+        if isinstance(evidence.get("ingest_partition"), dict)
+        else {}
+    )
+    expected_keys = partition.get("expected_source_message_keys")
+    if isinstance(expected_keys, list):
+        return _sorted_unique_strings(expected_keys)
+    return _sorted_unique_strings(
+        [
+            item.get("source_message_key")
+            for item in (payload.get("messages") or [])
+            if isinstance(item, dict)
+        ]
+    )
+
+
+def c2_outbox_batch_key(payload: dict[str, Any]) -> str:
+    """Return the deterministic local identity for one immutable fact set."""
+
+    evidence = (
+        payload.get("evidence")
+        if isinstance(payload.get("evidence"), dict)
+        else {}
+    )
+    message_keys = _c2_outbox_message_keys(payload)
+    flow_gate_errors = _sorted_unique_strings(
+        evidence.get("flow_gate_errors")
+    )
+    authorization_scope = str(
+        payload.get("authorization_scope") or ""
+    ).strip()
+    if message_keys:
+        payload_kind = "messages"
+    elif authorization_scope == "fact_settlement":
+        payload_kind = "fact_settlement"
+    elif flow_gate_errors:
+        payload_kind = "flow_gate"
+    else:
+        payload_kind = "control_read"
+
+    def evidence_or_payload(key: str) -> str:
+        return str(evidence.get(key) or payload.get(key) or "").strip()
+
+    flow_gate_identity_key = evidence_or_payload(
+        "flow_gate_identity_key"
+    ) or "\n".join(flow_gate_errors)
+    control_key = ""
+    if payload_kind == "control_read":
+        control_key = ":".join(
+            (
+                evidence_or_payload("authorization_read_reason"),
+                evidence_or_payload("continuation_batch_id"),
+                evidence_or_payload("recall_cycle_id"),
+            )
+        )
+    seed = {
+        "namespace": _OUTBOX_BATCH_NAMESPACE,
+        "conversation_id": str(
+            payload.get("conversation_id") or ""
+        ).strip(),
+        "read_run_id": str(payload.get("read_run_id") or "").strip(),
+        "payload_kind": payload_kind,
+        "source_message_keys": message_keys,
+        "flow_gate_identity_key": flow_gate_identity_key,
+        "recovery_transaction_id": evidence_or_payload(
+            "recovery_transaction_id"
+        ),
+        "source_message_key_digest": evidence_or_payload(
+            "source_message_key_digest"
+        ),
+        "control_key": control_key,
+    }
+    return hashlib.sha256(
+        _canonical_json(seed).encode("utf-8")
+    ).hexdigest()
+
+
+def c2_outbox_id(payload: dict[str, Any]) -> str:
     read_run_id = str(payload.get("read_run_id") or "").strip()
     evidence = (
         payload.get("evidence")
@@ -1119,11 +1874,90 @@ def _c2_outbox_id(payload: dict[str, Any]) -> str:
         else {}
     )
     partition_index = int(partition.get("index") or 0)
-    return (
-        f"c2-outbox:{read_run_id}:part-{partition_index}"
-        if partition_index > 0
-        else f"c2-outbox:{read_run_id}"
+    base = (
+        f"c2-outbox:{read_run_id}:batch-{c2_outbox_batch_key(payload)}"
     )
+    return f"{base}:part-{partition_index}" if partition_index > 0 else base
+
+
+def _stable_media_fact(message: dict[str, Any]) -> dict[str, Any]:
+    raw_payload = (
+        message.get("raw_payload")
+        if isinstance(message.get("raw_payload"), dict)
+        else {}
+    )
+    voice_meta = (
+        raw_payload.get("voice_transcription_meta")
+        if isinstance(raw_payload.get("voice_transcription_meta"), dict)
+        else {}
+    )
+    image_understanding = (
+        raw_payload.get("customer_image_understanding")
+        if isinstance(
+            raw_payload.get("customer_image_understanding"), dict
+        )
+        else {}
+    )
+    stable: dict[str, Any] = {}
+    if voice_meta:
+        stable["voice_transcription_meta"] = {
+            key: voice_meta.get(key)
+            for key in _OUTBOX_STABLE_VOICE_META_FIELDS
+            if key in voice_meta
+        }
+    if image_understanding:
+        stable["customer_image_understanding"] = {
+            key: image_understanding.get(key)
+            for key in _OUTBOX_STABLE_IMAGE_UNDERSTANDING_FIELDS
+            if key in image_understanding
+        }
+    if "visual_bridge_input" in raw_payload:
+        stable["visual_bridge_input"] = raw_payload.get(
+            "visual_bridge_input"
+        )
+    for key in ("error_code", "reason_detail"):
+        if key in raw_payload:
+            stable[key] = raw_payload.get(key)
+    return stable
+
+
+def _c2_outbox_immutable_fact_digest(payload: dict[str, Any]) -> str:
+    messages = []
+    for item in (payload.get("messages") or []):
+        if not isinstance(item, dict):
+            continue
+        messages.append(
+            {
+                **{
+                    key: item.get(key)
+                    for key in _OUTBOX_IMMUTABLE_MESSAGE_FIELDS
+                },
+                "stable_media_result": _stable_media_fact(item),
+            }
+        )
+    messages.sort(
+        key=lambda item: (
+            str(item.get("source_message_key") or ""),
+            _canonical_json(item),
+        )
+    )
+    return hashlib.sha256(
+        _canonical_json(messages).encode("utf-8")
+    ).hexdigest()
+
+
+def _assert_existing_outbox_fact_matches(
+    existing_payload_json: str,
+    payload: dict[str, Any],
+) -> None:
+    try:
+        existing_payload = json.loads(existing_payload_json or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError("C2_OUTBOX_LOGICAL_FACT_COLLISION") from exc
+    if _c2_outbox_immutable_fact_digest(
+        existing_payload
+    ) != _c2_outbox_immutable_fact_digest(payload):
+        raise ValueError("C2_OUTBOX_LOGICAL_FACT_COLLISION")
 
 
 def enqueue_c2_outbox(payload: dict[str, Any]) -> str:
@@ -1133,33 +1967,17 @@ def enqueue_c2_outbox(payload: dict[str, Any]) -> str:
     authorization_revision = str(payload.get("authorization_revision") or "").strip()
     if not read_run_id or not conversation_id or not authorization_revision:
         raise ValueError("C2_OUTBOX_IDENTITY_MISSING")
-    outbox_id = _c2_outbox_id(payload)
+    outbox_id = c2_outbox_id(payload)
     now = utc_now_iso()
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    immutable_statuses = sorted(
-        _c2_outbox_terminal_states() | {"capability_paused"}
-    )
-    immutable_placeholders = ",".join(
-        "?" for _ in immutable_statuses
-    )
     with db_connection() as conn:
-        conn.execute(
-            f"""
+        cursor = conn.execute(
+            """
             INSERT INTO c2_ingest_outbox (
               outbox_id, conversation_id, authorization_revision, read_run_id,
               payload_json, status, attempt_count, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, 'waiting', 0, ?, ?)
-            ON CONFLICT(outbox_id) DO UPDATE SET
-              payload_json = CASE
-                WHEN c2_ingest_outbox.status IN ({immutable_placeholders})
-                THEN c2_ingest_outbox.payload_json
-                ELSE excluded.payload_json
-              END,
-              updated_at = CASE
-                WHEN c2_ingest_outbox.status IN ({immutable_placeholders})
-                THEN c2_ingest_outbox.updated_at
-                ELSE excluded.updated_at
-              END
+            ON CONFLICT(outbox_id) DO NOTHING
             """,
             (
                 outbox_id,
@@ -1169,10 +1987,19 @@ def enqueue_c2_outbox(payload: dict[str, Any]) -> str:
                 encoded,
                 now,
                 now,
-                *immutable_statuses,
-                *immutable_statuses,
             ),
         )
+        if cursor.rowcount == 0:
+            existing = conn.execute(
+                "SELECT payload_json FROM c2_ingest_outbox WHERE outbox_id = ?",
+                (outbox_id,),
+            ).fetchone()
+            if not existing:
+                raise ValueError("C2_OUTBOX_LOGICAL_FACT_COLLISION")
+            _assert_existing_outbox_fact_matches(
+                str(existing["payload_json"] or "{}"),
+                payload,
+            )
         conn.commit()
     return outbox_id
 
@@ -1241,6 +2068,29 @@ def has_pending_c2_outbox_for_read_run_id(read_run_id: str) -> bool:
             (clean_id,),
         ).fetchone()
     return row is not None
+
+
+def c2_outbox_capability_error_for_read_run_id(
+    read_run_id: str,
+) -> str:
+    """Return one permanent local/HTTP contract error for a read flow."""
+
+    clean_id = str(read_run_id or "").strip()
+    if not clean_id:
+        return ""
+    with db_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT last_error
+            FROM c2_ingest_outbox
+            WHERE read_run_id = ?
+              AND status = 'capability_paused'
+            ORDER BY updated_at DESC, created_at DESC
+            LIMIT 1
+            """,
+            (clean_id,),
+        ).fetchone()
+    return str(row["last_error"] or "").strip() if row is not None else ""
 
 
 def has_c2_outbox_for_read_run_id(read_run_id: str) -> bool:
@@ -1460,6 +2310,8 @@ def refresh_c2_outbox_payload(
     next_status: str,
 ) -> None:
     _assert_outbox_text_only(payload)
+    if c2_outbox_id(payload) != str(outbox_id):
+        raise ValueError("C2_OUTBOX_IDENTITY_MISMATCH")
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     authorization_revision = str(
         payload.get("authorization_revision") or ""
@@ -1469,6 +2321,21 @@ def refresh_c2_outbox_payload(
     if str(next_status) not in _c2_outbox_states():
         raise ValueError("C2_OUTBOX_TARGET_STATE_INVALID")
     with db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            """
+            SELECT payload_json
+            FROM c2_ingest_outbox
+            WHERE outbox_id = ? AND status = 'refresh_pending'
+            """,
+            (str(outbox_id),),
+        ).fetchone()
+        if not existing:
+            raise ValueError("C2_OUTBOX_NOT_WAITING")
+        _assert_existing_outbox_fact_matches(
+            str(existing["payload_json"] or "{}"),
+            payload,
+        )
         cursor = conn.execute(
             """
             UPDATE c2_ingest_outbox
@@ -1497,8 +2364,29 @@ def prepare_c2_outbox_payload(
     """Persist a successfully prepared transport payload over its raw checkpoint."""
 
     _assert_outbox_text_only(payload)
+    if c2_outbox_id(payload) != str(outbox_id):
+        raise ValueError("C2_OUTBOX_IDENTITY_MISMATCH")
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     with db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            """
+            SELECT payload_json
+            FROM c2_ingest_outbox
+            WHERE outbox_id = ?
+              AND status IN (
+                'waiting', 'retry_waiting', 'refresh_pending',
+                'rebuild_pending', 'split_pending', 'capability_paused'
+              )
+            """,
+            (str(outbox_id),),
+        ).fetchone()
+        if not existing:
+            raise ValueError("C2_OUTBOX_NOT_PREPARABLE")
+        _assert_existing_outbox_fact_matches(
+            str(existing["payload_json"] or "{}"),
+            payload,
+        )
         cursor = conn.execute(
             """
             UPDATE c2_ingest_outbox
@@ -1527,7 +2415,7 @@ def replace_c2_outbox_with_partitions(
     rows: list[tuple[str, str, str, str, str]] = []
     for payload in payloads:
         _assert_outbox_text_only(payload)
-        child_id = _c2_outbox_id(payload)
+        child_id = c2_outbox_id(payload)
         conversation_id = str(payload.get("conversation_id") or "").strip()
         authorization_revision = str(
             payload.get("authorization_revision") or ""
@@ -1560,8 +2448,8 @@ def replace_c2_outbox_with_partitions(
         ).fetchone()
         if not parent or str(parent["status"]) != "split_pending":
             raise ValueError("C2_OUTBOX_NOT_SPLIT_PENDING")
-        for row in rows:
-            conn.execute(
+        for row, payload in zip(rows, payloads, strict=True):
+            cursor = conn.execute(
                 """
                 INSERT INTO c2_ingest_outbox (
                   outbox_id, conversation_id, authorization_revision,
@@ -1572,6 +2460,17 @@ def replace_c2_outbox_with_partitions(
                 """,
                 (*row, now, now),
             )
+            if cursor.rowcount == 0:
+                existing = conn.execute(
+                    "SELECT payload_json FROM c2_ingest_outbox WHERE outbox_id = ?",
+                    (row[0],),
+                ).fetchone()
+                if not existing:
+                    raise ValueError("C2_OUTBOX_LOGICAL_FACT_COLLISION")
+                _assert_existing_outbox_fact_matches(
+                    str(existing["payload_json"] or "{}"),
+                    payload,
+                )
         conn.execute(
             """
             UPDATE c2_ingest_outbox

@@ -67,9 +67,9 @@ def test_entry_click_script_defaults_are_low_disturbance() -> None:
         encoding="utf-8"
     )
     assert_true(
-        "[switch]$NormalizeWindow" in script
-        and 'WECHAT_WIN32_OCR_WINDOW_NORMALIZE = $(if ($NormalizeWindow) { "1" } else { "0" })' in script,
-        "window normalization must default to off",
+        "[switch]$NormalizeWindow" not in script
+        and "WECHAT_WIN32_OCR_WINDOW_NORMALIZE" not in script,
+        "the operator script must not create a second switch that can bypass mandatory normalization",
     )
     assert_true(
         "[switch]$AllowRenderRecovery" in script
@@ -858,12 +858,36 @@ def test_add_friend_already_friend_terminal_event_contract() -> None:
     assert_true(terminal.get("result", {}).get("result_code") == "already_friend", f"already_friend result mismatch: {terminal}")
 
 
+def _production_popup_layout_snapshot(image_size: tuple[int, int], *, hwnd: int = 3003) -> dict[str, object]:
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout
+
+    width, height = image_size
+    return window_layout.build_layout_snapshot(
+        hwnd=hwnd,
+        frame_id=f"add-friend-popup-{hwnd}-{width}x{height}",
+        capture_mode=window_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+        image_size=image_size,
+        capture_screen_origin=[100, 80],
+        window_rect=[100, 80, 100 + width, 80 + height],
+        client_rect=[0, 0, width, height],
+        client_screen_origin=[100, 80],
+        dpi_scale=1.25,
+        regions={"surface_bounds": [0, 0, width, height]},
+        anchors=[{"name": "popup_window_bounds", "confidence": 1.0}],
+        confidence=1.0,
+        executable=True,
+        surface_kind="popup",
+        required_region_names=window_layout.POPUP_LAYOUT_REGION_NAMES,
+    )
+
+
 def _run_already_friend_cleanup_case(*, close_click_ok: bool) -> tuple[dict[str, object], object]:
     from PIL import Image
 
     from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import add_friend_windows
 
     image = Image.new("RGB", (468, 834), (255, 255, 255))
+    popup_snapshot = _production_popup_layout_snapshot(image.size)
     already_friend_items = [
         {
             "text": "发消息",
@@ -908,6 +932,9 @@ def _run_already_friend_cleanup_case(*, close_click_ok: bool) -> tuple[dict[str,
 
         def capture_wechat_window_visible_screen(self, *_args, **_kwargs):
             raise AssertionError("a destroyed or failed-close dialog must not be recaptured")
+
+        def layout_snapshot_for_image(self, _image):
+            return popup_snapshot
 
         def run_ocr_on_screen_region(self, *_args, **_kwargs):
             raise AssertionError("a destroyed or failed-close dialog must not be re-OCRed")
@@ -1021,14 +1048,21 @@ def test_sidecar_uses_flow_context_for_entry_click() -> None:
         flow_source.count("_build_entry_click_payload(") == 5,
         "entry-click flow should have one helper definition and four branch calls",
     )
-    assert_true('"window_layout_calibration"' in flow_source, "entry-click flow should expose layout calibration as a first-class step")
+    assert_true(
+        '"window_layout_calibration"' not in flow_source,
+        "entry-click flow must not restore the retired per-business-frame global calibration step",
+    )
+    assert_true(
+        '"startup_layout_calibration"' in flow_source,
+        "entry-click flow should reference the process startup calibration as a first-class step",
+    )
     assert_true("ERROR_PLUS_ENTRY_NOT_FOUND" in flow_source, "missing visual plus icon should be a first-class failure")
     assert_true("ERROR_PLUS_ENTRY_POPUP_NOT_DETECTED" in flow_source, "missing popup after plus click should be a first-class failure")
     assert_true("ERROR_ADD_FRIEND_MENU_CLICK_FAILED" in flow_source, "menu click failure should not be reported as plus popup failure")
     assert_true("human_window_image_click_in_bounds(" in flow_source, "plus click must clamp to selected target bounds")
     assert_true(
-        "add_friend_window_layout_calibration_annotated.png" in flow_source,
-        "layout calibration should have its own region annotation artifact",
+        "add_friend_startup_layout_calibration_annotated.png" in flow_source,
+        "startup calibration should have its own region annotation artifact",
     )
     assert_true(
         '"entry_before_capture"' in flow_source and '"annotated": before_annotated' in flow_source,
@@ -1059,11 +1093,13 @@ def test_add_friend_flow_forwards_action_journal_on_every_query_path() -> None:
     missing = [
         node.lineno
         for node in query_calls
-        if "action_journal_path" not in {keyword.arg for keyword in node.keywords}
+        if not {"action_journal_path", "frame_seed"}.issubset(
+            {keyword.arg for keyword in node.keywords}
+        )
     ]
     assert_true(
         not missing,
-        f"every add_friend query path must forward action_journal_path; missing at lines {missing}",
+        f"every add_friend query path must forward the journal and current dialog frame; missing at lines {missing}",
     )
 
 
@@ -1298,30 +1334,12 @@ def test_invite_form_locator_contract() -> None:
     from apps.wechat_ai_customer_service.adapters.add_friend_layout import invite_form_field_verification
     from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import add_friend_invite_form_targets
 
-    targets = add_friend_invite_form_targets((468, 834))
-    for name in ["invite_greeting_textarea", "invite_remark_input", "invite_confirm_button"]:
-        target = targets.get(name)
-        assert_true(isinstance(target, dict), f"missing invite form locator: {name}")
-        for field in [
-            "strategy",
-            "region",
-            "candidates",
-            "selected_reason",
-            "bounds",
-            "point",
-            "confidence",
-            "fallback_used",
-            "fallback_reason",
-            "locator",
-        ]:
-            assert_true(field in target, f"{name} locator missing field {field}: {target}")
-        assert_true(target.get("strategy") == "window_region_geometry_fallback", f"{name} should use explicit fallback strategy: {target}")
-        assert_true(target.get("fallback_used") is True, f"{name} should expose fallback usage: {target}")
-        assert_true(isinstance(target.get("candidates"), list) and target.get("candidates"), f"{name} should expose candidates: {target}")
-        assert_true(isinstance(target.get("bounds"), list) and len(target["bounds"]) == 4, f"{name} bounds invalid: {target}")
-        assert_true(isinstance(target.get("point"), list) and len(target["point"]) == 2, f"{name} point invalid: {target}")
-        assert_true(target.get("x") == target["point"][0] and target.get("y") == target["point"][1], f"{name} legacy x/y mismatch: {target}")
-        assert_true(target.get("click_bounds") == target.get("bounds"), f"{name} legacy click_bounds mismatch: {target}")
+    image_size = (468, 834)
+    popup_snapshot = _production_popup_layout_snapshot(image_size)
+    assert_true(
+        add_friend_invite_form_targets(image_size, layout_snapshot=popup_snapshot) == {},
+        "invite form without current-frame semantic anchors must fail closed",
+    )
 
     def ocr_item(text: str, left: int, top: int, right: int, bottom: int, confidence: float = 0.91) -> dict[str, object]:
         return {
@@ -1336,14 +1354,23 @@ def test_invite_form_locator_contract() -> None:
         }
 
     semantic_targets = add_friend_invite_form_targets(
-        (468, 834),
+        image_size,
         [
             ocr_item("申请添加朋友", 182, 21, 288, 43, confidence=0.999),
             ocr_item("发送添加朋友申请", 38, 82, 182, 108),
             ocr_item("备注", 38, 276, 82, 304),
             ocr_item("确定", 112, 770, 166, 802),
         ],
+        layout_snapshot=popup_snapshot,
     )
+    for name in ["invite_greeting_textarea", "invite_remark_input", "invite_confirm_button"]:
+        target = semantic_targets.get(name)
+        assert_true(isinstance(target, dict), f"missing semantic invite form locator: {name}")
+        assert_true(target.get("strategy") == "semantic_ocr_anchor_locator", f"fixed fallback returned: {target}")
+        assert_true(target.get("fallback_used") is False, f"semantic target must not report fallback: {target}")
+        assert_true(target.get("layout_snapshot_id") == popup_snapshot["layout_snapshot_id"], f"target lost frame identity: {target}")
+        assert_true(isinstance(target.get("bounds"), list) and len(target["bounds"]) == 4, f"{name} bounds invalid: {target}")
+        assert_true(target.get("click_bounds") == target.get("bounds"), f"{name} click bounds mismatch: {target}")
     assert_true(
         semantic_targets["invite_greeting_textarea"].get("strategy") == "semantic_ocr_anchor_locator",
         f"greeting should use semantic locator: {semantic_targets}",
@@ -1391,6 +1418,45 @@ def test_invite_form_locator_contract() -> None:
         multiline_check.get("ok") is True,
         f"multiline greeting OCR fragments should be joined inside the field: {multiline_check}",
     )
+    live_confusion_check = invite_form_field_verification(
+        verify_message="您好，我是车金二手车的张文涛飞书UAT，您刚咨询过二手车",
+        remark_name="CJAZBKWV",
+        remark_code="CJAZBKWV",
+        ocr_items=[
+            ocr_item("您好，我是车金二手车的张文涛飞书UAT，", 40, 122, 350, 150),
+            ocr_item("您刚咨询过二手车", 40, 154, 220, 182),
+            ocr_item("CJAZBKWW", 40, 320, 150, 348, confidence=0.9567923471331596),
+        ],
+        field_bounds={
+            "verify_message": [30, 110, 430, 210],
+            "remark_name": [30, 290, 430, 360],
+            "remark_code": [30, 290, 430, 360],
+        },
+    )
+    assert_true(
+        live_confusion_check.get("ok") is True,
+        f"unique high-confidence eight-char pasted code should tolerate V/W OCR confusion: {live_confusion_check}",
+    )
+    assert_true(
+        (live_confusion_check.get("remark_code") or {}).get("matched_by")
+        == "high_confidence_eight_char_code",
+        f"short-code verification mode missing: {live_confusion_check}",
+    )
+    low_confidence_code = invite_form_field_verification(
+        verify_message="您好",
+        remark_name="CJAZBKWV",
+        remark_code="CJAZBKWV",
+        ocr_items=[
+            ocr_item("您好", 40, 122, 120, 150),
+            ocr_item("CJAZBKWW", 40, 320, 150, 348, confidence=0.89),
+        ],
+        field_bounds={
+            "verify_message": [30, 110, 430, 210],
+            "remark_name": [30, 290, 430, 360],
+            "remark_code": [30, 290, 430, 360],
+        },
+    )
+    assert_true(low_confidence_code.get("ok") is False, f"low-confidence code must still fail: {low_confidence_code}")
 
 
 def test_invite_form_input_click_failure_blocks_keyboard_actions() -> None:
@@ -1427,6 +1493,62 @@ def test_invite_form_input_click_failure_blocks_keyboard_actions() -> None:
     assert_true(result.get("ok") is False, f"focus click failure should fail: {result}")
     assert_true(result.get("reason") == "field_click_failed", f"failure should be explicit: {result}")
     assert_true(calls == [], f"keyboard/clipboard actions must not run after failed field click: {calls}")
+
+
+def test_invite_form_stable_first_field_preserves_snapshot_for_second_field() -> None:
+    import apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar as sidecar
+
+    calls: list[tuple[str, object]] = []
+    original_click = sidecar.human_window_image_click_in_bounds
+    original_pause = sidecar.add_friend_paced_pause
+    original_hotkey = sidecar.hotkey
+    original_key_press = sidecar.key_press
+    original_clipboard_copy = sidecar.clipboard_copy
+    try:
+        sidecar.human_window_image_click_in_bounds = lambda *_args, **kwargs: (
+            calls.append(("click", kwargs))
+            or {"ok": True, "layout_snapshot_id": "invite-snapshot-1"}
+        )
+        sidecar.add_friend_paced_pause = lambda *_args, **_kwargs: 0.0
+        sidecar.hotkey = lambda *args, **kwargs: calls.append(
+            ("hotkey", {"args": args, "kwargs": kwargs})
+        )
+        sidecar.key_press = lambda *args, **kwargs: calls.append(
+            ("key_press", {"args": args, "kwargs": kwargs})
+        )
+        sidecar.clipboard_copy = lambda text: calls.append(("clipboard_copy", text))
+        result = sidecar.paste_invite_form_text(
+            1001,
+            {
+                "name": "invite_greeting_textarea",
+                "x": 230,
+                "y": 145,
+                "click_bounds": [36, 109, 430, 185],
+                "layout_snapshot_id": "invite-snapshot-1",
+            },
+            "您好",
+            action_name="invite_greeting",
+            preserve_layout_snapshot=True,
+        )
+    finally:
+        sidecar.human_window_image_click_in_bounds = original_click
+        sidecar.add_friend_paced_pause = original_pause
+        sidecar.hotkey = original_hotkey
+        sidecar.key_press = original_key_press
+        sidecar.clipboard_copy = original_clipboard_copy
+
+    assert_true(result.get("ok") is True, f"stable first field input failed: {result}")
+    click_kwargs = dict(calls[0][1])
+    assert_true(
+        click_kwargs.get("preserve_layout_snapshot") is True,
+        f"first field click invalidated the stable form snapshot: {calls}",
+    )
+    keyboard_calls = [payload for name, payload in calls if name in {"hotkey", "key_press"}]
+    assert_true(
+        keyboard_calls
+        and all((payload.get("kwargs") or {}).get("invalidate_layout") is False for payload in keyboard_calls),
+        f"first field keyboard input invalidated the stable form snapshot: {calls}",
+    )
 
 
 def test_invite_form_field_verification_blocks_confirm_click() -> None:
@@ -1473,6 +1595,298 @@ def test_invite_form_failed_field_retries_once_before_confirm() -> None:
     )
 
 
+def test_invite_form_reuses_stable_snapshot_between_greeting_and_remark() -> None:
+    from PIL import Image
+
+    from apps.wechat_ai_customer_service.adapters.add_friend_layout import (
+        invite_form_field_verification,
+    )
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import (
+        add_friend_windows,
+    )
+
+    image = Image.new("RGB", (468, 809), (255, 255, 255))
+
+    class ConfirmReached(RuntimeError):
+        pass
+
+    class FakeOps:
+        def __init__(self) -> None:
+            self.snapshot_number = 1
+            self.snapshot_valid = True
+            self.capture_count = 0
+            self.review_count = 0
+            self.paste_calls: list[tuple[str, str, bool]] = []
+            self.confirm_snapshot = ""
+
+        @property
+        def snapshot_id(self) -> str:
+            return f"invite-snapshot-{self.snapshot_number}"
+
+        def targets(self) -> dict[str, dict[str, object]]:
+            snapshot_id = self.snapshot_id
+            return {
+                "invite_greeting_textarea": {
+                    "name": "invite_greeting_textarea",
+                    "x": 230,
+                    "y": 145,
+                    "click_bounds": [36, 109, 430, 185],
+                    "layout_snapshot_id": snapshot_id,
+                },
+                "invite_remark_input": {
+                    "name": "invite_remark_input",
+                    "x": 130,
+                    "y": 319,
+                    "click_bounds": [34, 291, 430, 347],
+                    "layout_snapshot_id": snapshot_id,
+                },
+                "invite_confirm_button": {
+                    "name": "invite_confirm_button",
+                    "x": 149,
+                    "y": 751,
+                    "click_bounds": [105, 725, 193, 780],
+                    "layout_snapshot_id": snapshot_id,
+                },
+            }
+
+        def add_friend_paced_pause(self, *_args, **_kwargs) -> float:
+            return 0.0
+
+        def capture_wechat_window_visible_screen(self, *_args, **_kwargs):
+            self.capture_count += 1
+            return image, "before.png"
+
+        def run_ocr_on_screen_region(self, *_args, **_kwargs):
+            return []
+
+        def layout_snapshot_for_image(self, _image):
+            return {
+                "layout_snapshot_id": self.snapshot_id,
+                "frame_id": f"frame-{self.snapshot_number}",
+                "valid": self.snapshot_valid,
+            }
+
+        def layout_snapshot_metadata(self, _hwnd):
+            return {"ok": True, "snapshot": self.layout_snapshot_for_image(image)}
+
+        def paste_invite_form_text(
+            self,
+            _hwnd,
+            target,
+            _text,
+            *,
+            action_name,
+            preserve_layout_snapshot=False,
+        ):
+            target_snapshot = str(target.get("layout_snapshot_id") or "")
+            self.paste_calls.append(
+                (str(action_name), target_snapshot, bool(preserve_layout_snapshot))
+            )
+            if not self.snapshot_valid or target_snapshot != self.snapshot_id:
+                return {
+                    "ok": False,
+                    "error_code": "WECHAT_UI_LAYOUT_STALE",
+                    "reason": "keyboard_input_started",
+                }
+            if not preserve_layout_snapshot:
+                self.snapshot_valid = False
+            return {"ok": True, "action_name": action_name}
+
+        def capture_invite_form_field_review(self, *_args, **_kwargs):
+            self.review_count += 1
+            self.snapshot_number += 1
+            self.snapshot_valid = True
+            items = [
+                {
+                    "text": "您好",
+                    "left": 40,
+                    "top": 122,
+                    "right": 120,
+                    "bottom": 150,
+                    "confidence": 0.99,
+                }
+            ]
+            items.append(
+                {
+                    "text": "CJAZBKWW",
+                    "left": 40,
+                    "top": 310,
+                    "right": 150,
+                    "bottom": 340,
+                    "confidence": 0.9567923471331596,
+                }
+            )
+            verification = invite_form_field_verification(
+                verify_message="您好",
+                remark_name="CJAZBKWV",
+                remark_code="CJAZBKWV",
+                ocr_items=items,
+                field_bounds={
+                    "verify_message": [30, 110, 430, 210],
+                    "remark_name": [30, 290, 430, 360],
+                    "remark_code": [30, 290, 430, 360],
+                },
+            )
+            targets = self.targets()
+            return {
+                "shot": image,
+                "screenshot_path": f"review-{self.review_count}.png",
+                "annotated_path": f"review-{self.review_count}-annotated.png",
+                "ocr_items": items,
+                "ocr_seconds": 0.0,
+                "targets_map": targets,
+                "targets": list(targets.values()),
+                "field_verification": verification,
+            }
+
+        def human_window_image_click_in_bounds(self, _hwnd, *_args, **kwargs):
+            self.confirm_snapshot = str(kwargs.get("expected_snapshot_id") or "")
+            if not self.snapshot_valid or self.confirm_snapshot != self.snapshot_id:
+                raise AssertionError("confirm reused a stale invite snapshot")
+            raise ConfirmReached("confirm reached with a fresh snapshot")
+
+    fake_ops = FakeOps()
+    original_ops = add_friend_windows._SIDECAR_OPS
+    try:
+        add_friend_windows.bind_sidecar_ops(fake_ops)
+        with (
+            patch.object(
+                add_friend_windows,
+                "add_friend_invite_form_targets",
+                side_effect=lambda *_args, **_kwargs: fake_ops.targets(),
+            ),
+            patch.object(
+                add_friend_windows,
+                "draw_add_friend_screen_annotation",
+                return_value="annotated.png",
+            ),
+        ):
+            try:
+                add_friend_windows.fill_add_friend_invite_form_and_confirm(
+                    1001,
+                    Path(tempfile.mkdtemp(prefix="add-friend-fresh-field-test-")),
+                    verify_message="您好",
+                    remark_name="CJAZBKWV",
+                    remark_code="CJAZBKWV",
+                    frame_seed={
+                        "hwnd": 1001,
+                        "screenshot": image,
+                        "screenshot_path": "invite-candidate.png",
+                        "ocr_items": [{"text": "申请添加朋友"}],
+                        "layout_snapshot": fake_ops.layout_snapshot_for_image(image),
+                        "layout_snapshot_id": "invite-snapshot-1",
+                        "frame_id": "frame-1",
+                    },
+                )
+            except ConfirmReached:
+                pass
+            else:
+                raise AssertionError("fresh invite form flow did not reach confirm")
+    finally:
+        add_friend_windows.bind_sidecar_ops(original_ops)
+
+    assert_true(
+        fake_ops.paste_calls
+        == [
+            ("invite_greeting", "invite-snapshot-1", True),
+            ("invite_remark", "invite-snapshot-1", False),
+        ],
+        f"stable invite fields did not reuse the same snapshot: {fake_ops.paste_calls}",
+    )
+    assert_true(fake_ops.review_count == 1, f"unexpected invite recapture count: {fake_ops.review_count}")
+    assert_true(
+        fake_ops.capture_count == 0,
+        f"the discovered invite-form frame should be reused before filling: {fake_ops.capture_count}",
+    )
+    assert_true(
+        fake_ops.confirm_snapshot == "invite-snapshot-2",
+        f"confirm did not use final reviewed snapshot: {fake_ops.confirm_snapshot}",
+    )
+
+
+def test_discovered_search_dialog_frame_is_forwarded_without_recapture() -> None:
+    from PIL import Image
+
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import (
+        add_friend_windows,
+    )
+
+    image = Image.new("RGB", (468, 520), (255, 255, 255))
+    dialog_snapshot = {
+        "layout_snapshot_id": "dialog-snapshot-1",
+        "frame_id": "dialog-frame-1",
+        "valid": True,
+    }
+    dialog_seed = {
+        "hwnd": 2002,
+        "screenshot": image,
+        "screenshot_path": "dialog-candidate.png",
+        "ocr_items": [{"text": "搜索手机号/微信号"}],
+        "layout_snapshot": dialog_snapshot,
+        "layout_snapshot_id": "dialog-snapshot-1",
+        "frame_id": "dialog-frame-1",
+    }
+
+    class FakeOps:
+        def add_friend_paced_pause(self, *_args, **_kwargs) -> float:
+            return 0.0
+
+        def human_window_image_hover(self, *_args, **_kwargs):
+            return {"ok": True}
+
+        def human_window_image_click_in_bounds(self, *_args, **_kwargs):
+            return {"ok": True}
+
+        def wait_for_add_friend_dialog_window(self, **_kwargs):
+            return {
+                "ok": True,
+                "hwnd": 2002,
+                "geometry": {"width": 468, "height": 520},
+                "_frame_seed": dialog_seed,
+            }
+
+        def get_window_geometry(self, _hwnd):
+            return {"width": 468, "height": 520}
+
+        def layout_snapshot_metadata(self, _hwnd):
+            return {"ok": True, "snapshot": dialog_snapshot}
+
+        def capture_wechat_window_visible_screen(self, *_args, **_kwargs):
+            raise AssertionError("discovered dialog frame was recaptured")
+
+    fake_ops = FakeOps()
+    original_ops = add_friend_windows._SIDECAR_OPS
+    try:
+        add_friend_windows.bind_sidecar_ops(fake_ops)
+        with patch.object(
+            add_friend_windows,
+            "draw_add_friend_screen_annotation",
+            return_value="dialog-annotated.png",
+        ):
+            result = add_friend_windows.click_add_friend_menu_entry_and_capture(
+                1001,
+                Path(tempfile.mkdtemp(prefix="add-friend-dialog-seed-test-")),
+                menu_targets=[
+                    {
+                        "name": "add_friend_menu_entry",
+                        "source": "ocr_popup_menu_item",
+                        "x": 320,
+                        "y": 150,
+                        "click_bounds": [260, 120, 380, 180],
+                        "layout_snapshot_id": "menu-snapshot-1",
+                    }
+                ],
+            )
+    finally:
+        add_friend_windows.bind_sidecar_ops(original_ops)
+
+    assert_true(result.get("clicked") is True, f"dialog frame reuse failed: {result}")
+    assert_true(
+        result.get("_next_frame_seed") is dialog_seed,
+        "the exact discovered dialog frame must be handed to query input",
+    )
+
+
 def test_invite_confirm_uses_durable_action_journal_before_click() -> None:
     from PIL import Image
 
@@ -1481,24 +1895,28 @@ def test_invite_confirm_uses_durable_action_journal_before_click() -> None:
     )
 
     image = Image.new("RGB", (468, 834), (255, 255, 255))
+    popup_snapshot = _production_popup_layout_snapshot(image.size, hwnd=1001)
     targets_map = {
         "invite_greeting_textarea": {
             "name": "invite_greeting_textarea",
             "x": 120,
             "y": 220,
             "click_bounds": [40, 160, 428, 280],
+            "layout_snapshot_id": popup_snapshot["layout_snapshot_id"],
         },
         "invite_remark_input": {
             "name": "invite_remark_input",
             "x": 120,
             "y": 340,
             "click_bounds": [40, 300, 428, 380],
+            "layout_snapshot_id": popup_snapshot["layout_snapshot_id"],
         },
         "invite_confirm_button": {
             "name": "invite_confirm_button",
             "x": 360,
             "y": 790,
             "click_bounds": [300, 750, 430, 820],
+            "layout_snapshot_id": popup_snapshot["layout_snapshot_id"],
         },
     }
     field_verification = {
@@ -1618,6 +2036,7 @@ def test_post_confirm_residual_dialog_uses_only_exact_top_title() -> None:
     )
 
     image_size = (468, 834)
+    popup_snapshot = _production_popup_layout_snapshot(image_size)
     sparse_title = [{
         "text": "添加朋友",
         "left": 188,
@@ -1628,7 +2047,11 @@ def test_post_confirm_residual_dialog_uses_only_exact_top_title() -> None:
         "center_y": 27,
         "confidence": 0.99,
     }]
-    target = add_friend_residual_dialog_close_target(sparse_title, image_size)
+    target = add_friend_residual_dialog_close_target(
+        sparse_title,
+        image_size,
+        layout_snapshot=popup_snapshot,
+    )
     assert_true(target is not None, "sparse real add-friend page should be closable from its title")
     assert_true(
         target.get("click_bounds") == [412, 6, 462, 58],
@@ -1636,12 +2059,12 @@ def test_post_confirm_residual_dialog_uses_only_exact_top_title() -> None:
     )
     body_only = [{**sparse_title[0], "top": 260, "bottom": 292, "center_y": 276}]
     assert_true(
-        add_friend_residual_dialog_close_target(body_only, image_size) is None,
+        add_friend_residual_dialog_close_target(body_only, image_size, layout_snapshot=popup_snapshot) is None,
         "body copy must not authorize a close click",
     )
     invite_form_title = [{**sparse_title[0], "text": "申请添加朋友"}]
     assert_true(
-        add_friend_residual_dialog_close_target(invite_form_title, image_size) is None,
+        add_friend_residual_dialog_close_target(invite_form_title, image_size, layout_snapshot=popup_snapshot) is None,
         "the invite form title must not be mistaken for the residual profile dialog",
     )
 
@@ -1657,10 +2080,11 @@ def _run_post_confirm_cleanup_case(
     from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import add_friend_windows
 
     image = Image.new("RGB", (468, 834), (255, 255, 255))
+    popup_snapshot = _production_popup_layout_snapshot(image.size, hwnd=1001)
     targets_map = {
-        "invite_greeting_textarea": {"x": 120, "y": 220, "click_bounds": [40, 160, 428, 280]},
-        "invite_remark_input": {"x": 120, "y": 340, "click_bounds": [40, 300, 428, 380]},
-        "invite_confirm_button": {"x": 360, "y": 790, "click_bounds": [300, 750, 430, 820]},
+        "invite_greeting_textarea": {"x": 120, "y": 220, "click_bounds": [40, 160, 428, 280], "layout_snapshot_id": popup_snapshot["layout_snapshot_id"]},
+        "invite_remark_input": {"x": 120, "y": 340, "click_bounds": [40, 300, 428, 380], "layout_snapshot_id": popup_snapshot["layout_snapshot_id"]},
+        "invite_confirm_button": {"x": 360, "y": 790, "click_bounds": [300, 750, 430, 820], "layout_snapshot_id": popup_snapshot["layout_snapshot_id"]},
     }
 
     class WindowApi:
@@ -1697,6 +2121,9 @@ def _run_post_confirm_cleanup_case(
             # Reproduce the live failure: the sparse post-confirm profile is
             # still open, but OCR never returns its title.
             return []
+
+        def layout_snapshot_for_image(self, _image):
+            return popup_snapshot
 
         def paste_invite_form_text(self, *_args, **_kwargs):
             return {"ok": True}
@@ -1858,17 +2285,137 @@ def test_query_verify_invalid_dialog_handle_returns_structured_failure() -> None
     assert_true("add_friend_server_report_payload(" in section, "invalid dialog hwnd should keep server report payload")
 
 
+def test_search_clear_reacquires_current_frame_target_and_fails_closed() -> None:
+    from PIL import Image
+
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import add_friend_windows
+
+    image = Image.new("RGB", (468, 520), (245, 246, 248))
+    snapshot = _production_popup_layout_snapshot(image.size, hwnd=4242)
+    current_items = [
+        {
+            "text": "微信号/手机号",
+            "left": 42,
+            "top": 76,
+            "right": 260,
+            "bottom": 118,
+            "center_x": 151,
+            "center_y": 97,
+            "confidence": 0.99,
+        },
+        {
+            "text": "搜索",
+            "left": 330,
+            "top": 76,
+            "right": 405,
+            "bottom": 118,
+            "center_x": 367,
+            "center_y": 97,
+            "confidence": 0.99,
+        },
+    ]
+
+    class Constants:
+        VK_ESCAPE = 27
+        VK_BACK = 8
+        VK_DELETE = 46
+
+    class FakeOps:
+        win32con = Constants()
+
+        def __init__(self, *, resolved: bool) -> None:
+            self.resolved = resolved
+            self.clicks: list[dict[str, object]] = []
+            self.keys: list[int] = []
+
+        def add_friend_human_pause(self, *_args, **_kwargs) -> float:
+            return 0.0
+
+        def key_press(self, key: int) -> None:
+            self.keys.append(int(key))
+
+        def capture_wechat_window_visible_screen(self, *_args, **_kwargs):
+            return image, "fresh.png"
+
+        def layout_snapshot_for_image(self, _image):
+            return snapshot if self.resolved else None
+
+        def run_ocr_on_screen_region(self, *_args, **_kwargs):
+            return current_items
+
+        def human_window_image_click_in_bounds(self, hwnd, x, y, **kwargs):
+            self.clicks.append({"hwnd": hwnd, "x": x, "y": y, **kwargs})
+            return {"ok": True, "x": x, "y": y}
+
+    original_ops = add_friend_windows._SIDECAR_OPS
+    try:
+        resolved_ops = FakeOps(resolved=True)
+        add_friend_windows.bind_sidecar_ops(resolved_ops)
+        result = add_friend_windows.clear_add_friend_sidebar_search_box(
+            4242,
+            9999,
+            9999,
+            target_hint="17368746889",
+        )
+        assert_true(result.get("ok") is True, f"fresh search target should be usable: {result}")
+        assert_true(len(resolved_ops.clicks) == 1, f"expected one fresh-frame click: {resolved_ops.clicks}")
+        click = resolved_ops.clicks[0]
+        assert_true(
+            (click.get("x"), click.get("y")) == (151, 97),
+            f"stale 9999,9999 coordinates must be ignored: {click}",
+        )
+        assert_true(
+            click.get("expected_snapshot_id") == snapshot.get("layout_snapshot_id"),
+            f"click must be tied to the fresh popup snapshot: {click}",
+        )
+
+        unresolved_ops = FakeOps(resolved=False)
+        add_friend_windows.bind_sidecar_ops(unresolved_ops)
+        unresolved = add_friend_windows.clear_add_friend_sidebar_search_box(
+            4242,
+            123,
+            97,
+            target_hint="17368746889",
+        )
+        assert_true(
+            unresolved.get("error_code") == "WECHAT_UI_LAYOUT_UNRESOLVED",
+            f"unresolved fresh frame must fail closed: {unresolved}",
+        )
+        assert_true(not unresolved_ops.clicks, f"unresolved layout must perform zero clicks: {unresolved_ops.clicks}")
+    finally:
+        add_friend_windows.bind_sidecar_ops(original_ops)
+
+
+def test_add_friend_search_targets_never_fall_back_to_unbounded_clicks() -> None:
+    source = (
+        PROJECT_ROOT
+        / "apps/wechat_ai_customer_service/adapters/wechat_win32_ocr/add_friend_windows.py"
+    ).read_text(encoding="utf-8")
+    section = source.split("def input_add_friend_query_and_search", 1)[1].split(
+        "def write_add_friend_entry_click_review", 1
+    )[0]
+    assert_true(
+        "add_friend_search_input_bounds_missing" in section
+        and "add_friend_search_button_bounds_missing" in section,
+        "missing dynamic bounds must have explicit fail-closed states",
+    )
+    assert_true(
+        "_ops().human_window_image_click(hwnd" not in section,
+        "add-friend search must not retain an unbounded/fallback click path",
+    )
+
+
 def test_add_friend_primary_locator_contract() -> None:
     from PIL import Image, ImageDraw
 
     from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import (
         add_friend_menu_candidate_targets,
         add_friend_plus_entry_target,
-        add_friend_plus_entry_safe_bounds,
         add_friend_query_visible_in_items,
         add_friend_search_result_add_contact_target,
         find_add_friend_page_search_targets,
     )
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout
 
     def ocr_item(text: str, left: int, top: int, right: int, bottom: int) -> dict[str, object]:
         return {
@@ -1883,23 +2430,69 @@ def test_add_friend_primary_locator_contract() -> None:
         }
 
     def plus_icon_image() -> Image.Image:
-        image = Image.new("RGB", (981, 860), (246, 248, 250))
-        draw = ImageDraw.Draw(image)
-        center_x, center_y = 350, 70
-        draw.line((center_x - 9, center_y, center_x + 9, center_y), fill=(45, 52, 64), width=3)
-        draw.line((center_x, center_y - 9, center_x, center_y + 9), fill=(45, 52, 64), width=3)
+        image, _point, _bounds, _snapshot = plus_icon_image_for_size(981, 860)
         return image
 
-    def plus_icon_image_for_size(width: int, height: int) -> tuple[Image.Image, tuple[int, int], list[int]]:
-        image = Image.new("RGB", (width, height), (246, 248, 250))
-        bounds = add_friend_plus_entry_safe_bounds((width, height))
+    def plus_icon_image_for_size(
+        width: int,
+        height: int,
+        *,
+        dpi_scale: float = 1.0,
+    ) -> tuple[Image.Image, tuple[int, int], list[int], dict[str, object]]:
+        image = Image.new("RGB", (width, height), (120, 120, 120))
+        pixels = image.load()
+        nav_x = int(width * 0.12)
+        sidebar_x = int(width * 0.40)
+        header_y = int(height * 0.12)
+        input_y = int(height * 0.80)
+        for x in (nav_x, sidebar_x):
+            for y in range(height):
+                pixels[x - 1, y] = (20, 20, 20)
+                pixels[x + 1, y] = (230, 230, 230)
+        for y in (header_y, input_y):
+            for x in range(width):
+                pixels[x, y - 1] = (20, 20, 20)
+                pixels[x, y + 1] = (230, 230, 230)
+        layout = window_layout.build_structural_layout_regions(image)
+        assert_true(layout.get("ok"), f"real layout builder rejected plus frame: {layout}")
+        header_bounds = list(layout["regions"]["sidebar_header_bounds"])
+        header_width = header_bounds[2] - header_bounds[0]
+        header_center_y = int((header_bounds[1] + header_bounds[3]) / 2)
+        search_anchor = {
+            "name": "sidebar_search_anchor",
+            "text": "Q搜索",
+            "bounds": [
+                header_bounds[0] + max(4, int(header_width * 0.08)),
+                header_center_y - 10,
+                header_bounds[0] + max(28, int(header_width * 0.42)),
+                header_center_y + 10,
+            ],
+            "confidence": 0.95,
+        }
+        snapshot = window_layout.build_layout_snapshot(
+            hwnd=1001,
+            frame_id=f"plus-{width}x{height}@{dpi_scale}",
+            capture_mode=window_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+            image_size=(width, height),
+            capture_screen_origin=[0, 0],
+            window_rect=[0, 0, width, height],
+            client_rect=[0, 0, width, height],
+            client_screen_origin=[0, 0],
+            dpi_scale=dpi_scale,
+            regions=layout["regions"],
+            anchors=[*layout["anchors"], search_anchor],
+            confidence=layout["confidence"],
+            conflicts=layout["conflicts"],
+            executable=bool(layout.get("ok")),
+        )
+        bounds = list(snapshot["sidebar_header_bounds"])
         left, top, right, bottom = bounds
         center_x = min(right - 10, max(left + 18, right - 22))
         center_y = int((top + bottom) / 2)
         draw = ImageDraw.Draw(image)
         draw.line((center_x - 9, center_y, center_x + 9, center_y), fill=(45, 52, 64), width=3)
         draw.line((center_x, center_y - 9, center_x, center_y + 9), fill=(45, 52, 64), width=3)
-        return image, (center_x, center_y), bounds
+        return image, (center_x, center_y), bounds, snapshot
 
     def small_add_friend_image() -> Image.Image:
         image = Image.new("RGB", (468, 520), (245, 246, 248))
@@ -1925,56 +2518,147 @@ def test_add_friend_primary_locator_contract() -> None:
         assert_true(target.get("x") == target["point"][0] and target.get("y") == target["point"][1], f"{name} legacy x/y mismatch: {target}")
         assert_true(target.get("click_bounds") == target.get("bounds"), f"{name} click bounds mismatch: {target}")
 
+    primary_image, _primary_point, _primary_bounds, primary_snapshot = plus_icon_image_for_size(981, 860)
     plus_target = add_friend_plus_entry_target(
         {"width": 981, "height": 860, "left": 0, "top": 0, "right": 981, "bottom": 860},
         (981, 860),
         [ocr_item("搜索", 112, 60, 154, 82)],
-        screenshot=plus_icon_image(),
+        screenshot=primary_image,
         route_kind="windows",
+        layout_snapshot=primary_snapshot,
     )
     assert_locator(plus_target, "plus_entry")
-    assert_true(plus_target.get("strategy") == "sidebar_header_plus_icon_vision_locator", f"plus locator strategy mismatch: {plus_target}")
-    assert_true(plus_target.get("source") == "vision_plus_icon", f"plus locator must use visual icon detection: {plus_target}")
-    assert_true(plus_target.get("executable") is True, f"visual plus locator should be executable: {plus_target}")
+    assert_true(plus_target.get("strategy") == "gray_v0_9_20_region_reference_map", f"plus locator strategy mismatch: {plus_target}")
+    assert_true(plus_target.get("source") == "startup_calibration_region_map", f"plus locator must use the startup-calibrated operation region: {plus_target}")
+    assert_true(plus_target.get("executable") is True, f"calibrated plus mapping should be executable: {plus_target}")
     assert_true(plus_target.get("fallback_used") is False, f"plus locator must not execute fallback clicks: {plus_target}")
-    assert_true(len(plus_target.get("candidates") or []) >= 1, f"plus locator should expose visual candidates: {plus_target}")
-    assert_true(320 <= int(plus_target.get("x") or 0) <= 370, f"plus locator x outside sidebar toolbar: {plus_target}")
-    assert_true(48 <= int(plus_target.get("y") or 0) <= 118, f"plus locator y outside sidebar toolbar: {plus_target}")
-    sources = {str(item.get("source") or "") for item in plus_target.get("candidates") or [] if isinstance(item, dict)}
-    assert_true("vision_plus_icon" in sources, f"plus locator must expose visual candidate: {plus_target}")
-    diagnostic_sources = {str(item.get("source") or "") for item in plus_target.get("diagnostic_references") or [] if isinstance(item, dict)}
-    assert_true("diagnostic_windows_current_geometry" in diagnostic_sources, f"plus locator must keep current geometry only as diagnostics: {plus_target}")
-    assert_true("diagnostic_windows_1080p_reference_geometry" in diagnostic_sources, f"plus locator must keep reference geometry only as diagnostics: {plus_target}")
+    primary_point = [int(plus_target.get("x") or 0), int(plus_target.get("y") or 0)]
+    primary_click_bounds = [int(value) for value in plus_target.get("click_bounds") or []]
+    assert_true(
+        primary_click_bounds[0] <= primary_point[0] <= primary_click_bounds[2]
+        and primary_click_bounds[1] <= primary_point[1] <= primary_click_bounds[3],
+        f"plus locator point must stay inside the calibrated operation region: {plus_target}",
+    )
+    primary_metadata = plus_target.get("metadata") or {}
+    primary_search_bounds = next(
+        anchor["bounds"]
+        for anchor in primary_snapshot["anchors"]
+        if anchor.get("name") == "sidebar_search_anchor"
+    )
+    assert_true(
+        primary_search_bounds[1]
+        <= primary_point[1]
+        <= primary_search_bounds[3],
+        f"plus click must stay within search-box height: {plus_target}",
+    )
+    assert_true(
+        primary_metadata.get("plus_vertical_constraint_bounds")
+        == primary_search_bounds,
+        f"plus vertical constraint evidence missing: {plus_target}",
+    )
+    assert_true(primary_metadata.get("actual_resolution") == [981, 860], f"actual resolution missing: {plus_target}")
+    assert_true(primary_metadata.get("dynamic_sidebar_header_bounds") == primary_snapshot["sidebar_header_bounds"], f"dynamic header missing: {plus_target}")
+    assert_true(primary_metadata.get("dpi_scale") == 1.0, f"DPI diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("window_rect") == [0, 0, 981, 860], f"window rect diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("client_rect") == [0, 0, 981, 860], f"client rect diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("client_screen_origin") == [0, 0], f"client origin diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("capture_screen_origin") == [0, 0], f"capture origin diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("layout_snapshot_id") == primary_snapshot["layout_snapshot_id"], f"snapshot diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("layout_confidence") == primary_snapshot["confidence"], f"layout confidence diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("layout_conflicts") == primary_snapshot["conflicts"], f"layout conflicts diagnostic missing: {plus_target}")
+    assert_true((primary_metadata.get("dynamic_layout_bounds") or {}).get("sidebar_header_bounds") == primary_snapshot["sidebar_header_bounds"], f"dynamic bounds diagnostic missing: {plus_target}")
+    assert_true(primary_metadata.get("final_click_point") == primary_point, f"final click diagnostic mismatch: {plus_target}")
+    assert_true(primary_metadata.get("layout_conflicts") == [], f"startup calibration must have no layout conflicts: {plus_target}")
+    assert_true((primary_metadata.get("reference_mapping") or {}).get("reference_name") == "plus_entry", f"plus reference mapping missing: {plus_target}")
+    assert_true("diagnostic_references" not in plus_target, f"legacy coordinate diagnostics must be absent: {plus_target}")
 
-    for width, height in [(980, 720), (980, 860), (1225, 816), (1225, 1032), (1470, 1032), (1470, 1290), (2560, 1440)]:
-        matrix_image, expected_point, safe_bounds = plus_icon_image_for_size(width, height)
+    missing_search_snapshot = dict(primary_snapshot)
+    missing_search_snapshot["anchors"] = [
+        anchor
+        for anchor in primary_snapshot["anchors"]
+        if anchor.get("name") != "sidebar_search_anchor"
+    ]
+    missing_search_target = add_friend_plus_entry_target(
+        {"width": 981, "height": 860, "left": 0, "top": 0, "right": 981, "bottom": 860},
+        (981, 860),
+        [],
+        screenshot=primary_image,
+        route_kind="windows",
+        layout_snapshot=missing_search_snapshot,
+    )
+    assert_true(
+        missing_search_target.get("executable") is False,
+        f"plus click must fail closed without measured search-box height: {missing_search_target}",
+    )
+    assert_true(
+        missing_search_target.get("point") == [0, 0],
+        f"missing search anchor must not retain a click point: {missing_search_target}",
+    )
+
+    for width, height, dpi_scale in [
+        (980, 720, 1.0),
+        (980, 860, 1.0),
+        (1225, 816, 1.25),
+        (1225, 1032, 1.25),
+        (1470, 1032, 1.5),
+        (1470, 1290, 1.5),
+        (1920, 1200, 1.25),
+        (2560, 1440, 1.25),
+        (3840, 2160, 1.5),
+    ]:
+        matrix_image, _expected_visual_point, safe_bounds, matrix_snapshot = plus_icon_image_for_size(
+            width,
+            height,
+            dpi_scale=dpi_scale,
+        )
+        header_width = safe_bounds[2] - safe_bounds[0]
+        header_center_y = int((safe_bounds[1] + safe_bounds[3]) / 2)
+        matrix_search_item = ocr_item(
+            "Q搜索",
+            safe_bounds[0] + max(4, int(header_width * 0.08)),
+            header_center_y - 10,
+            safe_bounds[0] + max(28, int(header_width * 0.42)),
+            header_center_y + 10,
+        )
         matrix_target = add_friend_plus_entry_target(
             {"width": width, "height": height, "left": 0, "top": 0, "right": width, "bottom": height},
             (width, height),
-            [],
+            [matrix_search_item],
             screenshot=matrix_image,
             route_kind="windows",
+            layout_snapshot=matrix_snapshot,
         )
         assert_locator(matrix_target, f"plus_entry_{width}x{height}")
-        assert_true(matrix_target.get("source") == "vision_plus_icon", f"matrix plus locator must use vision: {matrix_target}")
+        assert_true(matrix_target.get("source") == "startup_calibration_region_map", f"matrix plus locator must use startup region mapping: {matrix_target}")
         assert_true(matrix_target.get("executable") is True, f"matrix plus locator should be executable: {matrix_target}")
         assert_true(matrix_target.get("fallback_used") is False, f"matrix plus locator must not execute fallback: {matrix_target}")
         actual_point = [int(matrix_target.get("x") or 0), int(matrix_target.get("y") or 0)]
+        matrix_search_bounds = next(
+            anchor["bounds"]
+            for anchor in matrix_snapshot["anchors"]
+            if anchor.get("name") == "sidebar_search_anchor"
+        )
         assert_true(
             safe_bounds[0] <= actual_point[0] <= safe_bounds[2] and safe_bounds[1] <= actual_point[1] <= safe_bounds[3],
             f"matrix plus locator outside calibrated safe bounds: {(width, height, actual_point, safe_bounds, matrix_target)}",
         )
         assert_true(
-            abs(actual_point[0] - expected_point[0]) <= 8 and abs(actual_point[1] - expected_point[1]) <= 8,
-            f"matrix plus locator should match visual anchor: {(width, height, actual_point, expected_point, matrix_target)}",
+            matrix_search_bounds[1]
+            <= actual_point[1]
+            <= matrix_search_bounds[3],
+            f"matrix plus click exceeds search-box height: {(width, height, actual_point, matrix_search_bounds)}",
         )
-        matrix_diagnostic_sources = {
-            str(item.get("source") or "")
-            for item in matrix_target.get("diagnostic_references") or []
-            if isinstance(item, dict)
-        }
-        assert_true("diagnostic_windows_current_geometry" in matrix_diagnostic_sources, f"matrix current geometry diagnostics missing: {matrix_target}")
-        assert_true("diagnostic_windows_1080p_reference_geometry" in matrix_diagnostic_sources, f"matrix reference diagnostics missing: {matrix_target}")
+        assert_true(
+            (matrix_target.get("metadata") or {}).get("reference_mapping", {}).get("region_name")
+            == "sidebar_header_bounds",
+            f"matrix plus locator must map within the startup sidebar header: {matrix_target}",
+        )
+        matrix_metadata = matrix_target.get("metadata") or {}
+        assert_true(matrix_metadata.get("actual_resolution") == [width, height], f"matrix actual resolution missing: {matrix_target}")
+        assert_true(matrix_metadata.get("dpi_scale") == dpi_scale, f"matrix DPI diagnostic missing: {matrix_target}")
+        assert_true(matrix_metadata.get("dynamic_sidebar_header_bounds") == safe_bounds, f"matrix dynamic header missing: {matrix_target}")
+        assert_true(matrix_metadata.get("final_click_point") == actual_point, f"matrix final click diagnostic mismatch: {matrix_target}")
+        assert_true("diagnostic_references" not in matrix_target, f"matrix retained legacy coordinate diagnostics: {matrix_target}")
 
     fallback_plus_target = add_friend_plus_entry_target(
         {"width": 981, "height": 860, "left": 0, "top": 0, "right": 981, "bottom": 860},
@@ -1983,29 +2667,56 @@ def test_add_friend_primary_locator_contract() -> None:
         route_kind="windows",
     )
     assert_locator(fallback_plus_target, "plus_entry_fallback")
-    assert_true(fallback_plus_target.get("source") == "plus_icon_not_found", f"main route must not execute geometry fallback: {fallback_plus_target}")
+    assert_true(fallback_plus_target.get("source") == "dynamic_sidebar_header_bounds_missing", f"missing dynamic layout must fail closed: {fallback_plus_target}")
     assert_true(fallback_plus_target.get("executable") is False, f"missing visual plus must be non-executable: {fallback_plus_target}")
     assert_true(fallback_plus_target.get("fallback_used") is False, f"geometry fallback must not be executable: {fallback_plus_target}")
+    assert_true(fallback_plus_target.get("point") == [0, 0], f"unresolved dynamic layout must not emit a click point: {fallback_plus_target}")
 
     for width, height in [(980, 720), (1225, 816), (1470, 1032), (2560, 1440)]:
+        blank_image, blank_point, _blank_bounds, blank_snapshot = plus_icon_image_for_size(width, height)
+        blank_draw = ImageDraw.Draw(blank_image)
+        blank_draw.rectangle(
+            (blank_point[0] - 12, blank_point[1] - 12, blank_point[0] + 12, blank_point[1] + 12),
+            fill=(120, 120, 120),
+        )
         blank_target = add_friend_plus_entry_target(
             {"width": width, "height": height, "left": 0, "top": 0, "right": width, "bottom": height},
             (width, height),
             [],
-            screenshot=Image.new("RGB", (width, height), (246, 248, 250)),
+            screenshot=blank_image,
             route_kind="windows",
+            layout_snapshot=blank_snapshot,
         )
         assert_locator(blank_target, f"plus_entry_blank_{width}x{height}")
-        assert_true(blank_target.get("source") == "plus_icon_not_found", f"blank matrix must not use geometry fallback: {blank_target}")
-        assert_true(blank_target.get("executable") is False, f"blank matrix must fail closed: {blank_target}")
-        assert_true(blank_target.get("fallback_used") is False, f"blank matrix fallback must stay non-executable: {blank_target}")
+        assert_true(blank_target.get("source") == "startup_calibration_region_map", f"blank matrix should still use the calibrated region map without OCR-reading '+': {blank_target}")
+        assert_true(blank_target.get("executable") is True, f"blank matrix should not require direct '+' character or pixel recognition: {blank_target}")
+        blank_actual = [int(blank_target.get("x") or 0), int(blank_target.get("y") or 0)]
+        blank_bounds = [int(value) for value in blank_target.get("click_bounds") or []]
+        blank_search_bounds = next(
+            anchor["bounds"]
+            for anchor in blank_snapshot["anchors"]
+            if anchor.get("name") == "sidebar_search_anchor"
+        )
+        assert_true(
+            blank_bounds[0] <= blank_actual[0] <= blank_bounds[2]
+            and blank_bounds[1] <= blank_actual[1] <= blank_bounds[3],
+            f"blank matrix mapping must stay inside the calibrated operation region: {blank_target}",
+        )
+        assert_true(
+            blank_search_bounds[1]
+            <= blank_actual[1]
+            <= blank_search_bounds[3],
+            f"blank plus click exceeds search-box height: {blank_target}",
+        )
+        assert_true(blank_target.get("fallback_used") is False, f"blank matrix fallback must stay disabled: {blank_target}")
 
     menu_targets = add_friend_menu_candidate_targets(
         [ocr_item("添加朋友", 270, 148, 336, 172)],
         (980, 860),
-        plus_screen_x=334,
-        plus_screen_y=70,
+        plus_image_x=334,
+        plus_image_y=70,
         include_expected=True,
+        layout_snapshot=primary_snapshot,
     )
     menu_target = next(target for target in menu_targets if target.get("name") == "add_friend_menu_entry")
     assert_locator(menu_target, "add_friend_menu_entry")
@@ -2018,6 +2729,7 @@ def test_add_friend_primary_locator_contract() -> None:
             ocr_item("搜索", 700, 86, 744, 108),
         ],
         (980, 860),
+        layout_snapshot=_production_popup_layout_snapshot((980, 860), hwnd=4101),
     )
     assert_locator(search_targets["input"], "add_friend_search_input")
     assert_locator(search_targets["button"], "add_friend_search_button")
@@ -2031,6 +2743,7 @@ def test_add_friend_primary_locator_contract() -> None:
         ],
         (468, 520),
         screenshot=small_add_friend_image(),
+        layout_snapshot=_production_popup_layout_snapshot((468, 520), hwnd=4102),
     )
     assert_locator(small_ocr_search_targets["input"], "small_add_friend_ocr_search_input")
     assert_locator(small_ocr_search_targets["button"], "small_add_friend_ocr_search_button")
@@ -2038,19 +2751,31 @@ def test_add_friend_primary_locator_contract() -> None:
     assert_true(small_ocr_search_targets["input"].get("fallback_used") is False, f"small dialog OCR input must not be fallback: {small_ocr_search_targets}")
     assert_true(small_ocr_search_targets["button"].get("strategy") == "window_region_ocr_target", f"small dialog button should prefer OCR button: {small_ocr_search_targets}")
 
-    small_visual_search_targets = find_add_friend_page_search_targets([], (468, 520), screenshot=small_add_friend_image())
+    small_visual_search_targets = find_add_friend_page_search_targets(
+        [],
+        (468, 520),
+        screenshot=small_add_friend_image(),
+        layout_snapshot=_production_popup_layout_snapshot((468, 520), hwnd=4103),
+    )
     assert_locator(small_visual_search_targets["input"], "small_add_friend_visual_search_input")
     assert_locator(small_visual_search_targets["button"], "small_add_friend_visual_search_button")
     assert_true(small_visual_search_targets["input"].get("strategy") == "visual_button_anchor_locator", f"small dialog should use visual button before fixed fallback: {small_visual_search_targets}")
     assert_true(small_visual_search_targets["button"].get("strategy") == "visual_button_locator", f"small dialog button should use visual locator: {small_visual_search_targets}")
     assert_true(small_visual_search_targets["input"].get("fallback_used") is False, f"visual input anchor must not be fixed fallback: {small_visual_search_targets}")
 
-    small_search_targets = find_add_friend_page_search_targets([], (468, 520))
-    assert_locator(small_search_targets["input"], "small_add_friend_search_input")
-    assert_locator(small_search_targets["button"], "small_add_friend_search_button")
-    assert_true(small_search_targets["input"].get("fallback_used") is True, f"small dialog input fixed fallback should be last resort: {small_search_targets}")
-    assert_true("HIGH_RISK_FIXED_FALLBACK" in str(small_search_targets["input"].get("risk") or ""), f"fixed fallback should be visibly high risk: {small_search_targets}")
-    assert_true(small_search_targets["button"].get("fallback_used") is True, f"small dialog button fixed fallback should be last resort: {small_search_targets}")
+    try:
+        find_add_friend_page_search_targets(
+            [],
+            (468, 520),
+            layout_snapshot=_production_popup_layout_snapshot((468, 520), hwnd=4104),
+        )
+    except RuntimeError as exc:
+        assert_true(
+            "WECHAT_UI_LAYOUT_UNRESOLVED" in str(exc),
+            f"missing semantic/visual search evidence must fail closed: {exc}",
+        )
+    else:
+        raise AssertionError("missing semantic/visual search evidence must not use fixed fallback")
 
     exact_query = add_friend_query_visible_in_items("17368746889", [ocr_item("17368746889", 84, 85, 188, 106), ocr_item("搜索", 327, 86, 364, 107)])
     assert_true(exact_query.get("ok") is True, f"exact phone should verify: {exact_query}")
@@ -2060,6 +2785,7 @@ def test_add_friend_primary_locator_contract() -> None:
     add_contact = add_friend_search_result_add_contact_target(
         [ocr_item("添加到通讯录", 600, 310, 720, 340)],
         (980, 860),
+        layout_snapshot=_production_popup_layout_snapshot((980, 860), hwnd=4105),
     )
     assert_true(isinstance(add_contact, dict), f"add-contact target missing: {add_contact}")
     assert_locator(add_contact, "add_contact_entry_button")
@@ -2075,8 +2801,11 @@ def test_add_friend_live_window_paths_pass_screenshot_to_plus_locator() -> None:
         ("calibration", calibration_section),
     ]:
         assert_true(
-            "add_friend_plus_entry_target(geometry, screenshot.size, ocr_items, screenshot=screenshot" in section,
-            f"{name} path must pass the captured screenshot into the visual plus locator",
+            "finalize_add_friend_entry_layout_snapshot(" in section
+            and "add_friend_plus_entry_target(" in section
+            and "screenshot=screenshot" in section
+            and "layout_snapshot=layout_snapshot" in section,
+            f"{name} path must explicitly finalize the full-OCR layout before the visual plus locator",
         )
 
 
@@ -2206,14 +2935,11 @@ def test_sidecar_add_friend_helpers_import() -> None:
         normalize_add_friend_query as contract_normalize_add_friend_query,
     )
     from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import (
-        add_friend_windows_1080p_reference_plus_button_point_for_geometry,
         add_friend_optional_field_fill_enabled,
-        add_friend_plus_button_point_for_geometry,
         args_for_daemon_request,
         classify_add_friend_after_confirm_surface,
         add_friend_surface_readiness,
         classify_add_friend_ocr_surface,
-        add_friend_windows_plus_button_point_for_geometry,
         normalize_add_friend_query,
         type_add_friend_phone_query_like_human,
         type_add_friend_search_query,
@@ -2228,12 +2954,6 @@ def test_sidecar_add_friend_helpers_import() -> None:
         == contract_normalize_add_friend_query(phone="", wechat=" wxid_demo "),
         "sidecar query normalization must reuse contract behavior",
     )
-    geometry = {"width": 981, "height": 860, "left": -22, "top": 0, "right": 959, "bottom": 860}
-    windows_point = add_friend_windows_plus_button_point_for_geometry(geometry)
-    windows_1080p_point = add_friend_windows_1080p_reference_plus_button_point_for_geometry(geometry)
-    assert_true(add_friend_plus_button_point_for_geometry(geometry) == windows_point, "default add_friend plus locator should be Windows-adapted")
-    assert_true(292 <= windows_point[0] <= 314, f"Windows plus point mismatch: {windows_point}")
-    assert_true(windows_1080p_point[0] > windows_point[0] + 35, f"Windows 1920x1080 reference point should remain separate: ref={windows_1080p_point}, adaptive={windows_point}")
     surface = classify_add_friend_ocr_surface([{"text": "添加朋友"}], (980, 860))
     assert_true(surface.get("state") == "add_contact_entry", f"unexpected surface: {surface}")
     invite_sent = classify_add_friend_after_confirm_surface([{"text": "等待验证"}], (468, 834), confirm_ok=True)
@@ -2262,11 +2982,43 @@ def test_sidecar_add_friend_helpers_import() -> None:
     )
     assert_true(non_wechat_ready.get("ok") is False, f"non-WeChat content should not calibrate as ready: {non_wechat_ready}")
     assert_true(non_wechat_ready.get("state") == "wechat_main_surface_not_ready", f"unexpected non-WeChat state: {non_wechat_ready}")
+    from PIL import Image
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout
+
+    readiness_image = Image.new("RGB", (981, 860), (120, 120, 120))
+    readiness_pixels = readiness_image.load()
+    for x in (118, 392):
+        for y in range(860):
+            readiness_pixels[x - 1, y] = (20, 20, 20)
+            readiness_pixels[x + 1, y] = (230, 230, 230)
+    for y in (103, 688, 722):
+        for x in range(981):
+            readiness_pixels[x, y - 1] = (20, 20, 20)
+            readiness_pixels[x, y + 1] = (230, 230, 230)
+    readiness_layout = window_layout.build_structural_layout_regions(readiness_image)
+    assert_true(readiness_layout.get("ok"), f"production layout builder rejected readiness frame: {readiness_layout}")
+    readiness_snapshot = window_layout.build_layout_snapshot(
+        hwnd=1001,
+        frame_id="add-friend-readiness",
+        capture_mode=window_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+        image_size=readiness_image.size,
+        capture_screen_origin=[0, 0],
+        window_rect=[0, 0, 981, 860],
+        client_rect=[0, 0, 981, 860],
+        client_screen_origin=[0, 0],
+        dpi_scale=1.0,
+        regions=readiness_layout["regions"],
+        anchors=readiness_layout["anchors"],
+        confidence=readiness_layout["confidence"],
+        conflicts=readiness_layout["conflicts"],
+        executable=True,
+    )
     wechat_ready = add_friend_surface_readiness(
-        {"detected": False},
+        readiness_image,
         [{"text": "搜索", "left": 108, "top": 58, "right": 156, "bottom": 82, "center_x": 132, "center_y": 70, "confidence": 0.92}],
         {"width": 981, "height": 860},
         stage="calibration",
+        layout_snapshot=readiness_snapshot,
     )
     assert_true(wechat_ready.get("ok") is True, f"search anchor should calibrate as ready: {wechat_ready}")
     pressed: list[int] = []
@@ -2320,14 +3072,19 @@ def main() -> int:
         test_add_friend_actions_contract,
         test_invite_form_locator_contract,
         test_invite_form_input_click_failure_blocks_keyboard_actions,
+        test_invite_form_stable_first_field_preserves_snapshot_for_second_field,
         test_invite_form_field_verification_blocks_confirm_click,
         test_invite_form_failed_field_retries_once_before_confirm,
+        test_invite_form_reuses_stable_snapshot_between_greeting_and_remark,
+        test_discovered_search_dialog_frame_is_forwarded_without_recapture,
         test_invite_confirm_uses_durable_action_journal_before_click,
         test_post_confirm_residual_dialog_uses_only_exact_top_title,
         test_post_confirm_residual_dialog_is_closed_once_when_title_ocr_misses,
         test_post_confirm_close_click_failure_is_not_reported_as_closed,
         test_post_confirm_visible_window_is_not_reported_closed_when_verify_ocr_misses,
         test_query_verify_invalid_dialog_handle_returns_structured_failure,
+        test_search_clear_reacquires_current_frame_target_and_fails_closed,
+        test_add_friend_search_targets_never_fall_back_to_unbounded_clicks,
         test_add_friend_primary_locator_contract,
         test_add_friend_live_window_paths_pass_screenshot_to_plus_locator,
         test_add_friend_ocr_contract,

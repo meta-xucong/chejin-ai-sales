@@ -13,8 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, TypeAlias
 
+from requests import exceptions as requests_exceptions
+
 from .api import ApiError, WorkerApiClient
 from .action_journal import (
+    ACTION_JOURNAL_SCHEMA_VERSION,
     action_journal_item_has_formed_fact,
     action_journal_is_strictly_not_attempted,
     action_journal_path,
@@ -24,6 +27,7 @@ from .action_journal import (
     list_action_journals,
     remove_action_journal,
     read_action_journal,
+    record_action_business_continuity,
     record_action_sequence_alignment,
     update_action_journal_item,
 )
@@ -34,6 +38,7 @@ from .c2_contract import (
     observation_role_is_trusted,
     sidecar_contract_error,
     target_location_recovery_contract,
+    validate_sequence_alignment_evidence,
 )
 from .c2_outbox_recovery import (
     encoded_payload_size,
@@ -51,7 +56,10 @@ from .image_phase import (
     new_image_phase_result,
 )
 from .incident_evidence import mark_incident_recovered, redact_diagnostic
-from .message_contract import canonical_reply_text, reply_text_hash
+from .message_contract import (
+    canonical_reply_text,
+    reply_text_hash,
+)
 from .message_identity_commit import (
     IdentityCommitRejection,
     MediaActionTerminal,
@@ -60,17 +68,35 @@ from .message_identity_commit import (
     commit_message_identity,
     require_committed_message,
 )
+from .message_viewport_projection import (
+    SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION,
+    boundary_tokens_for_observations,
+    compare_business_viewport_continuity,
+    normalized_business_message_sequence,
+    ordered_message_viewport_observations,
+    stable_business_content_signature,
+)
+from .pre_send_checkpoint import (
+    canonical_sha256 as pre_send_checkpoint_sha256,
+    checkpoint_binding_error,
+    compare_checkpoint_to_observations,
+)
 from .models import Binding, ReplySendClaim, RpaResult, RpaStep, Task, WechatReadTarget, WorkerProfile
 from .rpa_bridge import RpaBridge
 from .storage import (
+    archive_legacy_media_flow_records,
     append_log,
     checkpoint_c2_action_outcomes,
     clear_c2_state,
     clear_c2_action_journal,
+    c2_flow_conversation_ids,
     enqueue_c2_outbox,
     begin_runtime_flow,
     clear_runtime_pause,
+    c2_outbox_capability_error_for_read_run_id,
+    c2_outbox_id,
     finish_runtime_flow,
+    flow_has_pre_cutover_media_records,
     finalize_reply_send_ack,
     discard_reply_send_intent,
     has_pending_c2_outbox,
@@ -86,25 +112,33 @@ from .storage import (
     list_c2_ledger_entries,
     list_waiting_c2_ledger_conversation_ids,
     list_reply_send_ack_outbox,
+    legacy_media_flow_snapshot,
+    legacy_media_recovery_cutover_at,
     load_c2_outbox_entry,
     load_c2_outbox_origin_read_run_ids,
     load_c2_state,
     load_runtime_control,
     load_c2_ledger_entry,
     load_reply_send_ack_outbox,
+    load_legacy_media_recovery,
     mark_c2_ledger_ingested,
     mark_c2_ledger_rejected,
     mark_c2_outbox_attempt,
     mark_c2_outbox_capability_paused,
     mark_c2_outbox_identity_quarantined,
+    mark_legacy_media_recovery_confirmed,
+    mark_legacy_media_recovery_manual_review,
+    mark_legacy_media_recovery_retry,
     mark_reply_send_ack_attempt,
     mark_reply_send_ack_confirmed,
     prepare_c2_outbox_payload,
     prune_terminal_outboxes,
     refresh_c2_outbox_payload,
+    reconcile_waiting_c2_ledger_from_confirmed_action,
     replace_c2_outbox_with_partitions,
     save_binding,
     save_c2_ledger_terminal,
+    save_legacy_media_recovery_decision,
     save_c2_state,
     save_reply_send_intent,
     request_runtime_pause,
@@ -124,10 +158,8 @@ from .telemetry import (
     schedule_stage_event_upload,
 )
 from .sequence_alignment import (
-    align_committed_message_sequence,
-    apply_inherited_worker_ids,
-    build_post_action_observation_sequence,
     build_pre_action_identity_sequence,
+    require_selected_only_media_reservation,
 )
 from .transaction_outcomes import (
     FlowOutcomeAccumulator,
@@ -197,6 +229,417 @@ ENV_STOP_ERRORS = {
     "OTHER",
 }
 
+PRE_SEND_REIDENTIFICATION_ERRORS = {
+    "C2_PRE_SEND_TEXT_CONTENT_UNREADABLE",
+    "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED",
+    "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED",
+    "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND",
+    "C2_PRE_SEND_VOICE_TARGET_AMBIGUOUS",
+    "C2_PRE_SEND_IMAGE_TARGET_NOT_FOUND",
+    "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS",
+    "C2_PRE_SEND_MESSAGE_VIEWPORT_CHANGED_AGAIN",
+    "C2_PRE_SEND_SYSTEM_CONTENT_UNREADABLE",
+    "C2_PRE_SEND_SYSTEM_CLASSIFICATION_UNRESOLVED",
+}
+PRE_SEND_LAYOUT_ERROR = "C2_PRE_SEND_LAYOUT_INVALID"
+PRE_SEND_FACT_CHECKPOINT_ERROR = "C2_PRE_SEND_FACT_CHECKPOINT_INVALID"
+
+
+def _validate_pre_send_context_guard(
+    value: object,
+    observations: object,
+) -> dict[str, Any]:
+    """Bind one immutable Sidecar guard to its observations before fact use.
+
+    A syntactically present ``sequence`` is not evidence that Sidecar had a
+    valid chat layout.  This check intentionally validates the fields emitted
+    by the production ``build_send_context_guard()`` as one coherent object,
+    then recomputes the same pure projection from this frame's observations.
+    It does not create or compare durable message identity.
+    """
+
+    guard = value if isinstance(value, dict) else {}
+
+    def invalid(reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": PRE_SEND_LAYOUT_ERROR,
+            "reason": reason,
+            "sidecar_error_code": str(
+                guard.get("error_code") or ""
+            ).strip(),
+            "sidecar_reason": str(guard.get("reason") or "").strip(),
+            "layout_snapshot_id": str(
+                guard.get("layout_snapshot_id") or ""
+            ).strip(),
+        }
+
+    if guard.get("ok") is not True:
+        return invalid("send_context_guard_not_ok")
+    try:
+        schema_version = int(guard.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        schema_version = 0
+    if schema_version != SEND_CONTEXT_BUSINESS_DIGEST_SCHEMA_VERSION:
+        return invalid("send_context_guard_schema_invalid")
+    if not str(guard.get("layout_snapshot_id") or "").strip():
+        return invalid("send_context_guard_layout_snapshot_missing")
+    viewport = guard.get("message_viewport_bounds")
+    if not isinstance(viewport, list) or len(viewport) != 4:
+        return invalid("send_context_guard_viewport_bounds_invalid")
+    try:
+        left, top, right, bottom = [float(item) for item in viewport]
+    except (TypeError, ValueError):
+        return invalid("send_context_guard_viewport_bounds_invalid")
+    if right <= left or bottom <= top:
+        return invalid("send_context_guard_viewport_bounds_invalid")
+    sequence = guard.get("sequence")
+    if not isinstance(sequence, list) or any(
+        not isinstance(item, dict) for item in sequence
+    ):
+        return invalid("send_context_guard_sequence_invalid")
+    if any(
+        isinstance(item.get("screen_order"), bool)
+        or not isinstance(item.get("screen_order"), int)
+        or item.get("screen_order") != index
+        for index, item in enumerate(sequence)
+    ):
+        return invalid("send_context_guard_sequence_order_invalid")
+    message_count = guard.get("message_count")
+    if (
+        isinstance(message_count, bool)
+        or not isinstance(message_count, int)
+        or message_count != len(sequence)
+    ):
+        return invalid("send_context_guard_message_count_mismatch")
+    digest = hashlib.sha256(
+        json.dumps(
+            sequence,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    if (
+        str(guard.get("message_viewport_change_digest") or "")
+        .strip()
+        .lower()
+        != digest
+        or str(guard.get("sequence_sha256") or "").strip().lower()
+        != digest
+    ):
+        return invalid("send_context_guard_digest_mismatch")
+    expected_bottom = dict(sequence[-1]) if sequence else None
+    if guard.get("bottom") != expected_bottom:
+        return invalid("send_context_guard_bottom_mismatch")
+    if guard.get("raw_rgb_hash_used") is not False:
+        return invalid("send_context_guard_raw_rgb_hash_forbidden")
+    if not isinstance(observations, list) or any(
+        not isinstance(item, dict) for item in observations
+    ):
+        return invalid("send_context_observations_invalid")
+    projected_sequence = normalized_business_message_sequence(
+        observations,
+        message_viewport_bounds=viewport,
+    )
+    if projected_sequence != sequence:
+        return invalid("send_context_guard_observations_mismatch")
+    return {
+        "ok": True,
+        "error_code": "",
+        "reason": "send_context_guard_valid",
+        "layout_snapshot_id": str(guard["layout_snapshot_id"]),
+        "message_count": message_count,
+        "sequence_sha256": digest,
+    }
+
+
+def _confirmed_empty_business_viewport(
+    payload: dict[str, Any],
+    target: WechatReadTarget,
+) -> bool:
+    """Require one complete, private, same-frame proof for an empty chat."""
+
+    observations = payload.get("observations")
+    guard = (
+        payload.get("send_context_guard")
+        if isinstance(payload.get("send_context_guard"), dict)
+        else {}
+    )
+    validation = _validate_pre_send_context_guard(
+        guard,
+        observations,
+    )
+    confirmation = (
+        payload.get("target_confirmation")
+        if isinstance(payload.get("target_confirmation"), dict)
+        else {}
+    )
+    type_evidence = (
+        confirmation.get("conversation_type_evidence")
+        if isinstance(
+            confirmation.get("conversation_type_evidence"), dict
+        )
+        else {}
+    )
+    return bool(
+        isinstance(observations, list)
+        and not observations
+        and validation.get("ok") is True
+        and int(guard.get("message_count") or 0) == 0
+        and guard.get("tail_complete") is True
+        and payload.get("tail_complete") is True
+        and str(payload.get("authoritative_frame_source") or "").strip()
+        in {"initial_read", "final_read"}
+        and payload.get("ui_frame_invalidated") is not True
+        and not bool(payload.get("history_gap"))
+        and not list(payload.get("flow_gate_errors") or [])
+        and not list(payload.get("observation_validation_errors") or [])
+        and str(confirmation.get("conversation_type") or "")
+        == "private"
+        and type_evidence.get("short_code_confirmed") is True
+        and str(target.remark_code or "").strip()
+    )
+
+
+def _bind_worker_continuity_contract_to_send_guard(
+    guard: dict[str, Any],
+    observations: list[dict[str, Any]],
+    *,
+    checkpoint: dict[str, Any],
+    checkpoint_comparison: dict[str, Any],
+    empty_welcome_baseline: bool,
+) -> dict[str, Any]:
+    """Attach evidence for the sole Worker comparator used by S0/S1/S2.
+
+    Sidecar remains responsible for obtaining each physical frame. It is not
+    allowed to invent a second cross-frame rule, so this guard carries only
+    the frozen Worker boundary evidence needed to call the same comparator
+    again for the new frame.
+    """
+
+    bound = dict(guard)
+    tokens_by_current_index = boundary_tokens_for_observations(
+        observations,
+        committed_only=True,
+    )
+    frozen_tail = [
+        item
+        for item in (checkpoint.get("committed_tail") or [])
+        if isinstance(item, dict)
+    ]
+    for pair in checkpoint_comparison.get("matched_pairs") or []:
+        if not isinstance(pair, dict):
+            continue
+        old_index = pair.get("pre_sequence_index")
+        current_index = pair.get("post_sequence_index")
+        if (
+            isinstance(old_index, bool)
+            or not isinstance(old_index, int)
+            or isinstance(current_index, bool)
+            or not isinstance(current_index, int)
+            or old_index < 0
+            or old_index >= len(frozen_tail)
+            or current_index < 0
+            or current_index >= len(observations)
+        ):
+            continue
+        tokens_by_current_index.setdefault(current_index, set()).update(
+            str(token or "").strip()
+            for token in (
+                frozen_tail[old_index].get("strong_boundary_tokens") or []
+            )
+            if str(token or "").strip()
+        )
+    bound["worker_continuity_contract"] = {
+        "schema_version": 1,
+        "comparator": "compare_business_viewport_continuity",
+        "old_boundary_tokens": {
+            str(index): sorted(tokens)
+            for index, tokens in sorted(tokens_by_current_index.items())
+            if tokens
+        },
+        "old_top_boundary_complete": bool(empty_welcome_baseline),
+    }
+    return bound
+
+
+def _pre_send_suffix_only_payload(
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Separate new ingest facts from the complete authoritative frame.
+
+    ``observations`` is narrowed to the suffix because only new facts may be
+    mapped into ``messages``.  The immutable complete frame is carried beside
+    it so the transport evidence, alignment proof, backend checkpoint and
+    later pre-send comparison all describe the same screenshot.
+    """
+
+    prefix_count = max(
+        0,
+        int(payload.get("pre_send_fact_checkpoint_prefix_count") or 0),
+    )
+    if prefix_count <= 0:
+        return dict(payload)
+    business_kinds = {
+        "text_bubble",
+        "voice_bubble",
+        "voice_transcript",
+        "image_bubble",
+        "system_message",
+    }
+    seen_business = 0
+    suffix: list[Any] = []
+    for raw in payload.get("observations") or []:
+        if not isinstance(raw, dict):
+            suffix.append(raw)
+            continue
+        if str(raw.get("row_kind") or "").strip().lower() in business_kinds:
+            seen_business += 1
+            if seen_business <= prefix_count:
+                continue
+        suffix.append(raw)
+    result = dict(payload)
+    result["authoritative_evidence_observations"] = [
+        dict(item) if isinstance(item, dict) else item
+        for item in (payload.get("observations") or [])
+    ]
+    result["observations"] = suffix
+    result["pre_send_historical_prefix_excluded_from_ingest"] = prefix_count
+    return result
+
+
+def pre_send_new_suffix_validation(
+    observations: list[Any] | None,
+    alignment_evidence: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate only newly exposed rows after one complete reidentification."""
+
+    evidence = (
+        alignment_evidence
+        if isinstance(alignment_evidence, dict)
+        else {}
+    )
+    new_ids = {
+        str(value).strip()
+        for value in (evidence.get("new_suffix_observation_ids") or [])
+        if str(value).strip()
+    }
+    for screen_order, observation in enumerate(observations or [], start=1):
+        if not isinstance(observation, dict):
+            continue
+        observation_id = str(
+            observation.get("observation_id") or ""
+        ).strip()
+        if observation_id not in new_ids:
+            continue
+        row_kind = str(
+            observation.get("row_kind") or ""
+        ).strip().lower()
+        if not observation_role_is_trusted(observation):
+            return {
+                "ok": False,
+                "error_code": "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED",
+                "source_message_type": str(
+                    observation.get("message_type") or "unknown"
+                ),
+                "min_screen_order": screen_order,
+                "max_screen_order": screen_order,
+                "candidate_count": 1,
+                "observation_id": observation_id,
+            }
+        content = str(
+            observation.get("content_clean") or ""
+        ).strip()
+        if row_kind == "text_bubble" and not content:
+            return {
+                "ok": False,
+                "error_code": "C2_PRE_SEND_TEXT_CONTENT_UNREADABLE",
+                "source_message_type": "text",
+                "min_screen_order": screen_order,
+                "max_screen_order": screen_order,
+                "candidate_count": 1,
+                "observation_id": observation_id,
+            }
+        if row_kind == "system_message":
+            classification = str(
+                observation.get("system_classification") or ""
+            ).strip().lower()
+            if not content or classification == "unreadable":
+                return {
+                    "ok": False,
+                    "error_code": "C2_PRE_SEND_SYSTEM_CONTENT_UNREADABLE",
+                    "source_message_type": "system",
+                    "min_screen_order": screen_order,
+                    "max_screen_order": screen_order,
+                    "candidate_count": 1,
+                    "observation_id": observation_id,
+                }
+            if classification not in {"ordinary", "hard_stop"}:
+                return {
+                    "ok": False,
+                    "error_code": (
+                        "C2_PRE_SEND_SYSTEM_CLASSIFICATION_UNRESOLVED"
+                    ),
+                    "source_message_type": "system",
+                    "min_screen_order": screen_order,
+                    "max_screen_order": screen_order,
+                    "candidate_count": 1,
+                    "observation_id": observation_id,
+                }
+    return {
+        "ok": True,
+        "new_suffix_count": len(new_ids),
+    }
+
+
+def pre_send_incremental_validation(
+    sidecar_payload: dict[str, Any],
+    incremental_plan: dict[str, Any],
+) -> dict[str, Any]:
+    validation = pre_send_new_suffix_validation(
+        list(sidecar_payload.get("observations") or []),
+        (
+            sidecar_payload.get("sequence_alignment_evidence")
+            if isinstance(
+                sidecar_payload.get("sequence_alignment_evidence"), dict
+            )
+            else {}
+        ),
+    )
+    if validation.get("ok") is not True:
+        return validation
+    identity_errors = [
+        dict(item)
+        for item in (incremental_plan.get("identity_errors") or [])
+        if isinstance(item, dict)
+    ]
+    if not identity_errors:
+        return validation
+    role_failed = any(
+        str(item.get("error_code") or "")
+        == "MESSAGE_IDENTITY_UNCONFIRMED"
+        for item in identity_errors
+    )
+    orders = sorted(
+        int(item.get("screen_order") or 0)
+        for item in identity_errors
+        if int(item.get("screen_order") or 0) > 0
+    )
+    return {
+        "ok": False,
+        "error_code": (
+            "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED"
+            if role_failed
+            else "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+        ),
+        "source_message_type": "unknown",
+        "candidate_count": len(identity_errors),
+        "min_screen_order": orders[0] if orders else 0,
+        "max_screen_order": orders[-1] if orders else 0,
+        "identity_errors": identity_errors,
+    }
+
 
 def _ui_lock_cancel_reason(lease: UiLockLease | None) -> bool | str:
     if lease is None or not lease.cancel_requested():
@@ -232,6 +675,26 @@ def _freeze_phase_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     return copy.deepcopy(metadata)
 
 
+def _first_persistable_evidence_path(value: Any) -> str:
+    """Find one durable screenshot/review path in nested failure evidence."""
+
+    if isinstance(value, dict):
+        for key in ("evidence_path", "review_path", "screenshot_path"):
+            candidate = str(value.get(key) or "").strip()
+            if candidate:
+                return candidate
+        for nested in value.values():
+            candidate = _first_persistable_evidence_path(nested)
+            if candidate:
+                return candidate
+    elif isinstance(value, list):
+        for nested in value:
+            candidate = _first_persistable_evidence_path(nested)
+            if candidate:
+                return candidate
+    return ""
+
+
 def _reuse_initial_snapshot_with_locate_evidence(
     snapshot: dict[str, Any],
     locate_payload: dict[str, Any],
@@ -248,7 +711,7 @@ def _reuse_initial_snapshot_with_locate_evidence(
 def voice_action_journal_anchor_keys(
     observation: dict[str, Any],
 ) -> list[str]:
-    """Carry every OmniAuto-provided stable alias into the pre-click journal."""
+    """Carry Sidecar's action-local aliases into the pre-click journal."""
 
     source = (
         observation.get("source_message")
@@ -260,8 +723,19 @@ def voice_action_journal_anchor_keys(
         if isinstance(source.get("voice_anchor"), dict)
         else {}
     )
+    observation_aliases = (
+        observation.get("anchor_aliases")
+        if isinstance(observation.get("anchor_aliases"), list)
+        else []
+    )
+    source_aliases = (
+        source.get("anchor_aliases")
+        if isinstance(source.get("anchor_aliases"), list)
+        else []
+    )
     values = [
         *(observation.get("_voice_action_anchor_keys") or []),
+        *observation_aliases,
         observation.get("parent_voice_anchor_key"),
         observation.get("voice_anchor_key"),
         observation.get("voice_anchor_stable_key"),
@@ -270,6 +744,7 @@ def voice_action_journal_anchor_keys(
         source.get("voice_anchor_key"),
         source.get("voice_anchor_stable_key"),
         source.get("voice_anchor_structural_key"),
+        *source_aliases,
         anchor.get("anchor_key"),
         anchor.get("anchor_stable_key"),
         anchor.get("anchor_structural_key"),
@@ -283,191 +758,1215 @@ def voice_action_journal_anchor_keys(
     )
 
 
-def _same_frame_voice_rect_matches(
-    left: dict[str, Any],
-    right: dict[str, Any],
-) -> bool:
-    """Use geometry only to prove aliases in one captured frame."""
+def _validated_image_frame_action_binding(
+    payload: dict[str, Any],
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate one Sidecar image operation ticket without inferring identity."""
 
-    left_rect = message_rect({"bubble_rect": left.get("bubble_rect")})
-    right_rect = message_rect({"bubble_rect": right.get("bubble_rect")})
-    if not left_rect or not right_rect:
-        return False
-    if str(left.get("sender_role") or "").strip().lower() != str(
-        right.get("sender_role") or ""
-    ).strip().lower():
-        return False
-    return all(
-        abs(float(left_rect[key]) - float(right_rect[key])) <= 3.0
-        for key in ("left", "top", "right", "bottom")
+    observation_id = str(
+        observation.get("observation_id") or ""
+    ).strip()
+    bindings = (
+        payload.get("image_frame_action_bindings")
+        if isinstance(payload.get("image_frame_action_bindings"), dict)
+        else {}
+    )
+    binding = (
+        dict(bindings.get(observation_id) or {})
+        if observation_id
+        and isinstance(bindings.get(observation_id), dict)
+        else {}
+    )
+    required_text = (
+        "selected_action_token",
+        "pre_frame_id",
+        "selected_pre_observation_id",
+    )
+    if (
+        int(binding.get("schema_version") or 0) != 1
+        or binding.get("status") != "prepared"
+        or any(not str(binding.get(key) or "").strip() for key in required_text)
+        or str(binding.get("selected_pre_observation_id") or "").strip()
+        != observation_id
+        or str(binding.get("message_type") or "").strip().lower()
+        != "image"
+        or str(binding.get("sender_role") or "").strip().lower()
+        != str(observation.get("sender_role") or "").strip().lower()
+        or binding.get("physical_identity_inherited_from_prepare") is not False
+        or not isinstance(binding.get("selected_business_screen_order"), int)
+        or int(binding.get("selected_business_screen_order")) < 0
+        or str(binding.get("selection_policy") or "").strip()
+        != "worker_approved_current_business_occurrence"
+    ):
+        return {}
+    return binding
+
+
+def _canonical_business_projection_digest(
+    sequence: list[dict[str, Any]],
+) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            sequence,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _business_projection_for_payload(
+    payload: dict[str, Any],
+    observations: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    guard = (
+        payload.get("send_context_guard")
+        if isinstance(payload.get("send_context_guard"), dict)
+        else payload.get("message_viewport_change_evidence")
+        if isinstance(payload.get("message_viewport_change_evidence"), dict)
+        else {}
+    )
+    selected_observations = (
+        payload.get("observations") if observations is None else observations
+    )
+    return normalized_business_message_sequence(
+        [
+            item
+            for item in (selected_observations or [])
+            if isinstance(item, dict)
+        ],
+        message_viewport_bounds=guard.get("message_viewport_bounds"),
     )
 
 
-def collapse_same_frame_voice_aliases(
-    observations: list[Any],
+def _business_boundary_tokens_for_payload(
+    payload: dict[str, Any],
+    observations: list[Any] | None = None,
+    *,
+    committed_only: bool,
+) -> dict[int, set[str]]:
+    selected_observations = (
+        payload.get("observations") if observations is None else observations
+    )
+    return boundary_tokens_for_observations(
+        [
+            item
+            for item in (selected_observations or [])
+            if isinstance(item, dict)
+        ],
+        committed_only=committed_only,
+    )
+
+
+def _continuity_expansion_search_terms(
+    payload: dict[str, Any],
+) -> tuple[list[str], list[str], int]:
+    """Return the nearest uniquely observable committed boundary.
+
+    These terms only tell Sidecar where to stop its one read-only upward
+    search.  They never decide continuity or create message identity; the
+    returned expanded observations still have to pass the sole Worker
+    comparator.
+    """
+
+    ordered = ordered_message_viewport_observations(
+        [
+            item
+            for item in (payload.get("observations") or [])
+            if isinstance(item, dict)
+        ]
+    )
+    tokens_by_index = boundary_tokens_for_observations(
+        ordered,
+        committed_only=True,
+    )
+    token_counts: dict[str, int] = {}
+    for tokens in tokens_by_index.values():
+        for token in tokens:
+            token_counts[token] = token_counts.get(token, 0) + 1
+    for index in range(len(ordered) - 1, -1, -1):
+        unique_tokens = {
+            token
+            for token in tokens_by_index.get(index, set())
+            if token_counts.get(token) == 1
+        }
+        if not unique_tokens:
+            continue
+        observation = ordered[index]
+        source = (
+            observation.get("source_message")
+            if isinstance(observation.get("source_message"), dict)
+            else {}
+        )
+        native_id = str(
+            observation.get("native_source_message_id")
+            or source.get("native_source_message_id")
+            or ""
+        ).strip()
+        content = str(
+            observation.get("content_clean")
+            or observation.get("content")
+            or ""
+        ).strip()
+        if native_id or content:
+            return (
+                [native_id] if native_id else [],
+                [content] if content else [],
+                max(1, len(ordered)),
+            )
+    return [], [], max(1, len(ordered))
+
+
+def _apply_worker_identity_from_continuity(
+    old_observations: list[Any],
+    new_observations: list[Any],
+    continuity: dict[str, Any],
+    *,
+    current_flow_read_run_id: str = "",
 ) -> list[Any]:
-    """Collapse OCR/visual aliases before allocating a business identity."""
+    """Carry only Worker-owned durable annotations over verified mappings.
+
+    This function does not compare rows.  It consumes the sole comparator's
+    already-verified matched pairs and deliberately leaves all current-frame
+    geometry and observation ids untouched.
+    """
+
+    old_ordered = ordered_message_viewport_observations(
+        [item for item in old_observations if isinstance(item, dict)]
+    )
+    new_ordered = ordered_message_viewport_observations(
+        [item for item in new_observations if isinstance(item, dict)]
+    )
+    matched_indexes = [
+        (int(pair["old_index"]), int(pair["new_index"]))
+        for pair in (continuity.get("matched_pairs") or [])
+        if isinstance(pair, dict)
+        and isinstance(pair.get("old_index"), int)
+        and not isinstance(pair.get("old_index"), bool)
+        and isinstance(pair.get("new_index"), int)
+        and not isinstance(pair.get("new_index"), bool)
+    ]
+    old_boundary_tokens = boundary_tokens_for_observations(
+        old_ordered,
+        committed_only=True,
+    )
+    for index, observation in enumerate(old_ordered):
+        persisted_tokens = observation.get(
+            "_worker_strong_boundary_tokens"
+        )
+        if isinstance(persisted_tokens, list):
+            normalized_tokens = {
+                str(token).strip()
+                for token in persisted_tokens
+                if isinstance(token, str) and token.strip()
+            }
+            if normalized_tokens:
+                old_boundary_tokens[index] = normalized_tokens
+    new_boundary_tokens = boundary_tokens_for_observations(
+        new_ordered,
+        committed_only=False,
+    )
+
+    def native_id(observation: dict[str, Any]) -> str:
+        source = (
+            observation.get("source_message")
+            if isinstance(observation.get("source_message"), dict)
+            else {}
+        )
+        return str(
+            observation.get("native_source_message_id")
+            or source.get("native_source_message_id")
+            or ""
+        ).strip()
+
+    def has_two_sided_strong_context(
+        old_index: int,
+        new_index: int,
+    ) -> bool:
+        before = False
+        after = False
+        for mapped_old, mapped_new in matched_indexes:
+            if not old_boundary_tokens.get(mapped_old, set()).intersection(
+                new_boundary_tokens.get(mapped_new, set())
+            ):
+                continue
+            if mapped_old < old_index and mapped_new < new_index:
+                before = True
+            elif mapped_old > old_index and mapped_new > new_index:
+                after = True
+        return before and after
+
+    def has_confirmed_ai_receipt_after(
+        old_index: int,
+        new_index: int,
+    ) -> bool:
+        """Prove the media row lies before a formally sent AI boundary.
+
+        This permits a historical media row to remain visible without
+        inheriting its durable id.  It does not identify that media row: the
+        later Worker-owned sent receipt only proves the row belongs to the
+        already-replied history rather than an unbounded new tail.
+        """
+
+        for mapped_old, mapped_new in matched_indexes:
+            if mapped_old <= old_index or mapped_new <= new_index:
+                continue
+            receipt = old_ordered[mapped_old].get(
+                "_worker_ai_reply_receipt"
+            )
+            if not isinstance(receipt, dict):
+                continue
+            if not str(receipt.get("reply_action_id") or "").strip():
+                continue
+            if not str(receipt.get("reply_text_hash") or "").strip():
+                continue
+            if old_boundary_tokens.get(mapped_old, set()).intersection(
+                new_boundary_tokens.get(mapped_new, set())
+            ):
+                return True
+        return False
+
+    by_new_id: dict[str, dict[str, Any]] = {}
+    for pair in continuity.get("matched_pairs") or []:
+        if not isinstance(pair, dict):
+            continue
+        old_index = pair.get("old_index")
+        new_index = pair.get("new_index")
+        if (
+            isinstance(old_index, bool)
+            or not isinstance(old_index, int)
+            or isinstance(new_index, bool)
+            or not isinstance(new_index, int)
+            or old_index < 0
+            or new_index < 0
+            or old_index >= len(old_ordered)
+            or new_index >= len(new_ordered)
+        ):
+            raise ValueError("C2_CONTINUITY_MAPPING_INVALID")
+        old = old_ordered[old_index]
+        new = dict(new_ordered[new_index])
+        if old.get("_worker_current_flow_media_candidate") is True:
+            # This is transient action eligibility for one locked read flow,
+            # not durable identity. It may cross a frame only through the
+            # sole Worker continuity decision represented by this pair.
+            new["_worker_current_flow_media_candidate"] = True
+        stable_id = str(old.get("_worker_stable_id") or "").strip()
+        committed = (
+            old.get("_worker_committed_message")
+            if isinstance(old.get("_worker_committed_message"), dict)
+            else None
+        )
+        if stable_id and committed:
+            new["_worker_stable_id"] = stable_id
+            new["_worker_identity_scope"] = "committed"
+            old_observation_id = str(
+                old.get("observation_id")
+                or committed.get("observation_id")
+                or ""
+            ).strip()
+            new_observation_id = str(
+                new.get("observation_id") or ""
+            ).strip()
+            message_type = str(new.get("message_type") or "").strip()
+            prior_commit_basis = str(
+                committed.get("commit_basis") or ""
+            ).strip()
+            if message_type in {"voice", "image"}:
+                old_native_id = native_id(old)
+                new_native_id = native_id(new)
+                if old_native_id and old_native_id == new_native_id:
+                    historical_match_basis = "native_source_message_id"
+                elif has_two_sided_strong_context(old_index, new_index):
+                    historical_match_basis = (
+                        "two_sided_historical_context"
+                    )
+                elif message_type == "image":
+                    image_summary = (
+                        old.get("_worker_image_action_summary")
+                        if isinstance(
+                            old.get("_worker_image_action_summary"), dict
+                        )
+                        else {}
+                    )
+                    image_flow_action_slot = (
+                        image_summary.get("image_flow_action_slot")
+                        if isinstance(
+                            image_summary.get("image_flow_action_slot"),
+                            dict,
+                        )
+                        else {}
+                    )
+                    same_flow_receipt = bool(
+                        current_flow_read_run_id
+                        and str(
+                            image_flow_action_slot.get("read_run_id") or ""
+                        ).strip()
+                        == str(current_flow_read_run_id).strip()
+                        and str(
+                            image_summary.get(
+                                "image_flow_action_slot_status"
+                            )
+                            or ""
+                        ).strip()
+                        == "processed"
+                    )
+                    if not same_flow_receipt:
+                        if (
+                            not current_flow_read_run_id
+                            and has_confirmed_ai_receipt_after(
+                                old_index,
+                                new_index,
+                            )
+                        ):
+                            # The business viewport may be continuous even
+                            # when a historical image lacks enough proof to
+                            # transfer its durable identity.  Keep the current
+                            # frame observation uncommitted; do not turn an
+                            # identity non-transfer into a second continuity
+                            # decision or manufacture a replacement id.
+                            for key in (
+                                "_worker_stable_id",
+                                "_worker_identity_scope",
+                                "_worker_committed_message",
+                                "_worker_image_action_summary",
+                            ):
+                                new.pop(key, None)
+                            if (
+                                not new_observation_id
+                                or new_observation_id in by_new_id
+                            ):
+                                raise ValueError(
+                                    "C2_CONTINUITY_MAPPING_INVALID"
+                                )
+                            by_new_id[new_observation_id] = new
+                            continue
+                        raise ValueError("C2_CONTINUITY_MAPPING_INVALID")
+                    historical_match_basis = "prior_confirmed_action"
+                elif message_type == "voice":
+                    voice_summary = (
+                        old.get("_worker_voice_action_summary")
+                        if isinstance(
+                            old.get("_worker_voice_action_summary"), dict
+                        )
+                        else {}
+                    )
+                    confirmed_mapping = (
+                        voice_summary.get("confirmed_action_mapping")
+                        if isinstance(
+                            voice_summary.get("confirmed_action_mapping"),
+                            dict,
+                        )
+                        else {}
+                    )
+                    same_flow_receipt = bool(
+                        current_flow_read_run_id
+                        and str(
+                            voice_summary.get("origin_read_run_id") or ""
+                        ).strip()
+                        == str(current_flow_read_run_id).strip()
+                        and confirmed_mapping.get("binding_confirmed") is True
+                        and str(
+                            confirmed_mapping.get("canonical_action_id")
+                            or ""
+                        ).strip()
+                        and str(
+                            confirmed_mapping.get(
+                                "reserved_worker_stable_id"
+                            )
+                            or ""
+                        ).strip()
+                        == stable_id
+                    )
+                    if not same_flow_receipt:
+                        if (
+                            not current_flow_read_run_id
+                            and has_confirmed_ai_receipt_after(
+                                old_index,
+                                new_index,
+                            )
+                        ):
+                            # As with historical images, absence of a formal
+                            # voice identity transfer does not erase a proven
+                            # business viewport relation.  It only means this
+                            # row must remain an uncommitted frame observation.
+                            for key in (
+                                "_worker_stable_id",
+                                "_worker_identity_scope",
+                                "_worker_committed_message",
+                                "_worker_voice_action_summary",
+                            ):
+                                new.pop(key, None)
+                            if (
+                                not new_observation_id
+                                or new_observation_id in by_new_id
+                            ):
+                                raise ValueError(
+                                    "C2_CONTINUITY_MAPPING_INVALID"
+                                )
+                            by_new_id[new_observation_id] = new
+                            continue
+                        raise ValueError("C2_CONTINUITY_MAPPING_INVALID")
+                    historical_match_basis = "prior_confirmed_action"
+                else:
+                    raise ValueError("C2_CONTINUITY_MAPPING_INVALID")
+            else:
+                historical_match_basis = (
+                    "worker_business_viewport_continuity"
+                )
+            new["_worker_committed_message"] = committed_identity_record(
+                worker_stable_id=stable_id,
+                commit_basis=(
+                    MessageCommitBasis.HISTORICAL_CHECKPOINT_ALIGNMENT
+                ),
+                observation_id=new_observation_id,
+                sender_role=str(new.get("sender_role") or ""),
+                message_type=message_type,
+                proof={
+                    "alignment_status": "unique",
+                    "pre_observation_id": old_observation_id,
+                    "post_observation_id": new_observation_id,
+                    "worker_stable_id": stable_id,
+                    "match_basis": historical_match_basis,
+                    "prior_commit_basis": prior_commit_basis,
+                    "continuity_relation": str(
+                        continuity.get("relation") or ""
+                    ),
+                    "continuity_reason": str(
+                        continuity.get("reason") or ""
+                    ),
+                },
+            )
+            for key in (
+                "_worker_voice_action_summary",
+                "_worker_image_action_summary",
+                "_worker_ai_reply_receipt",
+            ):
+                if isinstance(old.get(key), dict):
+                    new[key] = copy.deepcopy(old[key])
+            old_source = (
+                old.get("source_message")
+                if isinstance(old.get("source_message"), dict)
+                else {}
+            )
+            source_key = str(
+                old_source.get("source_message_key") or ""
+            ).strip()
+            if source_key:
+                new_source = (
+                    dict(new.get("source_message"))
+                    if isinstance(new.get("source_message"), dict)
+                    else {}
+                )
+                new_source["source_message_key"] = source_key
+                new["source_message"] = new_source
+        observation_id = str(new.get("observation_id") or "").strip()
+        if not observation_id or observation_id in by_new_id:
+            raise ValueError("C2_CONTINUITY_MAPPING_INVALID")
+        by_new_id[observation_id] = new
 
     result: list[Any] = []
-    voice_indexes: list[int] = []
-    for raw in observations:
+    for raw in new_observations:
         if not isinstance(raw, dict):
             result.append(raw)
             continue
-        observation = dict(raw)
-        if not (
-            str(observation.get("row_kind") or "").strip().lower()
-            == "voice_bubble"
-            and str(observation.get("voice_state") or "").strip().lower()
-            == "untranscribed"
-        ):
-            result.append(observation)
-            continue
-        aliases = set(voice_action_journal_anchor_keys(observation))
-        matching_index = next(
-            (
-                index
-                for index in voice_indexes
-                if aliases
-                & set(
-                    result[index].get("_voice_action_anchor_keys")
-                    or voice_action_journal_anchor_keys(result[index])
-                )
-                or _same_frame_voice_rect_matches(
-                    result[index], observation
-                )
-            ),
-            None,
-        )
-        if matching_index is None:
-            observation["_voice_action_anchor_keys"] = sorted(aliases)
-            result.append(observation)
-            voice_indexes.append(len(result) - 1)
-            continue
-        existing = dict(result[matching_index])
-        existing["_voice_action_anchor_keys"] = sorted(
-            {
-                *voice_action_journal_anchor_keys(existing),
-                *aliases,
-            }
-        )
-        result[matching_index] = existing
+        observation_id = str(raw.get("observation_id") or "").strip()
+        result.append(by_new_id.get(observation_id, dict(raw)))
     return result
 
 
-def align_post_action_observations(
-    pre_observations: list[Any],
-    post_observations: list[Any],
-    *,
-    confirmed_action_mapping: dict[str, Any] | None = None,
-) -> tuple[list[Any], dict[str, Any]]:
-    """Use the unified sequence aligner after a frame-changing UI action."""
+def _payload_frame_id(payload: dict[str, Any]) -> str:
+    """Return one immutable frame token already emitted by production code."""
 
-    committed_ids: dict[str, str] = {}
-    provisional_ids: dict[str, str] = {}
-    for item in pre_observations:
-        if not isinstance(item, dict):
-            continue
-        observation_id = str(item.get("observation_id") or "").strip()
-        stable_id = str(item.get("_worker_stable_id") or "").strip()
-        row_kind = str(item.get("row_kind") or "").strip().lower()
-        item_state = str(item.get("item_state") or "").strip().lower()
-        voice_action_summary = (
-            item.get("_worker_voice_action_summary")
-            if isinstance(item.get("_worker_voice_action_summary"), dict)
-            else {}
-        )
-        prior_action_confirmed = bool(
-            isinstance(
-                voice_action_summary.get("confirmed_action_mapping"), dict
-            )
-            and voice_action_summary["confirmed_action_mapping"].get(
-                "binding_confirmed"
-            )
-            is True
-        )
-        if not observation_id or not stable_id:
-            continue
-        # A newly numbered but still-unprocessed media row is only a
-        # frame-local candidate across a UI action.  Treating that provisional
-        # number as committed would let a replacement media row inherit it.
-        # Text/system rows and terminal media facts are already durable.
-        if row_kind in {"voice_bubble", "image_bubble"} and item_state not in {
-            "completed",
-            "failed",
-        } and not prior_action_confirmed:
-            provisional_ids[observation_id] = stable_id
-            continue
-        committed_ids[observation_id] = stable_id
-    mapping = (
-        dict(confirmed_action_mapping)
-        if isinstance(confirmed_action_mapping, dict)
+    frame_observation = (
+        payload.get("frame_observation")
+        if isinstance(payload.get("frame_observation"), dict)
         else {}
     )
-    pre_sequence = build_pre_action_identity_sequence(
-        pre_observations,
-        committed_ids=committed_ids,
-        provisional_ids=provisional_ids,
-        selected_observation_id=str(
-            mapping.get("pre_observation_id") or ""
-        ),
-        canonical_action_id=str(mapping.get("canonical_action_id") or ""),
-        reserved_worker_stable_id=str(
-            mapping.get("reserved_worker_stable_id") or ""
-        ),
+    viewport = (
+        payload.get("message_viewport_change_evidence")
+        if isinstance(
+            payload.get("message_viewport_change_evidence"), dict
+        )
+        else {}
     )
-    post_sequence = build_post_action_observation_sequence(
-        post_observations,
-        confirmed_action_mapping=mapping,
+    guard = (
+        payload.get("send_context_guard")
+        if isinstance(payload.get("send_context_guard"), dict)
+        else {}
     )
-    pre_digest = hashlib.sha256(
-        json.dumps(pre_sequence, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:20]
-    post_digest = hashlib.sha256(
-        json.dumps(post_sequence, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:20]
-    evidence = align_committed_message_sequence(
-        pre_sequence,
-        post_sequence,
-        mapping,
-        pre_sequence_source="action_frame",
-        pre_frame_id=f"action-pre:{pre_digest}",
-        post_frame_id=f"action-post:{post_digest}",
+    return str(
+        payload.get("frame_id")
+        or payload.get("post_frame_id")
+        or payload.get("pre_frame_id")
+        or frame_observation.get("frame_id")
+        or viewport.get("layout_snapshot_id")
+        or guard.get("layout_snapshot_id")
+        or payload.get("sidecar_run_id")
+        or payload.get("run_id")
+        or ""
+    ).strip()
+
+
+def _continuity_alignment_evidence_for_suffix(
+    pre_observations: list[Any],
+    post_observations: list[Any],
+    continuity: dict[str, Any],
+    *,
+    pre_sequence_source: str,
+    pre_frame_id: str,
+    post_frame_id: str,
+    selected_action_mapping: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Serialize one Worker continuity result into the formal HTTP shape.
+
+    ``compare_business_viewport_continuity`` owns the mapping decision.  This
+    function does not compare a second time; it binds every accepted index
+    pair to the exact pre/post observations and Worker-owned identity already
+    present after that decision.  The returned value is deep-validated before
+    it can enter an Outbox.
+    """
+
+    pre_ordered = ordered_message_viewport_observations(
+        [item for item in pre_observations if isinstance(item, dict)]
     )
-    aligned = apply_inherited_worker_ids(post_observations, evidence)
-    action_summaries_by_stable_id: dict[str, dict[str, dict[str, Any]]] = {}
-    for item in pre_observations:
-        if not isinstance(item, dict):
-            continue
-        stable_id = str(item.get("_worker_stable_id") or "").strip()
-        if not stable_id:
-            continue
-        for key in (
-            "_worker_voice_action_summary",
-            "_worker_image_action_summary",
+    post_ordered = ordered_message_viewport_observations(
+        [item for item in post_observations if isinstance(item, dict)]
+    )
+    selected = (
+        dict(selected_action_mapping)
+        if isinstance(selected_action_mapping, dict)
+        else {}
+    )
+    pairs: list[dict[str, Any]] = []
+    for raw_pair in continuity.get("matched_pairs") or []:
+        if not isinstance(raw_pair, dict):
+            raise ValueError("C2_SEQUENCE_ALIGNMENT_PAIR_INVALID")
+        old_index = raw_pair.get("old_index")
+        new_index = raw_pair.get("new_index")
+        if (
+            isinstance(old_index, bool)
+            or not isinstance(old_index, int)
+            or isinstance(new_index, bool)
+            or not isinstance(new_index, int)
+            or old_index < 0
+            or new_index < 0
+            or old_index >= len(pre_ordered)
+            or new_index >= len(post_ordered)
         ):
-            summary = item.get(key)
-            if isinstance(summary, dict) and summary:
-                action_summaries_by_stable_id.setdefault(
-                    stable_id,
-                    {},
-                )[key] = dict(summary)
-    if action_summaries_by_stable_id:
-        carried: list[Any] = []
-        for raw in aligned:
-            if not isinstance(raw, dict):
-                carried.append(raw)
-                continue
-            observation = dict(raw)
-            stable_id = str(
-                observation.get("_worker_stable_id") or ""
+            raise ValueError("C2_SEQUENCE_ALIGNMENT_PAIR_INVALID")
+        old = pre_ordered[old_index]
+        new = post_ordered[new_index]
+        pre_observation_id = str(
+            old.get("observation_id") or ""
+        ).strip()
+        post_observation_id = str(
+            new.get("observation_id") or ""
+        ).strip()
+        stable_id = str(
+            new.get("_worker_stable_id")
+            or old.get("_worker_stable_id")
+            or ""
+        ).strip()
+        selected_pair = bool(
+            selected
+            and str(selected.get("pre_observation_id") or "").strip()
+            == pre_observation_id
+            and str(selected.get("post_observation_id") or "").strip()
+            == post_observation_id
+            and str(
+                selected.get("reserved_worker_stable_id") or ""
             ).strip()
-            summaries = action_summaries_by_stable_id.get(stable_id) or {}
-            for key, summary in summaries.items():
-                observation[key] = dict(summary)
-            carried.append(observation)
-        aligned = carried
-    return aligned, evidence
+            == stable_id
+            and selected.get("binding_confirmed") is True
+        )
+        committed = next(
+            (
+                item.get("_worker_committed_message")
+                for item in (new, old)
+                if isinstance(item.get("_worker_committed_message"), dict)
+            ),
+            {},
+        )
+        if selected_pair:
+            identity_state = "selected_action"
+            match_basis = "confirmed_action"
+        elif stable_id and committed:
+            identity_state = "committed"
+            proof = (
+                committed.get("proof")
+                if isinstance(committed.get("proof"), dict)
+                else {}
+            )
+            message_type = str(new.get("message_type") or "").strip()
+            match_basis = str(proof.get("match_basis") or "").strip()
+            if not match_basis:
+                match_basis = (
+                    "prior_confirmed_action"
+                    if message_type in {"voice", "image"}
+                    else "worker_business_viewport_continuity"
+                )
+        else:
+            identity_state = "frame_local_unselected"
+            stable_id = ""
+            match_basis = "worker_business_viewport_continuity"
+        pair = {
+            "identity_state": identity_state,
+            "pre_observation_id": pre_observation_id,
+            "post_observation_id": post_observation_id,
+            "pre_index": old_index,
+            "post_index": new_index,
+            "match_basis": match_basis,
+        }
+        if stable_id:
+            pair["worker_stable_id"] = stable_id
+        pairs.append(pair)
+
+    suffix_ids = [
+        str(post_ordered[index].get("observation_id") or "").strip()
+        for index in continuity.get("new_suffix_indexes") or []
+        if isinstance(index, int)
+        and not isinstance(index, bool)
+        and 0 <= index < len(post_ordered)
+        and str(post_ordered[index].get("observation_id") or "").strip()
+    ]
+    return validate_sequence_alignment_evidence({
+        "pre_sequence_source": str(pre_sequence_source or "").strip(),
+        "pre_frame_id": str(pre_frame_id or "").strip(),
+        "post_frame_id": str(post_frame_id or "").strip(),
+        "alignment_status": "unique",
+        "candidate_alignment_count": 1,
+        "old_tail_fully_consumed": True,
+        "new_suffix_observation_ids": suffix_ids,
+        "matched_pairs": pairs,
+        "continuity_relation": str(continuity.get("relation") or ""),
+    })
+
+
+def _empty_checkpoint_alignment_evidence(
+    observations: list[Any],
+    *,
+    pre_frame_id: str,
+    post_frame_id: str,
+) -> dict[str, Any]:
+    ordered = ordered_message_viewport_observations(
+        [item for item in observations if isinstance(item, dict)]
+    )
+    return validate_sequence_alignment_evidence(
+        {
+            "pre_sequence_source": "empty_checkpoint",
+            "pre_frame_id": str(pre_frame_id or "").strip(),
+            "post_frame_id": str(post_frame_id or "").strip(),
+            "alignment_status": "not_required",
+            "candidate_alignment_count": 0,
+            "matched_pairs": [],
+            "old_tail_fully_consumed": True,
+            "new_suffix_observation_ids": [
+                str(item.get("observation_id") or "").strip()
+                for item in ordered
+                if str(item.get("observation_id") or "").strip()
+            ],
+        }
+    )
+
+
+def _checkpoint_alignment_evidence(
+    checkpoint: dict[str, Any],
+    observations: list[Any],
+    comparison: dict[str, Any],
+) -> dict[str, Any]:
+    """Serialize an accepted checkpoint comparison without re-deciding it."""
+
+    frozen = [
+        dict(item)
+        for item in (checkpoint.get("committed_tail") or [])
+        if isinstance(item, dict)
+    ]
+    current = ordered_message_viewport_observations(
+        [item for item in observations if isinstance(item, dict)]
+    )
+    pairs: list[dict[str, Any]] = []
+    for raw_pair in comparison.get("matched_pairs") or []:
+        if not isinstance(raw_pair, dict):
+            raise ValueError("C2_SEQUENCE_ALIGNMENT_PAIR_INVALID")
+        old_index = raw_pair.get("pre_sequence_index")
+        new_index = raw_pair.get("post_sequence_index")
+        if (
+            isinstance(old_index, bool)
+            or not isinstance(old_index, int)
+            or isinstance(new_index, bool)
+            or not isinstance(new_index, int)
+            or old_index < 0
+            or new_index < 0
+            or old_index >= len(frozen)
+            or new_index >= len(current)
+        ):
+            raise ValueError("C2_SEQUENCE_ALIGNMENT_PAIR_INVALID")
+        frozen_item = frozen[old_index]
+        commit_record = (
+            frozen_item.get("message_identity_commit_record")
+            if isinstance(
+                frozen_item.get("message_identity_commit_record"), dict
+            )
+            else {}
+        )
+        stable_id = str(
+            frozen_item.get("worker_stable_id") or ""
+        ).strip()
+        pre_observation_id = str(
+            commit_record.get("observation_id")
+            or frozen_item.get("pre_observation_id")
+            or (f"checkpoint:{stable_id}" if stable_id else "")
+        ).strip()
+        post_observation_id = str(
+            raw_pair.get("post_observation_id")
+            or current[new_index].get("observation_id")
+            or ""
+        ).strip()
+        pairs.append(
+            {
+                # Fact equivalence proves the historical prefix used by the
+                # reply, not physical identity of a newly rebuilt OCR row.
+                "identity_state": "frame_local_unselected",
+                "pre_observation_id": pre_observation_id,
+                "post_observation_id": post_observation_id,
+                "pre_index": old_index,
+                "post_index": new_index,
+                "match_basis": str(
+                    raw_pair.get("match_basis")
+                    or "worker_business_viewport_continuity"
+                ).strip(),
+            }
+        )
+    return validate_sequence_alignment_evidence(
+        {
+            "pre_sequence_source": "checkpoint",
+            "pre_frame_id": str(
+                comparison.get("before_frame_id") or ""
+            ).strip(),
+            "post_frame_id": str(
+                comparison.get("after_frame_id") or ""
+            ).strip(),
+            "alignment_status": "unique",
+            "candidate_alignment_count": 1,
+            "matched_pairs": pairs,
+            "old_tail_fully_consumed": True,
+            "new_suffix_observation_ids": list(
+                comparison.get("new_suffix_observation_ids") or []
+            ),
+            "comparison_result": comparison.get("comparison_result"),
+        }
+    )
+
+
+def _image_flow_action_slot_continuity(
+    *,
+    pre_payload: dict[str, Any],
+    post_observations: list[Any],
+    image_flow_action_slot: dict[str, Any],
+    expanded_observations: list[Any] | None = None,
+    context_expansion_used: bool = False,
+) -> dict[str, Any]:
+    """Apply the sole Worker-owned post-image continuity decision.
+
+    Geometry orders rows inside each immutable frame, but only the shared
+    five-field business projection crosses the frame boundary.  The temporary
+    slot is action dedupe evidence for one read flow; it is never identity.
+    """
+
+    pre_sequence = _business_projection_for_payload(pre_payload)
+    post_sequence = _business_projection_for_payload(
+        pre_payload,
+        post_observations,
+    )
+    pre_digest = _canonical_business_projection_digest(pre_sequence)
+    post_digest = _canonical_business_projection_digest(post_sequence)
+    expected_digest = str(
+        image_flow_action_slot.get(
+            "pre_action_business_projection_digest"
+        )
+        or ""
+    ).strip().lower()
+    selected_ordinal = image_flow_action_slot.get(
+        "selected_sequence_ordinal"
+    )
+    invariant_ok = bool(
+        re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+        and expected_digest == pre_digest
+        and isinstance(selected_ordinal, int)
+        and 0 <= selected_ordinal < len(pre_sequence)
+        and pre_sequence[selected_ordinal].get("message_type") == "image"
+    )
+    baseline_continuity = (
+        pre_payload.get("business_continuity_evidence")
+        if isinstance(
+            pre_payload.get("business_continuity_evidence"), dict
+        )
+        else {}
+    )
+    confirmed_complete_top = bool(
+        baseline_continuity.get("relation") == "unique_tail_append"
+        and baseline_continuity.get("reason")
+        == "confirmed_empty_baseline_with_new_tail"
+        and int(baseline_continuity.get("old_count") or 0) == 0
+        and int(baseline_continuity.get("new_count") or 0)
+        == len(pre_sequence)
+    )
+    if not invariant_ok:
+        decision = {
+            "relation": "business_sequence_not_continuous",
+            "reason": "slot_contract_invalid",
+            "matched_pairs": [],
+            "new_suffix_indexes": [],
+            "overlap_candidates": [],
+        }
+    else:
+        decision = compare_business_viewport_continuity(
+            pre_sequence,
+            post_sequence,
+            old_boundary_tokens=_business_boundary_tokens_for_payload(
+                pre_payload,
+                committed_only=True,
+            ),
+            new_boundary_tokens=_business_boundary_tokens_for_payload(
+                pre_payload,
+                post_observations,
+                committed_only=False,
+            ),
+            old_top_boundary_complete=confirmed_complete_top,
+            new_top_boundary_complete=confirmed_complete_top,
+            context_expansion_used=bool(context_expansion_used),
+            expanded_context_sequence=(
+                _business_projection_for_payload(
+                    pre_payload,
+                    expanded_observations,
+                )
+                if expanded_observations is not None
+                else None
+            ),
+            expanded_context_boundary_tokens=(
+                _business_boundary_tokens_for_payload(
+                    pre_payload,
+                    expanded_observations,
+                    committed_only=False,
+                )
+                if expanded_observations is not None
+                else None
+            ),
+        )
+    relation = str(decision.get("relation") or "")
+    ok = relation in {
+        "business_sequence_equal",
+        "unique_tail_append",
+        "unique_viewport_slide_with_tail_append",
+    }
+    return {
+        "schema_version": 1,
+        "ok": ok,
+        "relation": relation,
+        "pre_message_count": len(pre_sequence),
+        "post_message_count": len(post_sequence),
+        "pre_action_business_projection_digest": pre_digest,
+        "post_action_business_projection_digest": post_digest,
+        "selected_sequence_ordinal": (
+            selected_ordinal if isinstance(selected_ordinal, int) else -1
+        ),
+        "tail_append_count": (
+            len(decision.get("new_suffix_indexes") or []) if ok else 0
+        ),
+        "reason": str(decision.get("reason") or ""),
+        "matched_pairs": list(decision.get("matched_pairs") or []),
+        "new_suffix_indexes": list(
+            decision.get("new_suffix_indexes") or []
+        ),
+        "overlap_candidates": list(
+            decision.get("overlap_candidates") or []
+        ),
+        "context_expansion_used": bool(context_expansion_used),
+        "expanded_context_decision": (
+            dict(decision.get("expanded_context_decision"))
+            if isinstance(decision.get("expanded_context_decision"), dict)
+            else None
+        ),
+    }
+
+
+def _image_action_frame_to_reread_continuity(
+    *,
+    action_frame_observations: list[Any],
+    post_observations: list[Any],
+    expanded_observations: list[Any] | None = None,
+    context_expansion_used: bool = False,
+) -> dict[str, Any]:
+    """Map the actual clicked image row into the mandatory full reread.
+
+    The action-frame observation is the only possible owner of the copied
+    bytes.  The prepare-frame ordinal remains audit evidence and must never
+    be used by this mapping.
+    """
+
+    action_payload = {
+        "observations": list(action_frame_observations),
+    }
+    decision = compare_business_viewport_continuity(
+        _business_projection_for_payload(action_payload),
+        _business_projection_for_payload(
+            action_payload,
+            post_observations,
+        ),
+        old_boundary_tokens=_business_boundary_tokens_for_payload(
+            action_payload,
+            committed_only=True,
+        ),
+        new_boundary_tokens=_business_boundary_tokens_for_payload(
+            action_payload,
+            post_observations,
+            committed_only=False,
+        ),
+        context_expansion_used=bool(context_expansion_used),
+        expanded_context_sequence=(
+            _business_projection_for_payload(
+                action_payload,
+                expanded_observations,
+            )
+            if expanded_observations is not None
+            else None
+        ),
+        expanded_context_boundary_tokens=(
+            _business_boundary_tokens_for_payload(
+                action_payload,
+                expanded_observations,
+                committed_only=False,
+            )
+            if expanded_observations is not None
+            else None
+        ),
+    )
+    relation = str(decision.get("relation") or "")
+    return {
+        **decision,
+        "ok": relation
+        in {
+            "business_sequence_equal",
+            "unique_tail_append",
+            "unique_viewport_slide_with_tail_append",
+        },
+        "mapping_source": "actual_image_action_frame",
+        "context_expansion_used": bool(context_expansion_used),
+    }
+
+
+def _plan_image_flow_action_slot(
+    *,
+    conversation_id: str,
+    read_run_id: str,
+    payload: dict[str, Any],
+    selected_sequence_ordinal: int,
+) -> tuple[dict[str, Any], str]:
+    """Create or reuse one deterministic action slot inside one read flow."""
+
+    normalized_read_run_id = str(read_run_id or "").strip()
+    sequence = _business_projection_for_payload(payload)
+    if (
+        not normalized_read_run_id
+        or selected_sequence_ordinal < 0
+        or selected_sequence_ordinal >= len(sequence)
+        or sequence[selected_sequence_ordinal].get("message_type") != "image"
+    ):
+        raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
+    digest = _canonical_business_projection_digest(sequence)
+    current_frame_id = str(
+        payload.get("frame_id")
+        or payload.get("sidecar_run_id")
+        or payload.get("run_id")
+        or ""
+    ).strip()
+    max_revision = 0
+    reusable: tuple[dict[str, Any], str] | None = None
+    for _path, journal in list_action_journals(
+        conversation_id=conversation_id,
+        action_kinds=("image",),
+    ):
+        prepare = (
+            journal.get("prepare_evidence")
+            if isinstance(journal.get("prepare_evidence"), dict)
+            else {}
+        )
+        slot = (
+            prepare.get("image_flow_action_slot")
+            if isinstance(prepare.get("image_flow_action_slot"), dict)
+            else {}
+        )
+        if str(slot.get("read_run_id") or "").strip() != normalized_read_run_id:
+            continue
+        revision = slot.get("action_plan_revision")
+        if not isinstance(revision, int) or revision <= 0:
+            raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
+        max_revision = max(max_revision, revision)
+        same_slot = (
+            int(slot.get("selected_sequence_ordinal", -1))
+            == selected_sequence_ordinal
+            and str(
+                slot.get("pre_action_business_projection_digest") or ""
+            ).strip().lower()
+            == digest
+        )
+        if not same_slot:
+            continue
+        items = (
+            journal.get("items")
+            if isinstance(journal.get("items"), dict)
+            else {}
+        )
+        item = next(
+            (
+                value
+                for value in items.values()
+                if isinstance(value, dict)
+            ),
+            {},
+        )
+        terminal = (
+            item.get("terminal_payload")
+            if isinstance(item.get("terminal_payload"), dict)
+            else {}
+        )
+        slot_status = str(
+            terminal.get("image_flow_action_slot_status") or ""
+        ).strip()
+        journal_frame_id = str(
+            (prepare.get("frame_action_binding") or {}).get(
+                "pre_frame_id"
+            )
+            if isinstance(prepare.get("frame_action_binding"), dict)
+            else ""
+        ).strip()
+        phase = str(journal.get("action_phase") or "").strip()
+        should_reuse = bool(
+            slot_status != "processed"
+            and (
+                phase != "cancelled_before_trigger"
+                or (
+                    current_frame_id
+                    and journal_frame_id == current_frame_id
+                )
+            )
+        )
+        if should_reuse:
+            reusable = (
+                dict(slot),
+                str(journal.get("transaction_id") or "").strip(),
+            )
+    if reusable is not None and reusable[1]:
+        return reusable
+    slot = {
+        "read_run_id": normalized_read_run_id,
+        "action_plan_revision": max_revision + 1,
+        "selected_sequence_ordinal": selected_sequence_ordinal,
+        "pre_action_business_projection_digest": digest,
+    }
+    action_key = (
+        "image-action-candidate:"
+        + hashlib.sha256(
+            json.dumps(
+                {
+                    "conversation_id": str(conversation_id or "").strip(),
+                    **slot,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:40]
+    )
+    return slot, action_key
+
+
+def _set_image_flow_action_slot_status(
+    *,
+    journal_path: str | Path,
+    journal_item_id: str,
+    status: str,
+    continuity_evidence: dict[str, Any],
+) -> None:
+    normalized_status = str(status or "").strip()
+    if normalized_status not in {"processed", "technical_failed"}:
+        raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
+    journal = read_action_journal(journal_path)
+    prepare = (
+        journal.get("prepare_evidence")
+        if isinstance(journal.get("prepare_evidence"), dict)
+        else {}
+    )
+    slot = (
+        prepare.get("image_flow_action_slot")
+        if isinstance(prepare.get("image_flow_action_slot"), dict)
+        else {}
+    )
+    required = {
+        "read_run_id",
+        "action_plan_revision",
+        "selected_sequence_ordinal",
+        "pre_action_business_projection_digest",
+    }
+    if set(slot) != required:
+        raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
+    items = journal.get("items") if isinstance(journal.get("items"), dict) else {}
+    item = items.get(journal_item_id) if isinstance(items.get(journal_item_id), dict) else {}
+    terminal_payload = (
+        dict(item.get("terminal_payload"))
+        if isinstance(item.get("terminal_payload"), dict)
+        else {}
+    )
+    terminal_payload.update(
+        {
+            "image_flow_action_slot": dict(slot),
+            "image_flow_action_slot_status": normalized_status,
+            "image_flow_action_slot_continuity": dict(
+                continuity_evidence
+            ),
+        }
+    )
+    if normalized_status == "processed":
+        terminal_payload.update(
+            {
+                "state": "completed",
+                "media_action_terminal": (
+                    MediaActionTerminal.COMMITTED_COMPLETED.value
+                ),
+                "error_code": None,
+            }
+        )
+    if normalized_status == "technical_failed":
+        terminal_payload.update(
+            {
+                "state": "technical_failed",
+                "media_action_terminal": (
+                    MediaActionTerminal.TECHNICAL_FAILED.value
+                ),
+                "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "reason_detail": (
+                    "post_image_business_sequence_not_continuous"
+                ),
+            }
+        )
+    update_action_journal_item(
+        journal_path,
+        journal_item_id=journal_item_id,
+        action_phase=str(item.get("action_phase") or "confirmed"),
+        business_state=(
+            "technical_failed"
+            if normalized_status == "technical_failed"
+            else "completed"
+        ),
+        business_result_confirmed=(normalized_status == "processed"),
+        error_code=(
+            "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+            if normalized_status == "technical_failed"
+            else None
+        ),
+        terminal_payload=terminal_payload,
+    )
 
 
 def confirmed_voice_action_mapping(
@@ -482,9 +1981,15 @@ def confirmed_voice_action_mapping(
     selected_action_token: str,
     selected_anchor_keys: set[str],
 ) -> dict[str, Any]:
-    """Validate the Sidecar decision without reconstructing its binding."""
+    """Validate the sole voice identity proof: the actual action result.
 
-    del selected_anchor_keys
+    Sidecar owns the current-frame click and returns the raw receipt. Worker
+    verifies that one physical action produced one unique transcript, then
+    binds the reserved id. Old coordinates, observation ids and tracking
+    heuristics are audit evidence only and never alternate identity proofs.
+    """
+
+    del pre_observations, selected_anchor_keys
     if (
         str(voice_payload.get("canonical_voice_action_id") or "").strip()
         != canonical_action_id
@@ -492,118 +1997,69 @@ def confirmed_voice_action_mapping(
             voice_payload.get("reserved_worker_stable_id") or ""
         ).strip()
         != reserved_worker_stable_id
+        or str(voice_payload.get("pre_frame_id") or "").strip()
+        != str(expected_pre_frame_id or "").strip()
         or str(
             voice_payload.get("transcript_binding_status") or ""
         ).strip()
-        not in {"confirmed", "failed"}
+        != "confirmed"
+        or str(
+            voice_payload.get("transcript_binding_method") or ""
+        ).strip()
+        != "actual_action_result"
         or int(voice_payload.get("binding_candidate_count") or 0) != 1
     ):
         raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
 
-    method = str(
-        voice_payload.get("transcript_binding_method") or ""
-    ).strip()
-    tracking_frame_ids = [
-        str(value or "").strip()
-        for value in (voice_payload.get("tracking_frame_ids") or [])
-        if str(value or "").strip()
-    ]
-    tracking_edges = list(voice_payload.get("tracking_edges") or [])
-    neighbor_pairs = list(
-        voice_payload.get("matched_neighbor_pairs") or []
+    action_result_receipt = (
+        voice_payload.get("action_result_receipt")
+        if isinstance(voice_payload.get("action_result_receipt"), dict)
+        else {}
     )
-    native_id = str(
-        voice_payload.get("native_source_message_id") or ""
-    ).strip()
-    if method == "native_source_id":
-        evidence_valid = bool(
-            native_id
-            and not tracking_frame_ids
-            and not tracking_edges
-            and not neighbor_pairs
+    receipt_signature = str(
+        action_result_receipt.get("stable_business_content_signature")
+        or ""
+    ).strip().lower()
+    if (
+        int(action_result_receipt.get("schema_version") or 0) != 1
+        or str(
+            action_result_receipt.get("canonical_action_id") or ""
+        ).strip()
+        != canonical_action_id
+        or str(
+            action_result_receipt.get("reserved_worker_stable_id") or ""
+        ).strip()
+        != reserved_worker_stable_id
+        or str(
+            action_result_receipt.get("selected_action_token") or ""
+        ).strip()
+        != str(selected_action_token or "").strip()
+        or str(
+            action_result_receipt.get("pre_observation_id") or ""
+        ).strip()
+        != str(pre_observation_id or "").strip()
+        or not str(
+            action_result_receipt.get("trigger_observation_id") or ""
+        ).strip()
+        or not str(
+            action_result_receipt.get("post_observation_id") or ""
+        ).strip()
+        or action_result_receipt.get(
+            "physical_identity_inherited_from_prepare"
+        ) is not False
+        or int(
+            action_result_receipt.get("physical_action_count") or 0
         )
-    elif method == "continuous_target_tracking":
-        evidence_valid = bool(
-            not native_id
-            and not neighbor_pairs
-            and len(tracking_frame_ids) >= 3
-            and len(set(tracking_frame_ids))
-            == len(tracking_frame_ids)
-            and len(tracking_edges) == len(tracking_frame_ids) - 1
-            and tracking_frame_ids[0]
-            == str(expected_pre_frame_id or "").strip()
+        != 1
+        or int(
+            action_result_receipt.get("result_candidate_count") or 0
         )
-        expected_observation_id = str(pre_observation_id or "").strip()
-        previous_to_frame = ""
-        tracking_role = ""
-        for index, edge in enumerate(tracking_edges):
-            if not isinstance(edge, dict):
-                evidence_valid = False
-                continue
-            from_frame = str(edge.get("from_frame_id") or "").strip()
-            from_observation = str(
-                edge.get("from_observation_id") or ""
-            ).strip()
-            to_frame = str(edge.get("to_frame_id") or "").strip()
-            to_observation = str(
-                edge.get("to_observation_id") or ""
-            ).strip()
-            structural = edge.get("structural_evidence")
-            displacement = edge.get("displacement_evidence")
-            edge_role = str(edge.get("sender_role") or "").lower()
-            if (
-                not from_frame
-                or not from_observation
-                or not to_frame
-                or not to_observation
-                or str(edge.get("message_type") or "").lower() != "voice"
-                or edge_role not in {"customer", "self"}
-                or (tracking_role and edge_role != tracking_role)
-                or int(edge.get("edge_candidate_count") or 0) != 1
-                or not isinstance(structural, dict)
-                or not structural
-                or not isinstance(displacement, dict)
-                or not displacement
-                or from_frame != tracking_frame_ids[index]
-                or to_frame != tracking_frame_ids[index + 1]
-                or (index == 0 and from_observation != expected_observation_id)
-                or (index > 0 and from_frame != previous_to_frame)
-                or (index > 0 and from_observation != expected_observation_id)
-            ):
-                evidence_valid = False
-            tracking_role = tracking_role or edge_role
-            expected_observation_id = to_observation
-            previous_to_frame = to_frame
-    elif method == "neighbor_scroll_alignment":
-        deltas = []
-        evidence_valid = bool(
-            not native_id
-            and not tracking_frame_ids
-            and not tracking_edges
-            and len(neighbor_pairs) >= 2
-        )
-        for pair in neighbor_pairs:
-            if not isinstance(pair, dict):
-                evidence_valid = False
-                continue
-            if (
-                not str(pair.get("pre_observation_id") or "").strip()
-                or not str(
-                    pair.get("post_observation_id") or ""
-                ).strip()
-                or str(pair.get("sender_role") or "").strip().lower()
-                not in {"customer", "self"}
-            ):
-                evidence_valid = False
-            try:
-                deltas.append(float(pair["scroll_delta_y"]))
-            except (KeyError, TypeError, ValueError):
-                evidence_valid = False
-        if deltas and max(deltas) - min(deltas) > 8.0:
-            evidence_valid = False
-    else:
-        evidence_valid = False
-    if not evidence_valid:
+        != 1
+        or action_result_receipt.get("binding_confirmed") is not True
+        or len(receipt_signature) != 64
+        or any(character not in "0123456789abcdef" for character in receipt_signature)
+        or int(action_result_receipt.get("result_screen_order", -1)) < 0
+    ):
         raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
 
     mapping = voice_payload.get("confirmed_action_mapping")
@@ -631,12 +2087,6 @@ def confirmed_voice_action_mapping(
         or mapping.get("binding_confirmed") is not True
         or not post_observation_id
         or observation_ids.count(post_observation_id) != 1
-        or (
-            method == "continuous_target_tracking"
-            and tracking_edges
-            and str(tracking_edges[-1].get("to_observation_id") or "").strip()
-            != post_observation_id
-        )
     ):
         raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
 
@@ -653,155 +2103,56 @@ def confirmed_voice_action_mapping(
         ]
         return matches[0] if len(matches) == 1 else None
 
-    def observation_native_id(observation: dict[str, Any] | None) -> str:
-        if not isinstance(observation, dict):
-            return ""
-        source = (
-            observation.get("source_message")
-            if isinstance(observation.get("source_message"), dict)
-            else {}
+    post_observation = unique_observation(
+        post_observations,
+        post_observation_id,
+    )
+    post_content_signature = (
+        stable_business_content_signature(post_observation)
+        if post_observation
+        else ""
+    )
+    receipt_fields = (
+        "canonical_action_id",
+        "reserved_worker_stable_id",
+        "selected_action_token",
+        "pre_observation_id",
+        "trigger_observation_id",
+        "post_observation_id",
+        "physical_identity_inherited_from_prepare",
+        "physical_action_count",
+        "result_candidate_count",
+        "stable_business_content_signature",
+        "result_screen_order",
+        "binding_confirmed",
+    )
+    if (
+        not post_observation
+        or str(post_observation.get("row_kind") or "").strip().lower()
+        != "voice_transcript"
+        or str(post_observation.get("message_type") or "").strip().lower()
+        != "voice"
+        or str(post_observation.get("voice_state") or "").strip().lower()
+        != "transcribed"
+        or not observation_role_is_trusted(post_observation)
+        or post_content_signature != receipt_signature
+        or int(mapping.get("result_screen_order", -1))
+        != next(
+            (
+                index
+                for index, item in enumerate(post_observations)
+                if isinstance(item, dict)
+                and str(item.get("observation_id") or "").strip()
+                == post_observation_id
+            ),
+            -1,
         )
-        return str(
-            observation.get("native_source_message_id")
-            or source.get("native_source_message_id")
-            or source.get("native_message_id")
-            or ""
-        ).strip()
-
-    if method == "native_source_id":
-        pre_observation = unique_observation(
-            pre_observations,
-            str(pre_observation_id or "").strip(),
+        or any(
+            mapping.get(field) != action_result_receipt.get(field)
+            for field in receipt_fields
         )
-        post_observation = unique_observation(
-            post_observations,
-            post_observation_id,
-        )
-        if (
-            observation_native_id(pre_observation) != native_id
-            or observation_native_id(post_observation) != native_id
-            or str((pre_observation or {}).get("message_type") or "")
-            .strip().lower()
-            != "voice"
-            or str((post_observation or {}).get("message_type") or "")
-            .strip().lower()
-            != "voice"
-            or str((pre_observation or {}).get("sender_role") or "")
-            .strip().lower()
-            != str((post_observation or {}).get("sender_role") or "")
-            .strip().lower()
-        ):
-            raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
-    elif method == "continuous_target_tracking":
-        pre_observation = unique_observation(
-            pre_observations,
-            str(pre_observation_id or "").strip(),
-        )
-        post_observation = unique_observation(
-            post_observations,
-            post_observation_id,
-        )
-        pre_role = str(
-            (pre_observation or {}).get("sender_role") or ""
-        ).strip().lower()
-        post_role = str(
-            (post_observation or {}).get("sender_role") or ""
-        ).strip().lower()
-        if (
-            not pre_observation
-            or not post_observation
-            or pre_role not in {"customer", "self"}
-            or post_role != pre_role
-            or tracking_role != pre_role
-            or str(pre_observation.get("message_type") or "")
-            .strip().lower()
-            != "voice"
-            or str(post_observation.get("message_type") or "")
-            .strip().lower()
-            != "voice"
-        ):
-            raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
-    elif method == "neighbor_scroll_alignment":
-        pre_by_id = {
-            str(item.get("observation_id") or "").strip(): item
-            for item in (pre_observations or [])
-            if isinstance(item, dict)
-            and str(item.get("observation_id") or "").strip()
-        }
-        post_by_id = {
-            str(item.get("observation_id") or "").strip(): item
-            for item in post_observations
-            if isinstance(item, dict)
-            and str(item.get("observation_id") or "").strip()
-        }
-        measured_deltas: list[float] = []
-        used_pre_ids: set[str] = set()
-        used_post_ids: set[str] = set()
-        for pair in neighbor_pairs:
-            pre_id = str(pair.get("pre_observation_id") or "").strip()
-            post_id = str(pair.get("post_observation_id") or "").strip()
-            pre_item = pre_by_id.get(pre_id)
-            post_item = post_by_id.get(post_id)
-            pre_rect = message_rect(pre_item or {})
-            post_rect = message_rect(post_item or {})
-            role = str(pair.get("sender_role") or "").strip().lower()
-            if (
-                not pre_item
-                or not post_item
-                or not pre_rect
-                or not post_rect
-                or pre_id in used_pre_ids
-                or post_id in used_post_ids
-                or str(pre_item.get("sender_role") or "").strip().lower()
-                != role
-                or str(post_item.get("sender_role") or "").strip().lower()
-                != role
-            ):
-                raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
-            measured = float(post_rect["center_y"]) - float(
-                pre_rect["center_y"]
-            )
-            if abs(measured - float(pair["scroll_delta_y"])) > 8.0:
-                raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
-            used_pre_ids.add(pre_id)
-            used_post_ids.add(post_id)
-            measured_deltas.append(measured)
-        if (
-            len(measured_deltas) < 2
-            or max(measured_deltas) - min(measured_deltas) > 8.0
-        ):
-            raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
-        expected_delta = sum(measured_deltas) / len(measured_deltas)
-        selected_pre = unique_observation(
-            pre_observations,
-            str(pre_observation_id or "").strip(),
-        )
-        selected_pre_rect = message_rect(selected_pre or {})
-        if not selected_pre or not selected_pre_rect:
-            raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
-        selected_role = str(
-            selected_pre.get("sender_role") or ""
-        ).strip().lower()
-        projected_y = float(selected_pre_rect["center_y"]) + expected_delta
-        projected_candidates = []
-        for item in post_observations:
-            if not isinstance(item, dict):
-                continue
-            item_rect = message_rect(item)
-            if (
-                not item_rect
-                or str(item.get("message_type") or "").strip().lower()
-                != "voice"
-                or str(item.get("sender_role") or "").strip().lower()
-                != selected_role
-                or abs(float(item_rect["center_y"]) - projected_y) > 8.0
-            ):
-                continue
-            projected_candidates.append(
-                str(item.get("observation_id") or "").strip()
-            )
-        if projected_candidates != [post_observation_id]:
-            raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
+    ):
+        raise ValueError("C2_VOICE_IDENTITY_CONTRACT_INVALID")
     derived_ids = [
         str(value or "").strip()
         for value in (mapping.get("derived_observation_ids") or [])
@@ -817,10 +2168,26 @@ def confirmed_voice_action_mapping(
         "reserved_worker_stable_id": reserved_worker_stable_id,
         "selected_action_token": selected_action_token,
         "pre_observation_id": pre_observation_id,
+        "trigger_observation_id": str(
+            mapping.get("trigger_observation_id") or ""
+        ).strip(),
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": int(
+            mapping.get("physical_action_count") or 0
+        ),
+        "result_candidate_count": int(
+            mapping.get("result_candidate_count") or 0
+        ),
+        "stable_business_content_signature": str(
+            mapping.get("stable_business_content_signature") or ""
+        ).strip().lower(),
+        "result_screen_order": int(
+            mapping.get("result_screen_order") or 0
+        ),
         "binding_confirmed": True,
         "post_observation_id": post_observation_id,
         "derived_observation_ids": derived_ids,
-        "binding_method": method,
+        "binding_method": "actual_action_result",
     }
 
 
@@ -1017,8 +2384,11 @@ def _safe_c2_image_transaction(value: Any) -> dict[str, Any]:
             "image_sha256",
             "image_width",
             "image_height",
-            "slot_identity_confirmed",
-            "slot_identity_evidence",
+            "current_frame_target_selected",
+            "current_frame_selection_evidence",
+            "physical_identity_inherited_from_prepare",
+            "trigger_observation_id",
+            "trigger_business_screen_order",
             "current_bubble_rect",
             "source",
         )
@@ -1046,11 +2416,26 @@ def _safe_c2_image_diagnostic_event(value: Any) -> dict[str, Any]:
 def _confirmed_image_receipt_from_journal(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str]:
-    """Return the one exact persisted image identity receipt and item id."""
+    """Return the one exact persisted actual-image receipt and item id."""
 
     action_id = str(payload.get("canonical_action_id") or "").strip()
     reserved_id = str(
         payload.get("reserved_worker_stable_id") or ""
+    ).strip()
+    prepare_evidence = (
+        payload.get("prepare_evidence")
+        if isinstance(payload.get("prepare_evidence"), dict)
+        else {}
+    )
+    frame_action_binding = (
+        prepare_evidence.get("frame_action_binding")
+        if isinstance(
+            prepare_evidence.get("frame_action_binding"), dict
+        )
+        else {}
+    )
+    selected_action_token = str(
+        frame_action_binding.get("selected_action_token") or ""
     ).strip()
     selected_rows = [
         item
@@ -1069,10 +2454,7 @@ def _confirmed_image_receipt_from_journal(
     observation_id = str(
         selected_rows[0].get("pre_observation_id") or ""
     ).strip()
-    fingerprint = str(
-        selected_rows[0].get("image_visual_fingerprint") or ""
-    ).strip()
-    if not all((action_id, reserved_id, observation_id, fingerprint)):
+    if not all((action_id, reserved_id, observation_id)):
         return None, ""
     items = (
         payload.get("items")
@@ -1095,6 +2477,22 @@ def _confirmed_image_receipt_from_journal(
             )
             else {}
         )
+        trigger_observation_id = str(
+            mapping.get("trigger_observation_id")
+            or mapping.get("post_observation_id")
+            or ""
+        ).strip()
+        image_sha256 = str(
+            terminal.get("image_sha256") or ""
+        ).strip().lower()
+        image_sha256_valid = bool(
+            len(image_sha256) == 64
+            and all(
+                character in "0123456789abcdef"
+                for character in image_sha256
+            )
+        )
+        result_screen_order = mapping.get("result_screen_order")
         if (
             str(mapping.get("canonical_action_id") or "").strip()
             == action_id
@@ -1105,22 +2503,44 @@ def _confirmed_image_receipt_from_journal(
             and str(mapping.get("pre_observation_id") or "").strip()
             == observation_id
             and str(mapping.get("post_observation_id") or "").strip()
-            == observation_id
+            == trigger_observation_id
+            and trigger_observation_id
+            and (
+                not selected_action_token
+                or str(
+                    mapping.get("selected_action_token") or ""
+                ).strip()
+                == selected_action_token
+            )
             and mapping.get("binding_confirmed") is True
-            and str(
-                terminal.get("image_visual_fingerprint") or ""
-            ).strip()
-            == fingerprint
+            and mapping.get(
+                "physical_identity_inherited_from_prepare"
+            ) is False
+            and isinstance(result_screen_order, int)
+            and int(result_screen_order) >= 0
+            and image_sha256_valid
         ):
             matches.append(
                 (
                     {
                         "canonical_action_id": action_id,
                         "reserved_worker_stable_id": reserved_id,
+                        **(
+                            {
+                                "selected_action_token": (
+                                    selected_action_token
+                                )
+                            }
+                            if selected_action_token
+                            else {}
+                        ),
                         "pre_observation_id": observation_id,
-                        "post_observation_id": observation_id,
+                        "post_observation_id": trigger_observation_id,
+                        "trigger_observation_id": trigger_observation_id,
+                        "physical_identity_inherited_from_prepare": False,
+                        "result_screen_order": int(result_screen_order),
                         "binding_confirmed": True,
-                        "image_visual_fingerprint": fingerprint,
+                        "image_sha256": image_sha256,
                     },
                     str(item_id or "").strip(),
                 )
@@ -1166,6 +2586,41 @@ def _committed_action_identity_from_journal(
         mapping.get("post_observation_id") or ""
     ).strip()
     sender_role = str(selected.get("sender_role") or "").strip().lower()
+    if action_kind == "voice" and not mapping:
+        items = (
+            payload.get("items")
+            if isinstance(payload.get("items"), dict)
+            else {}
+        )
+        persisted_mappings = [
+            dict(terminal["confirmed_action_mapping"])
+            for item in items.values()
+            if isinstance(item, dict)
+            and isinstance(item.get("terminal_payload"), dict)
+            for terminal in [item["terminal_payload"]]
+            if isinstance(
+                terminal.get("confirmed_action_mapping"), dict
+            )
+            and str(
+                terminal["confirmed_action_mapping"].get(
+                    "canonical_action_id"
+                )
+                or ""
+            ).strip()
+            == action_id
+            and str(
+                terminal["confirmed_action_mapping"].get(
+                    "reserved_worker_stable_id"
+                )
+                or ""
+            ).strip()
+            == reserved_id
+        ]
+        if len(persisted_mappings) == 1:
+            mapping = persisted_mappings[0]
+            post_observation_id = str(
+                mapping.get("post_observation_id") or ""
+            ).strip()
     if action_kind == "voice" and not mapping:
         prepare_evidence = (
             payload.get("prepare_evidence")
@@ -1239,14 +2694,11 @@ def _committed_action_identity_from_journal(
         else MessageCommitBasis.CONFIRMED_VOICE_ACTION
     )
     if action_kind == "image":
-        fingerprint = str(
-            (image_receipt or {}).get("image_visual_fingerprint") or ""
-        ).strip()
-        observation["image_physical_anchor"] = {
-            "bubble_visual_fingerprint": fingerprint
-        }
-        summary["image_visual_fingerprint"] = fingerprint
-        proof["image_visual_fingerprint"] = fingerprint
+        image_sha256 = str(
+            (image_receipt or {}).get("image_sha256") or ""
+        ).strip().lower()
+        summary["image_sha256"] = image_sha256
+        proof["image_sha256"] = image_sha256
     observation["_worker_committed_message"] = committed_identity_record(
         worker_stable_id=reserved_id,
         commit_basis=basis,
@@ -1259,6 +2711,45 @@ def _committed_action_identity_from_journal(
         conversation_id=target.conversation_id,
         observation=observation,
     )
+
+
+def _journal_business_continuity_selected_occurrence_confirmed(
+    payload: dict[str, Any],
+) -> bool:
+    """Validate the selected occurrence using only the persisted Worker result."""
+
+    evidence = (
+        payload.get("business_continuity_evidence")
+        if isinstance(payload.get("business_continuity_evidence"), dict)
+        else {}
+    )
+    if str(evidence.get("relation") or "") not in {
+        "business_sequence_equal",
+        "unique_tail_append",
+        "unique_viewport_slide_with_tail_append",
+    }:
+        return False
+    selected_indexes = [
+        item.get("pre_sequence_index")
+        for item in (payload.get("pre_action_identity_sequence") or [])
+        if isinstance(item, dict)
+        and item.get("identity_state") == "selected_action"
+        and isinstance(item.get("pre_sequence_index"), int)
+        and not isinstance(item.get("pre_sequence_index"), bool)
+    ]
+    if len(selected_indexes) != 1:
+        return False
+    selected_index = selected_indexes[0]
+    selected_pairs = [
+        pair
+        for pair in (evidence.get("matched_pairs") or [])
+        if isinstance(pair, dict)
+        and pair.get("old_index") == selected_index
+        and isinstance(pair.get("new_index"), int)
+        and not isinstance(pair.get("new_index"), bool)
+        and int(pair["new_index"]) >= 0
+    ]
+    return len(selected_pairs) == 1
 
 
 def _c2_image_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1296,15 +2787,11 @@ def _executable_untranscribed_voice_observations(
     A trusted untranscribed row is not automatically actionable.  A stable
     identity already present in the backend checkpoint, or any local terminal
     ledger fact, proves that the physical message was settled previously.
-    Frame-local anchors may suppress a voice only inside the current
-    orchestrator run; they never become a cross-round identity.
+    Frame-local aliases are transported to Sidecar for its own action-local
+    exclusion. Worker does not compare them or infer physical UI identity.
     """
 
-    excluded = {
-        str(value).strip()
-        for value in (excluded_anchor_keys or set())
-        if str(value).strip()
-    }
+    del excluded_anchor_keys
     checkpoint = (
         target.raw.get("identity_checkpoint")
         if isinstance(target.raw, dict)
@@ -1325,16 +2812,6 @@ def _executable_untranscribed_voice_observations(
     }
     executable: list[dict[str, Any]] = []
     for observation in _untranscribed_voice_observations(sidecar_payload):
-        aliases = set(voice_action_journal_anchor_keys(observation))
-        aliases.update(
-            str(value).strip()
-            for value in (
-                observation.get("_voice_action_anchor_keys") or []
-            )
-            if str(value).strip()
-        )
-        if aliases & excluded:
-            continue
         identity = commit_message_identity(
             conversation_id=target.conversation_id,
             observation=observation,
@@ -1386,6 +2863,7 @@ def _voice_terminal_payload(
     result: str,
     error_code: str | None,
     identity_confirmed: bool = False,
+    confirmed_action_mapping: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     aliases = {str(value).strip() for value in anchor_keys if str(value).strip()}
     matched_transcript: dict[str, Any] | None = None
@@ -1415,7 +2893,7 @@ def _voice_terminal_payload(
                 if item.get(key) is not None
             }
             break
-    return {
+    terminal_payload = {
         "state": result,
         "error_code": error_code,
         "transcribed_message": matched_transcript,
@@ -1427,6 +2905,643 @@ def _voice_terminal_payload(
             else MediaActionTerminal.IDENTITY_UNRESOLVED.value
         ),
     }
+    if isinstance(confirmed_action_mapping, dict) and (
+        confirmed_action_mapping
+    ):
+        terminal_payload["confirmed_action_mapping"] = dict(
+            confirmed_action_mapping
+        )
+    return terminal_payload
+
+
+def _replayable_voice_observation(
+    *,
+    committed: Any,
+    terminal_payload: dict[str, Any],
+    anchor_keys: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Rebuild one committed voice observation from durable action evidence."""
+
+    if isinstance(committed, IdentityCommitRejection):
+        return None
+    proof = dict(getattr(committed, "proof", {}) or {})
+    observation_id = str(
+        getattr(committed, "observation_id", "") or ""
+    ).strip()
+    stable_id = str(
+        getattr(committed, "worker_stable_id", "") or ""
+    ).strip()
+    sender_role = str(
+        getattr(committed, "sender_role", "") or ""
+    ).strip().lower()
+    source_key = str(
+        getattr(committed, "source_message_key", "") or ""
+    ).strip()
+    if not all((observation_id, stable_id, sender_role, source_key)):
+        return None
+    transcript = (
+        dict(terminal_payload.get("transcribed_message") or {})
+        if isinstance(terminal_payload.get("transcribed_message"), dict)
+        else {}
+    )
+    state = str(terminal_payload.get("state") or "").strip().lower()
+    item_state = "completed" if state == "completed" else "failed"
+    content = str(
+        transcript.get("content_clean")
+        or transcript.get("content")
+        or ""
+    ).strip()
+    aliases = [
+        str(value).strip()
+        for value in (
+            transcript.get("parent_voice_anchor_key"),
+            transcript.get("voice_anchor_stable_key"),
+            transcript.get("voice_anchor_key"),
+            *(anchor_keys or []),
+        )
+        if str(value or "").strip()
+    ]
+    anchor = aliases[0] if aliases else f"committed:{stable_id}"
+    if item_state == "completed" and not content:
+        return None
+    mapping = dict(proof)
+    observation = {
+        "schema_version": 3,
+        "observation_id": observation_id,
+        "row_kind": (
+            "voice_transcript" if item_state == "completed" else "voice_bubble"
+        ),
+        "sender_role": sender_role,
+        "sender_role_source": (
+            "parent_voice" if item_state == "completed" else "same_row_avatar"
+        ),
+        "message_type": "voice",
+        "voice_state": (
+            "transcribed" if item_state == "completed" else "untranscribed"
+        ),
+        "item_state": item_state,
+        "_worker_stable_id": stable_id,
+        "_worker_identity_scope": "committed",
+        "_worker_voice_action_summary": {
+            "confirmed_action_mapping": mapping,
+        },
+        "_worker_action_screen_order": int(
+            mapping.get("result_screen_order", -1)
+        ),
+        "_worker_committed_message": committed_identity_record(
+            worker_stable_id=stable_id,
+            commit_basis=MessageCommitBasis.CONFIRMED_VOICE_ACTION,
+            observation_id=observation_id,
+            sender_role=sender_role,
+            message_type="voice",
+            proof=proof,
+        ),
+        "source_message": {
+            "source_message_key": source_key,
+            "sender_role": sender_role,
+            "type": "voice",
+        },
+    }
+    if item_state == "completed":
+        observation.update(
+            {
+                "content_clean": content,
+                "parent_voice_anchor_key": anchor,
+            }
+        )
+    else:
+        error_code = str(
+            terminal_payload.get("error_code")
+            or "C2_VOICE_TRANSCRIBE_FAILED"
+        ).strip()
+        observation.update(
+            {
+                "voice_anchor_key": anchor,
+                "error_code": error_code,
+                "reason_detail": error_code,
+            }
+        )
+    return observation
+
+
+def _legacy_proven_voice_observation(
+    *,
+    target: WechatReadTarget,
+    payload: dict[str, Any],
+    terminal_payload: dict[str, Any],
+) -> tuple[dict[str, Any] | None, IdentityCommitRejection | None]:
+    """Adapt one pre-cutover, already-proven voice fact for recovery.
+
+    This does not synthesize a current action receipt. Old releases did not
+    persist that schema. The restart classifier has already proved this
+    record from its immutable, unique historical alignment, so only this
+    migration path uses the historical checkpoint commit basis. Current and
+    new actions remain on the strict actual-result path.
+    """
+
+    action_id = str(payload.get("canonical_action_id") or "").strip()
+    reserved_id = str(
+        payload.get("reserved_worker_stable_id") or ""
+    ).strip()
+    selected = [
+        dict(item)
+        for item in (payload.get("pre_action_identity_sequence") or [])
+        if isinstance(item, dict)
+        and item.get("identity_state") == "selected_action"
+        and str(item.get("canonical_action_id") or "").strip()
+        == action_id
+        and str(
+            item.get("reserved_worker_stable_id")
+            or item.get("worker_stable_id")
+            or ""
+        ).strip()
+        == reserved_id
+    ]
+    alignment = (
+        dict(payload.get("sequence_alignment_evidence") or {})
+        if isinstance(payload.get("sequence_alignment_evidence"), dict)
+        else {}
+    )
+    matched_pairs = [
+        dict(pair)
+        for pair in (alignment.get("matched_pairs") or [])
+        if isinstance(pair, dict)
+        and pair.get("identity_state") == "selected_action"
+        and str(pair.get("worker_stable_id") or "").strip()
+        == reserved_id
+    ]
+    if (
+        not action_id
+        or not re.fullmatch(r"worker-message-[1-9][0-9]*", reserved_id)
+        or alignment.get("alignment_status") != "unique"
+        or len(selected) != 1
+        or len(matched_pairs) != 1
+    ):
+        return None, IdentityCommitRejection(
+            error_code="C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            reason="legacy_historical_alignment_incomplete",
+        )
+
+    pre_observation_id = str(
+        matched_pairs[0].get("pre_observation_id")
+        or selected[0].get("pre_observation_id")
+        or ""
+    ).strip()
+    post_observation_id = str(
+        matched_pairs[0].get("post_observation_id") or ""
+    ).strip()
+    sender_role = str(selected[0].get("sender_role") or "").strip().lower()
+    match_basis = str(
+        matched_pairs[0].get("match_basis") or ""
+    ).strip()
+    if not all(
+        (pre_observation_id, post_observation_id, sender_role, match_basis)
+    ):
+        return None, IdentityCommitRejection(
+            error_code="C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            reason="legacy_historical_alignment_field_missing",
+            observation_id=post_observation_id,
+        )
+
+    proof = {
+        "alignment_status": "unique",
+        "pre_observation_id": pre_observation_id,
+        "post_observation_id": post_observation_id,
+        "worker_stable_id": reserved_id,
+        "match_basis": match_basis,
+        "legacy_record_migration": True,
+    }
+    transcript = (
+        dict(terminal_payload.get("transcribed_message") or {})
+        if isinstance(terminal_payload.get("transcribed_message"), dict)
+        else {}
+    )
+    state = str(terminal_payload.get("state") or "").strip().lower()
+    content = str(
+        transcript.get("content_clean") or transcript.get("content") or ""
+    ).strip()
+    if state == "completed" and not content:
+        return None, IdentityCommitRejection(
+            error_code="C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            reason="legacy_voice_transcript_missing",
+            observation_id=post_observation_id,
+        )
+
+    observation: dict[str, Any] = {
+        "schema_version": 3,
+        "observation_id": post_observation_id,
+        "row_kind": (
+            "voice_transcript" if state == "completed" else "voice_bubble"
+        ),
+        "sender_role": sender_role,
+        "sender_role_source": (
+            "parent_voice" if state == "completed" else "same_row_avatar"
+        ),
+        "message_type": "voice",
+        "voice_state": (
+            "transcribed" if state == "completed" else "untranscribed"
+        ),
+        "item_state": "completed" if state == "completed" else "failed",
+        "_worker_stable_id": reserved_id,
+        "_worker_identity_scope": "committed",
+        "_worker_committed_message": committed_identity_record(
+            worker_stable_id=reserved_id,
+            commit_basis=MessageCommitBasis.HISTORICAL_CHECKPOINT_ALIGNMENT,
+            observation_id=post_observation_id,
+            sender_role=sender_role,
+            message_type="voice",
+            proof=proof,
+        ),
+    }
+    if state == "completed":
+        observation.update(
+            {
+                "content_clean": content,
+                "parent_voice_anchor_key": str(
+                    transcript.get("parent_voice_anchor_key")
+                    or f"legacy:{action_id}"
+                ).strip(),
+            }
+        )
+    else:
+        error_code = str(
+            terminal_payload.get("error_code")
+            or "C2_VOICE_TRANSCRIBE_FAILED"
+        ).strip()
+        observation.update(
+            {
+                "voice_anchor_key": f"legacy:{action_id}",
+                "error_code": error_code,
+                "reason_detail": error_code,
+            }
+        )
+    committed = commit_message_identity(
+        conversation_id=target.conversation_id,
+        observation=observation,
+    )
+    if isinstance(committed, IdentityCommitRejection):
+        return None, committed
+    observation["source_message"] = {
+        "source_message_key": committed.source_message_key,
+        "sender_role": sender_role,
+        "type": "voice",
+    }
+    return observation, None
+
+
+def _replayable_voice_observation_from_ledger(
+    conversation_id: str,
+    entry: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Recover only voice evidence that still passes the formal commit gate."""
+
+    source_key = str(entry.get("source_message_key") or "").strip()
+    result = (
+        dict(entry.get("result") or {})
+        if isinstance(entry.get("result"), dict)
+        else {}
+    )
+    candidates: list[dict[str, Any]] = []
+    direct = result.get("replayable_observation")
+    if isinstance(direct, dict):
+        candidates.append(dict(direct))
+    action_outcome = (
+        result.get("action_outcome")
+        if isinstance(result.get("action_outcome"), dict)
+        else {}
+    )
+    evidence = (
+        action_outcome.get("evidence")
+        if isinstance(action_outcome.get("evidence"), dict)
+        else {}
+    )
+    for key in ("observations", "new_messages", "transcribed_messages"):
+        for item in evidence.get(key) or []:
+            if isinstance(item, dict):
+                candidates.append(dict(item))
+    for candidate in candidates:
+        try:
+            committed = require_committed_message(
+                conversation_id=conversation_id,
+                observation=candidate,
+            )
+        except ValueError:
+            continue
+        if (
+            committed.message_type != "voice"
+            or committed.source_message_key != source_key
+        ):
+            continue
+        if isinstance(direct, dict) and candidate == direct:
+            return candidate
+        rebuilt = _replayable_voice_observation(
+            committed=committed,
+            terminal_payload=result,
+            anchor_keys=list(
+                {
+                    str(candidate.get(key) or "").strip()
+                    for key in (
+                        "parent_voice_anchor_key",
+                        "voice_anchor_stable_key",
+                        "voice_anchor_key",
+                    )
+                    if str(candidate.get(key) or "").strip()
+                }
+            ),
+        )
+        if rebuilt is not None:
+            return rebuilt
+    return None
+
+
+def _ordered_media_recovery_entries(
+    conversation_id: str,
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Order durable media facts only by their committed worker sequence."""
+
+    ordered: list[tuple[int, dict[str, Any]]] = []
+    seen_sequences: dict[int, str] = {}
+    for entry in entries:
+        message_type = str(entry.get("message_type") or "").strip().lower()
+        if message_type not in {"voice", "image"}:
+            raise ValueError("C2_MEDIA_FACT_RECOVERY_TYPE_INVALID")
+        result = (
+            dict(entry.get("result") or {})
+            if isinstance(entry.get("result"), dict)
+            else {}
+        )
+        replayable = (
+            _replayable_voice_observation_from_ledger(
+                conversation_id,
+                entry,
+            )
+            if message_type == "voice"
+            else (
+                dict(result.get("replayable_observation") or {})
+                if isinstance(result.get("replayable_observation"), dict)
+                else None
+            )
+        )
+        if replayable is None:
+            raise ValueError("C2_MEDIA_FACT_RECOVERY_EVIDENCE_INCOMPLETE")
+        try:
+            committed = require_committed_message(
+                conversation_id=conversation_id,
+                observation=replayable,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                "C2_MEDIA_FACT_RECOVERY_IDENTITY_INVALID"
+            ) from exc
+        source_key = str(entry.get("source_message_key") or "").strip()
+        if (
+            committed.message_type != message_type
+            or committed.source_message_key != source_key
+        ):
+            raise ValueError("C2_MEDIA_FACT_RECOVERY_IDENTITY_CONFLICT")
+        sequence_match = re.fullmatch(
+            r"worker-message-([1-9][0-9]*)",
+            str(committed.worker_stable_id or "").strip(),
+        )
+        if sequence_match is None:
+            raise ValueError("C2_MEDIA_FACT_RECOVERY_SEQUENCE_MISSING")
+        sequence = int(sequence_match.group(1))
+        previous_source_key = seen_sequences.get(sequence)
+        if previous_source_key is not None and previous_source_key != source_key:
+            raise ValueError("C2_MEDIA_FACT_RECOVERY_SEQUENCE_CONFLICT")
+        seen_sequences[sequence] = source_key
+        result["replayable_observation"] = replayable
+        ordered.append((sequence, {**entry, "result": result}))
+    return [entry for _sequence, entry in sorted(ordered, key=lambda item: item[0])]
+
+
+def _ordered_physical_media_journals(
+    journal_entries: list[tuple[Path, dict[str, Any]]],
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Validate and order formed Journal facts by worker-message-N."""
+
+    ordered: list[tuple[int, Path, dict[str, Any]]] = []
+    seen_sequences: dict[int, str] = {}
+    for path, payload in journal_entries:
+        items = (
+            payload.get("items")
+            if isinstance(payload.get("items"), dict)
+            else {}
+        )
+        journal_sequences: list[int] = []
+        for item_id, item in items.items():
+            if not isinstance(item, dict) or not action_journal_item_has_formed_fact(
+                item
+            ):
+                continue
+            replayable = (
+                item.get("replayable_observation")
+                if isinstance(item.get("replayable_observation"), dict)
+                else {}
+            )
+            committed_record = (
+                replayable.get("_worker_committed_message")
+                if isinstance(
+                    replayable.get("_worker_committed_message"), dict
+                )
+                else {}
+            )
+            stable_candidates = {
+                str(value or "").strip()
+                for value in (
+                    replayable.get("_worker_stable_id"),
+                    committed_record.get("worker_stable_id"),
+                    (
+                        payload.get("committed_worker_stable_id")
+                        if str(item_id or "").strip()
+                        == str(payload.get("canonical_action_id") or "").strip()
+                        else ""
+                    ),
+                    (
+                        payload.get("reserved_worker_stable_id")
+                        if str(item_id or "").strip()
+                        == str(payload.get("canonical_action_id") or "").strip()
+                        else ""
+                    ),
+                )
+                if str(value or "").strip()
+            }
+            if len(stable_candidates) != 1:
+                raise ValueError("C2_MEDIA_FACT_RECOVERY_SEQUENCE_CONFLICT")
+            stable_id = next(iter(stable_candidates))
+            sequence_match = re.fullmatch(
+                r"worker-message-([1-9][0-9]*)",
+                stable_id,
+            )
+            if sequence_match is None:
+                raise ValueError("C2_MEDIA_FACT_RECOVERY_SEQUENCE_MISSING")
+            sequence = int(sequence_match.group(1))
+            identity = f"{path}:{str(item_id or '').strip()}"
+            if sequence in seen_sequences and seen_sequences[sequence] != identity:
+                raise ValueError("C2_MEDIA_FACT_RECOVERY_SEQUENCE_CONFLICT")
+            seen_sequences[sequence] = identity
+            journal_sequences.append(sequence)
+        ordered.append(
+            (
+                min(journal_sequences) if journal_sequences else 2**63 - 1,
+                path,
+                payload,
+            )
+        )
+    return [
+        (path, payload)
+        for _sequence, path, payload in sorted(
+            ordered,
+            key=lambda item: item[0],
+        )
+    ]
+
+
+def _legacy_media_digest_value(value: Any) -> Any:
+    """Remove retry/write timestamps while retaining immutable local facts."""
+
+    if isinstance(value, dict):
+        return {
+            str(key): _legacy_media_digest_value(child)
+            for key, child in sorted(value.items(), key=lambda item: str(item[0]))
+            if str(key)
+            not in {
+                "updated_at",
+                "updated_at_unix_ms",
+                "next_attempt_at",
+                "attempt_count",
+                "refresh_attempt_count",
+                "last_error",
+            }
+        }
+    if isinstance(value, list):
+        return [_legacy_media_digest_value(child) for child in value]
+    return value
+
+
+def _legacy_media_record_digest(
+    *,
+    flow_id: str,
+    journal_entries: list[tuple[Path, dict[str, Any]]],
+    sqlite_snapshot: dict[str, Any],
+) -> str:
+    journal_payloads = [
+        _legacy_media_digest_value(payload)
+        for _path, payload in journal_entries
+    ]
+    journal_payloads.sort(
+        key=lambda payload: json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+    canonical = {
+        "flow_id": str(flow_id or "").strip(),
+        "physical_action_journals": journal_payloads,
+        "sqlite": _legacy_media_digest_value(sqlite_snapshot),
+    }
+    return hashlib.sha256(
+        json.dumps(
+            canonical,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _physical_journal_is_pre_cutover(
+    payload: dict[str, Any],
+    *,
+    cutover_at: str,
+) -> bool:
+    try:
+        schema_version = int(payload.get("schema_version") or 0)
+    except (TypeError, ValueError):
+        schema_version = 0
+    created_at = str(payload.get("created_at") or "").strip()
+    return bool(
+        schema_version < ACTION_JOURNAL_SCHEMA_VERSION
+        or (created_at and cutover_at and created_at < cutover_at)
+    )
+
+
+def _legacy_physical_journals_have_proven_identity(
+    journal_entries: list[tuple[Path, dict[str, Any]]],
+) -> bool:
+    """Accept only old evidence that already proves identity and order."""
+
+    try:
+        _ordered_physical_media_journals(journal_entries)
+    except ValueError:
+        return False
+    for _path, payload in journal_entries:
+        action_kind = str(payload.get("action_kind") or "").strip().lower()
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        action_id = str(payload.get("canonical_action_id") or "").strip()
+        reserved_id = str(
+            payload.get("reserved_worker_stable_id") or ""
+        ).strip()
+        alignment = (
+            payload.get("sequence_alignment_evidence")
+            if isinstance(payload.get("sequence_alignment_evidence"), dict)
+            else {}
+        )
+        items = payload.get("items") if isinstance(payload.get("items"), dict) else {}
+        for item_id, item in items.items():
+            if not isinstance(item, dict) or not action_journal_item_has_formed_fact(
+                item
+            ):
+                continue
+            source_key = str(item.get("source_message_key") or "").strip()
+            replayable = (
+                item.get("replayable_observation")
+                if isinstance(item.get("replayable_observation"), dict)
+                else {}
+            )
+            if source_key and replayable and conversation_id:
+                try:
+                    committed = require_committed_message(
+                        conversation_id=conversation_id,
+                        observation=replayable,
+                    )
+                except ValueError:
+                    committed = None
+                if (
+                    committed is not None
+                    and committed.source_message_key == source_key
+                    and committed.message_type == action_kind
+                ):
+                    continue
+            if (
+                not action_id
+                or str(item_id or "").strip() != action_id
+                or not re.fullmatch(r"worker-message-[1-9][0-9]*", reserved_id)
+            ):
+                return False
+            if action_kind == "voice":
+                if alignment.get("alignment_status") != "unique":
+                    return False
+                if not any(
+                    isinstance(pair, dict)
+                    and str(pair.get("worker_stable_id") or "").strip()
+                    == reserved_id
+                    and pair.get("identity_state") == "selected_action"
+                    for pair in (alignment.get("matched_pairs") or [])
+                ):
+                    return False
+            elif action_kind == "image":
+                receipt, receipt_item_id = _confirmed_image_receipt_from_journal(
+                    payload
+                )
+                if receipt is None or str(receipt_item_id or "").strip() != action_id:
+                    return False
+            else:
+                return False
+    return True
 
 
 def _unconfirmed_voice_action_outcomes(
@@ -1551,6 +3666,8 @@ class TaskRunner:
         self._runtime_process_context: dict[str, Any] = {}
         self._backend_inflight_flow_state: dict[str, Any] = {}
         self._restart_recovery_flow_id: str | None = None
+        self._restart_backend_probe_pending = False
+        self._restart_flow_reconciliation_incident: tuple[str, str, str] | None = None
         self.current_ui_lock: UiLockLease | None = None
         self.current_task_lease: TaskLeaseGuard | None = None
         self.last_rpa_component_status: str | None = None
@@ -1676,10 +3793,17 @@ class TaskRunner:
 
     def start(self, binding: Binding) -> None:
         self.binding = binding
+        if binding.run_status == "faulted":
+            # A technical fault is a durable local safety decision.  If the
+            # original backend status update was interrupted, a new Runner
+            # must resume that update instead of accepting a stale remote
+            # ``running`` heartbeat and silently reopening task intake.
+            self._pending_run_status_sync = "faulted"
         persisted_flow_id = str(
             load_runtime_control().get("inflight_flow_id") or ""
         ).strip()
         self._restart_recovery_flow_id = persisted_flow_id or None
+        self._restart_backend_probe_pending = True
         self.stop_event.clear()
         self._task_wake_event.clear()
         with self._thread_health_lock:
@@ -1817,7 +3941,7 @@ class TaskRunner:
     def _monitor_background_threads(self) -> None:
         while not self.stop_event.wait(0.25):
             if (
-                self._pending_run_status_sync == "paused"
+                self._pending_run_status_sync in {"paused", "faulted"}
                 and not (self.thread and self.thread.is_alive())
             ):
                 self._sync_pending_run_status()
@@ -1886,6 +4010,7 @@ class TaskRunner:
             and active.run_status == "running"
             and control.get("pause_requested") is not True
             and not control.get("inflight_flow_id")
+            and not self._restart_backend_probe_pending
         )
 
     def _can_continue_inflight_flow(self, flow_id: str | None = None) -> bool:
@@ -1945,11 +4070,14 @@ class TaskRunner:
         return f"inflight_finish_receipt:{str(flow_id or '').strip()}"
 
     @staticmethod
-    def _has_physical_action_journal_for_flow(flow_id: str) -> bool:
+    def _physical_action_journals_for_flow(
+        flow_id: str,
+    ) -> list[tuple[Path, dict[str, Any]]]:
         clean_id = str(flow_id or "").strip()
         if not clean_id:
-            return False
-        for _, payload in list_action_journals():
+            return []
+        matches: list[tuple[Path, dict[str, Any]]] = []
+        for path, payload in list_action_journals():
             payload_matches = clean_id in {
                 str(payload.get("transaction_id") or "").strip(),
                 str(payload.get("origin_read_run_id") or "").strip(),
@@ -1972,6 +4100,19 @@ class TaskRunner:
             if not (payload_matches or item_matches):
                 continue
 
+            matches.append((path, payload))
+        return matches
+
+    @staticmethod
+    def _has_physical_action_journal_for_flow(flow_id: str) -> bool:
+        for _, payload in TaskRunner._physical_action_journals_for_flow(
+            flow_id
+        ):
+            items = payload.get("items")
+            item_values = list(
+                items.values() if isinstance(items, dict) else (items or [])
+            )
+
             # A quarantined media action intentionally has no durable message
             # identity, so it cannot produce a normal Ledger fact.  The
             # Journal remains as the no-repeat audit record and is checked on
@@ -1991,6 +4132,727 @@ class TaskRunner:
                 continue
             return True
         return False
+
+    def _restart_recovery_target(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+        conversation_id: str,
+        journal_entries: list[tuple[Path, dict[str, Any]]],
+    ) -> WechatReadTarget | None:
+        """Resolve the original target without opening or reading WeChat."""
+
+        clean_conversation_id = str(conversation_id or "").strip()
+        if not clean_conversation_id:
+            return None
+        try:
+            authorization = self.api.get_wechat_read_authorization(
+                binding,
+                clean_conversation_id,
+            )
+        except Exception as exc:
+            append_log(
+                "WARN",
+                "restart_action_journal_authorization_failed",
+                "重启恢复旧媒体动作时获取原会话授权失败；保留原 Journal，稍后重试。",
+                error_code="RUNTIME_INFLIGHT_RECOVERY_AUTHORIZATION_FAILED",
+                metadata={
+                    "flow_id": flow_id,
+                    "conversation_id": clean_conversation_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            authorization = {}
+        target_payload = (
+            authorization.get("target")
+            if isinstance(authorization, dict)
+            else None
+        )
+        if isinstance(target_payload, dict):
+            target = WechatReadTarget.from_api(target_payload)
+            if (
+                target.conversation_id == clean_conversation_id
+                and str(target.authorization_revision or "").strip()
+                and str(target.remark_code or "").strip()
+            ):
+                return target
+
+        # New journals retain enough of the original authorization envelope
+        # to settle an identity gate even when the binding is no longer a
+        # normal read target.  This is a no-UI fallback for restart recovery;
+        # legacy journals continue to retry the lightweight backend lookup.
+        for _path, payload in journal_entries:
+            evidence = (
+                payload.get("prepare_evidence")
+                if isinstance(payload.get("prepare_evidence"), dict)
+                else {}
+            )
+            authorization_revision = str(
+                evidence.get("authorization_revision") or ""
+            ).strip()
+            remark_code = str(evidence.get("remark_code") or "").strip()
+            if not authorization_revision or not remark_code:
+                continue
+            return WechatReadTarget(
+                conversation_id=clean_conversation_id,
+                rpa_session_key=str(
+                    evidence.get("rpa_session_key") or ""
+                ).strip(),
+                display_name=str(
+                    evidence.get("display_name") or remark_code
+                ).strip(),
+                remark_code=remark_code,
+                read_reason=str(
+                    evidence.get("read_reason") or "action_journal_recovery"
+                ).strip(),
+                authorization_revision=authorization_revision,
+            )
+        return None
+
+    @staticmethod
+    def _legacy_media_retry_is_due(state: dict[str, Any]) -> bool:
+        next_attempt_at = str(state.get("next_attempt_at") or "").strip()
+        if not next_attempt_at:
+            return True
+        try:
+            due_at = datetime.fromisoformat(
+                next_attempt_at.replace("Z", "+00:00")
+            )
+        except ValueError:
+            return True
+        if due_at.tzinfo is None:
+            due_at = due_at.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) >= due_at
+
+    @staticmethod
+    def _legacy_media_error_is_retryable(exc: Exception) -> bool:
+        if isinstance(
+            exc,
+            (
+                ConnectionError,
+                TimeoutError,
+                requests_exceptions.RequestException,
+            ),
+        ):
+            return True
+        if not isinstance(exc, ApiError):
+            return False
+        return exc.retryable is True or int(exc.status_code or 0) >= 500
+
+    @staticmethod
+    def _legacy_media_error_code(exc: Exception) -> str:
+        api_code = str(getattr(exc, "code", "") or "").strip()
+        if api_code:
+            return api_code
+        message = str(exc or "").strip()
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", message):
+            return message
+        return type(exc).__name__ or "LEGACY_MEDIA_RECOVERY_FAILED"
+
+    def _pause_for_legacy_media_manual_review(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+        state: dict[str, Any],
+    ) -> None:
+        error_code = str(
+            state.get("last_error")
+            or "LEGACY_MEDIA_RECOVERY_PERMANENT_FAILURE"
+        ).strip()
+        detail = (
+            dict(state.get("manual_review_detail") or {})
+            if isinstance(state.get("manual_review_detail"), dict)
+            else {}
+        )
+        self._pause_for_restart_flow_reconciliation(
+            binding,
+            error_code=error_code,
+            message=(
+                "旧媒体恢复收到不可自动重试的合同或响应错误；"
+                "已明确暂停并保留现场，请人工检查。"
+            ),
+            local_flow_id=flow_id,
+            backend_flow_id=str(
+                self._backend_inflight_flow_state.get("flow_id") or ""
+            ).strip(),
+            metadata={
+                "decision": state.get("decision"),
+                "legacy_record_digest": state.get(
+                    "legacy_record_digest"
+                ),
+                "automatic_retry": False,
+                **detail,
+            },
+        )
+
+    @staticmethod
+    def _legacy_action_rows_have_proven_identity(
+        conversation_id: str,
+        rows: list[dict[str, Any]],
+    ) -> bool:
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            outcome = (
+                dict(row.get("outcome") or {})
+                if isinstance(row.get("outcome"), dict)
+                else {}
+            )
+            action_kind = str(
+                (
+                    outcome.get("evidence")
+                    if isinstance(outcome.get("evidence"), dict)
+                    else {}
+                ).get("action_kind")
+                or ""
+            ).strip().lower()
+            if action_kind not in {"voice", "image"}:
+                return False
+            terminal_payload = (
+                dict(outcome.get("terminal_payload") or {})
+                if isinstance(outcome.get("terminal_payload"), dict)
+                else {}
+            )
+            entries.append(
+                {
+                    "source_message_key": str(
+                        row.get("source_message_key") or ""
+                    ).strip(),
+                    "message_type": action_kind,
+                    "result": {
+                        **terminal_payload,
+                        "state": str(outcome.get("result") or "").strip(),
+                        "action_outcome": outcome,
+                    },
+                }
+            )
+        if not entries:
+            return True
+        try:
+            _ordered_media_recovery_entries(conversation_id, entries)
+        except ValueError:
+            return False
+        return True
+
+    def _classify_legacy_media_recovery(
+        self,
+        *,
+        flow_id: str,
+        journal_entries: list[tuple[Path, dict[str, Any]]],
+        conversation_ids: list[str],
+    ) -> dict[str, Any]:
+        persisted = load_legacy_media_recovery(flow_id)
+        if persisted:
+            return persisted
+
+        cutover_at = legacy_media_recovery_cutover_at()
+        is_legacy = flow_has_pre_cutover_media_records(flow_id) or any(
+            _physical_journal_is_pre_cutover(
+                payload,
+                cutover_at=cutover_at,
+            )
+            for _path, payload in journal_entries
+        )
+        if not is_legacy:
+            return {}
+
+        snapshot = legacy_media_flow_snapshot(flow_id)
+        ledger_rows = [
+            dict(item)
+            for item in (snapshot.get("ledger") or [])
+            if isinstance(item, dict)
+        ]
+        action_rows = [
+            dict(item)
+            for item in (snapshot.get("action_journal") or [])
+            if isinstance(item, dict)
+        ]
+        outbox_rows = [
+            dict(item)
+            for item in (snapshot.get("outbox") or [])
+            if isinstance(item, dict)
+        ]
+        action_kinds = sorted(
+            {
+                str(payload.get("action_kind") or "").strip().lower()
+                for _path, payload in journal_entries
+                if str(payload.get("action_kind") or "").strip().lower()
+                in {"voice", "image"}
+            }
+            | {
+                str(item.get("message_type") or "").strip().lower()
+                for item in ledger_rows
+                if str(item.get("message_type") or "").strip().lower()
+                in {"voice", "image"}
+            }
+        )
+        record_summary = {
+            "journal_count": len(journal_entries),
+            "ledger_count": len(ledger_rows),
+            "action_journal_count": len(action_rows),
+            "outbox_count": len(outbox_rows),
+            "action_kinds": action_kinds,
+        }
+        digest = _legacy_media_record_digest(
+            flow_id=flow_id,
+            journal_entries=journal_entries,
+            sqlite_snapshot=snapshot,
+        )
+        has_sqlite_fact = bool(ledger_rows or action_rows or outbox_rows)
+        strictly_not_attempted = bool(journal_entries) and all(
+            action_journal_is_strictly_not_attempted(payload)
+            for _path, payload in journal_entries
+        )
+        if strictly_not_attempted and not has_sqlite_fact:
+            decision = "legacy_cancelled_before_trigger"
+            conversation_id = (
+                conversation_ids[0] if len(conversation_ids) == 1 else None
+            )
+        elif len(conversation_ids) != 1:
+            decision = "legacy_owner_unknown_incident"
+            conversation_id = None
+        else:
+            conversation_id = conversation_ids[0]
+            waiting_ledger = [
+                item
+                for item in ledger_rows
+                if str(item.get("ingest_state") or "").strip()
+                != "confirmed"
+            ]
+            ledger_identity_proven = True
+            if waiting_ledger:
+                try:
+                    _ordered_media_recovery_entries(
+                        conversation_id,
+                        waiting_ledger,
+                    )
+                except ValueError:
+                    ledger_identity_proven = False
+            outbox_identity_proven = all(
+                bool(
+                    [
+                        message
+                        for message in (
+                            (item.get("payload") or {}).get("messages")
+                            if isinstance(item.get("payload"), dict)
+                            else []
+                        )
+                        if isinstance(message, dict)
+                        and str(message.get("source_message_key") or "").strip()
+                    ]
+                )
+                for item in outbox_rows
+            )
+            identity_proven = bool(
+                _legacy_physical_journals_have_proven_identity(
+                    journal_entries
+                )
+                and ledger_identity_proven
+                and self._legacy_action_rows_have_proven_identity(
+                    conversation_id,
+                    action_rows,
+                )
+                and outbox_identity_proven
+            )
+            decision = (
+                "legacy_proven_identity_migration"
+                if identity_proven
+                else "legacy_identity_unresolved_handoff"
+            )
+
+        persisted = save_legacy_media_recovery_decision(
+            flow_id=flow_id,
+            legacy_record_digest=digest,
+            decision=decision,
+            conversation_id=conversation_id,
+            record_summary=record_summary,
+        )
+        append_log(
+            "WARN",
+            "legacy_media_recovery_classified",
+            "检测到升级前媒体记录，已一次性固定有限恢复出口。",
+            error_code={
+                "legacy_identity_unresolved_handoff": (
+                    "LEGACY_MEDIA_IDENTITY_UNRESOLVED"
+                ),
+                "legacy_owner_unknown_incident": (
+                    "LEGACY_MEDIA_OWNER_UNKNOWN"
+                ),
+            }.get(decision),
+            metadata={
+                "flow_id": flow_id,
+                "conversation_id": conversation_id,
+                "decision": decision,
+                "legacy_record_digest": digest,
+                **record_summary,
+            },
+        )
+        return persisted
+
+    def _settle_legacy_media_recovery(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+        journal_entries: list[tuple[Path, dict[str, Any]]],
+        conversation_ids: list[str],
+    ) -> Literal[
+        "not_legacy",
+        "continue_current",
+        "retry",
+        "blocked",
+        "settled",
+    ]:
+        state = self._classify_legacy_media_recovery(
+            flow_id=flow_id,
+            journal_entries=journal_entries,
+            conversation_ids=conversation_ids,
+        )
+        if not state:
+            return "not_legacy"
+        decision = str(state.get("decision") or "").strip()
+        if decision == "legacy_proven_identity_migration":
+            return "continue_current"
+        digest = str(state.get("legacy_record_digest") or "").strip()
+        if state.get("status") == "archived":
+            for path, _payload in journal_entries:
+                remove_action_journal(path)
+            return "settled"
+        if state.get("status") == "backend_confirmed":
+            archived = archive_legacy_media_flow_records(
+                flow_id,
+                legacy_record_digest=digest,
+                resolution=decision,
+                backend_result=(
+                    dict(state.get("backend_result") or {})
+                    if isinstance(state.get("backend_result"), dict)
+                    else {}
+                ),
+            )
+            for path, _payload in journal_entries:
+                remove_action_journal(path)
+            return "settled" if archived.get("status") == "archived" else "retry"
+        if state.get("status") == "manual_review_required":
+            self._pause_for_legacy_media_manual_review(
+                binding,
+                flow_id=flow_id,
+                state=state,
+            )
+            return "blocked"
+        if not self._legacy_media_retry_is_due(state):
+            return "retry"
+
+        try:
+            result = self.api.settle_legacy_media_recovery(
+                binding,
+                flow_id=flow_id,
+                legacy_record_digest=digest,
+                resolution=decision,
+                conversation_id=(
+                    str(state.get("conversation_id") or "").strip() or None
+                ),
+                record_summary=(
+                    dict(state.get("record_summary") or {})
+                    if isinstance(state.get("record_summary"), dict)
+                    else {}
+                ),
+            )
+            if (
+                result.get("confirmed") is not True
+                or str(result.get("legacy_record_digest") or "").strip()
+                != digest
+                or str(result.get("resolution") or "").strip()
+                not in {
+                    decision,
+                    "legacy_owner_unknown_incident",
+                }
+            ):
+                raise ValueError("LEGACY_MEDIA_RECOVERY_CONFIRMATION_INVALID")
+        except Exception as exc:
+            error_code = self._legacy_media_error_code(exc)
+            if not self._legacy_media_error_is_retryable(exc):
+                manual_state = mark_legacy_media_recovery_manual_review(
+                    flow_id,
+                    error_code=error_code,
+                    error_detail={
+                        "error_type": type(exc).__name__,
+                        "status_code": getattr(exc, "status_code", None),
+                        "retryable": getattr(exc, "retryable", None),
+                        "trace_id": getattr(exc, "trace_id", None),
+                    },
+                )
+                self._pause_for_legacy_media_manual_review(
+                    binding,
+                    flow_id=flow_id,
+                    state=manual_state,
+                )
+                return "blocked"
+            retry_state = mark_legacy_media_recovery_retry(
+                flow_id,
+                error_code=error_code,
+            )
+            append_log(
+                "WARN",
+                "legacy_media_recovery_retrying",
+                "旧媒体恢复终态尚未得到后端确认；保留原决定并按退避重试，不暂停接单状态。",
+                error_code=error_code,
+                metadata={
+                    "flow_id": flow_id,
+                    "decision": decision,
+                    "legacy_record_digest": digest,
+                    "attempt_count": retry_state.get("attempt_count"),
+                    "next_attempt_at": retry_state.get("next_attempt_at"),
+                },
+            )
+            return "retry"
+
+        confirmed = mark_legacy_media_recovery_confirmed(
+            flow_id,
+            backend_result=result,
+        )
+        archive_legacy_media_flow_records(
+            flow_id,
+            legacy_record_digest=digest,
+            resolution=str(result.get("resolution") or decision),
+            backend_result=result,
+        )
+        for path, _payload in journal_entries:
+            remove_action_journal(path)
+        append_log(
+            "WARN",
+            "legacy_media_recovery_settled",
+            "升级前媒体记录已得到后端幂等确认并归档；旧流程不再阻塞其他客户。",
+            error_code=str(result.get("reason_code") or "").strip() or None,
+            metadata={
+                "flow_id": flow_id,
+                "decision": decision,
+                "confirmed_resolution": result.get("resolution"),
+                "legacy_record_digest": digest,
+                "attempt_count": confirmed.get("attempt_count"),
+            },
+        )
+        return "settled"
+
+    def _recover_restart_physical_action_journals(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+        conversation_id: str,
+    ) -> Literal["settled", "retry", "blocked", "technical_failed"]:
+        """Settle the old flow's physical Journal before finishing it.
+
+        Recovery is evidence-only: it may read local Journal/SQLite state and
+        call existing backend settlement endpoints, but it never locates a
+        chat, clicks a media menu, invokes Vision, or repeats a media trigger.
+        """
+
+        journal_entries = self._physical_action_journals_for_flow(flow_id)
+        if not journal_entries:
+            return "settled"
+        journal_conversation_ids = {
+            str(payload.get("conversation_id") or "").strip()
+            for _path, payload in journal_entries
+            if str(payload.get("conversation_id") or "").strip()
+        }
+        expected_conversation_id = str(conversation_id or "").strip()
+        if (
+            len(journal_conversation_ids) != 1
+            or (
+                expected_conversation_id
+                and expected_conversation_id not in journal_conversation_ids
+            )
+        ):
+            append_log(
+                "ERROR",
+                "restart_action_journal_scope_invalid",
+                "重启旧流程关联了不一致的媒体动作会话；保持隔离且不操作微信。",
+                error_code="RUNTIME_INFLIGHT_ACTION_JOURNAL_SCOPE_INVALID",
+                metadata={
+                    "flow_id": flow_id,
+                    "conversation_ids": sorted(journal_conversation_ids),
+                },
+            )
+            return "blocked"
+        journal_conversation_id = next(iter(journal_conversation_ids))
+        try:
+            journal_entries = _ordered_physical_media_journals(
+                journal_entries
+            )
+        except ValueError as exc:
+            error_code = str(exc or "").strip() or (
+                "C2_MEDIA_FACT_RECOVERY_SEQUENCE_CONFLICT"
+            )
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code=error_code,
+                message=(
+                    "旧媒体动作日志的正式消息序号缺失或冲突；已暂停接单，禁止猜测恢复顺序。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id="",
+                metadata={"conversation_id": journal_conversation_id},
+            )
+            return "blocked"
+        recovery_target = WechatReadTarget(
+            conversation_id=journal_conversation_id,
+            rpa_session_key="",
+            display_name="",
+        )
+        unresolved = self._recover_physical_action_journals(
+            recovery_target,
+            legacy_proven_identity_migration=(
+                str(
+                    load_legacy_media_recovery(flow_id).get("decision")
+                    or ""
+                ).strip()
+                == "legacy_proven_identity_migration"
+            ),
+            restart_journal_entries=journal_entries,
+        )
+        if unresolved:
+            error_code = str(
+                unresolved[0].get("error_code")
+                or "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+            ).strip()
+            self.set_run_status("faulted")
+            save_c2_state(
+                self._inflight_finish_receipt_key(flow_id),
+                {
+                    "terminal_kind": "technical_failed",
+                    "conversation_id": journal_conversation_id,
+                    "error_code": error_code,
+                },
+            )
+            append_log(
+                "ERROR",
+                "restart_media_action_technical_failed",
+                "重启发现媒体动作结果无法唯一恢复；未转人工、未重复操作，客户端保持故障并保留证据。",
+                error_code=error_code,
+                metadata={
+                    "flow_id": flow_id,
+                    "conversation_id": journal_conversation_id,
+                    "journal_count": len(journal_entries),
+                    "identity_errors": unresolved,
+                    "handoff_created": False,
+                },
+                force_incident=True,
+            )
+            return "technical_failed"
+
+        if self._has_physical_action_journal_for_flow(flow_id):
+            media_status = self._recover_pending_media_transaction(
+                binding,
+                flow_id=flow_id,
+                conversation_id=journal_conversation_id,
+            )
+            if media_status != "settled":
+                return media_status
+
+        if self._has_physical_action_journal_for_flow(flow_id):
+            remaining_journals = self._physical_action_journals_for_flow(
+                flow_id
+            )
+            if remaining_journals and all(
+                self._action_journal_can_be_removed(payload)
+                for _path, payload in remaining_journals
+            ):
+                append_log(
+                    "WARN",
+                    "restart_action_journal_archive_retrying",
+                    "旧媒体事实已经确认，仅本地 Journal 删除暂未完成；保持心跳并在下一轮重试。",
+                    error_code="C2_ACTION_JOURNAL_ARCHIVE_RETRYABLE",
+                    metadata={
+                        "flow_id": flow_id,
+                        "conversation_id": journal_conversation_id,
+                        "journal_count": len(remaining_journals),
+                    },
+                )
+                return "retry"
+            append_log(
+                "INFO",
+                "restart_action_journal_fact_settlement_pending",
+                "重启旧媒体动作已恢复本地终态，但正式事实尚未确认；保持旧流程并继续现有恢复协议。",
+                error_code="RUNTIME_INFLIGHT_ACTION_JOURNAL_PENDING",
+                metadata={
+                    "flow_id": flow_id,
+                    "conversation_id": journal_conversation_id,
+                },
+            )
+            return "blocked"
+        return "settled"
+
+    @staticmethod
+    def _quarantine_reported_restart_journals(
+        *,
+        journal_entries: list[tuple[Path, dict[str, Any]]],
+        identity_errors: list[dict[str, Any]],
+    ) -> None:
+        """Make a reported identity ambiguity a finite local terminal.
+
+        The idempotent failure-gate Outbox owns any remaining backend retry.
+        The physical Journal stays on disk as the no-repeat audit record, but
+        must no longer hold the global flow barrier after that gate is
+        confirmed.  Items with a committed source identity are never changed.
+        """
+
+        unresolved_transaction_ids = {
+            str(item.get("transaction_id") or "").strip()
+            for item in identity_errors
+            if isinstance(item, dict)
+            and str(item.get("transaction_id") or "").strip()
+        }
+        for path, raw_payload in journal_entries:
+            transaction_id = str(
+                raw_payload.get("transaction_id") or ""
+            ).strip()
+            if (
+                unresolved_transaction_ids
+                and transaction_id not in unresolved_transaction_ids
+            ):
+                continue
+            items = (
+                raw_payload.get("items")
+                if isinstance(raw_payload.get("items"), dict)
+                else {}
+            )
+            action_kind = str(
+                raw_payload.get("action_kind") or "media"
+            ).strip()
+            for item_id, raw_item in items.items():
+                if (
+                    not isinstance(raw_item, dict)
+                    or str(raw_item.get("source_message_key") or "").strip()
+                    or not action_journal_item_has_formed_fact(raw_item)
+                ):
+                    continue
+                terminal_payload = (
+                    dict(raw_item.get("terminal_payload") or {})
+                    if isinstance(raw_item.get("terminal_payload"), dict)
+                    else {}
+                )
+                update_action_journal_item(
+                    path,
+                    journal_item_id=str(item_id),
+                    action_phase="quarantined",
+                    business_state="failed",
+                    business_result_confirmed=False,
+                    error_code=(
+                        "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                        if action_kind == "image"
+                        else "C2_VOICE_RESULT_AMBIGUOUS"
+                    ),
+                    terminal_payload={
+                        **terminal_payload,
+                        "state": "quarantined",
+                        "media_action_terminal": (
+                            MediaActionTerminal.TECHNICAL_FAILED.value
+                        ),
+                        "identity_gate_reported": True,
+                        "reason": "restart_identity_unresolved_reported",
+                    },
+                )
 
     def _finish_inflight_flow(
         self,
@@ -2015,7 +4877,13 @@ class TaskRunner:
                 raise RuntimeError("RUNTIME_INFLIGHT_C2_ACTION_JOURNAL_PENDING")
             if self._has_physical_action_journal_for_flow(flow_id):
                 raise RuntimeError("RUNTIME_INFLIGHT_ACTION_JOURNAL_PENDING")
-        if has_c2_ledger_for_origin_read_run_id(flow_id, pending_only=True):
+        if (
+            terminal_kind != "technical_failed"
+            and has_c2_ledger_for_origin_read_run_id(
+                flow_id,
+                pending_only=True,
+            )
+        ):
             raise RuntimeError("RUNTIME_INFLIGHT_C2_LEDGER_PENDING")
         if terminal_kind == "read_confirmed" and has_pending_reply_send_ack_outbox():
             raise RuntimeError("RUNTIME_INFLIGHT_SENT_ACK_PENDING")
@@ -2057,6 +4925,611 @@ class TaskRunner:
             self._restart_recovery_flow_id = None
         self._request_task_wake_if_safe(reason="inflight_flow_finished")
 
+    def _pause_for_restart_flow_reconciliation(
+        self,
+        binding: Binding,
+        *,
+        error_code: str,
+        message: str,
+        local_flow_id: str,
+        backend_flow_id: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Fail visibly when two durable flow authorities cannot be aligned."""
+
+        signature = (
+            str(error_code or "").strip(),
+            str(local_flow_id or "").strip(),
+            str(backend_flow_id or "").strip(),
+        )
+        if self._restart_flow_reconciliation_incident != signature:
+            append_log(
+                "ERROR",
+                "restart_inflight_flow_reconciliation_failed",
+                message,
+                error_code=signature[0],
+                metadata={
+                    "local_flow_id": signature[1],
+                    "backend_flow_id": signature[2],
+                    **dict(metadata or {}),
+                },
+                force_incident=True,
+            )
+            self._restart_flow_reconciliation_incident = signature
+        self.on_error(message)
+        if binding.run_status == "running":
+            self.set_run_status("paused")
+
+    def _restart_flow_conversation_ids(
+        self,
+        flow_id: str,
+        *,
+        receipt: dict[str, Any] | None = None,
+        journal_entries: list[tuple[Path, dict[str, Any]]] | None = None,
+    ) -> list[str]:
+        ids = set(c2_flow_conversation_ids(flow_id))
+        receipt_conversation_id = str(
+            (receipt or {}).get("conversation_id") or ""
+        ).strip()
+        if receipt_conversation_id:
+            ids.add(receipt_conversation_id)
+        for _path, payload in journal_entries or []:
+            conversation_id = str(
+                payload.get("conversation_id") or ""
+            ).strip()
+            if conversation_id:
+                ids.add(conversation_id)
+        return sorted(ids)
+
+    def _local_restart_flow_blocker(self, flow_id: str) -> str:
+        if has_pending_c2_outbox_for_read_run_id(flow_id):
+            return "RUNTIME_INFLIGHT_C2_OUTBOX_PENDING"
+        if has_c2_action_journal_for_origin_read_run_id(flow_id):
+            return "RUNTIME_INFLIGHT_C2_ACTION_JOURNAL_PENDING"
+        if self._has_physical_action_journal_for_flow(flow_id):
+            return "RUNTIME_INFLIGHT_ACTION_JOURNAL_PENDING"
+        if has_c2_ledger_for_origin_read_run_id(flow_id, pending_only=True):
+            return "RUNTIME_INFLIGHT_C2_LEDGER_PENDING"
+        if has_pending_reply_send_ack_for_task_id(flow_id):
+            return "RUNTIME_INFLIGHT_SENT_ACK_PENDING"
+        return ""
+
+    def _clear_restart_flow_after_legacy_settlement(
+        self,
+        *,
+        flow_id: str,
+    ) -> None:
+        """Release only the old flow pointer; never change operator pause."""
+
+        finish_runtime_flow(flow_id)
+        clear_c2_state(self._inflight_finish_receipt_key(flow_id))
+        if self.api.inflight_flow_id == flow_id:
+            self.api.inflight_flow_id = None
+        self._backend_inflight_flow_state = {}
+        self._restart_recovery_flow_id = None
+        self._restart_backend_probe_pending = False
+        self._restart_flow_reconciliation_incident = None
+        self._request_task_wake_if_safe(
+            reason="legacy_media_recovery_settled"
+        )
+
+    @staticmethod
+    def _archive_proven_legacy_migration_if_ready(flow_id: str) -> None:
+        state = load_legacy_media_recovery(flow_id)
+        if (
+            str(state.get("decision") or "").strip()
+            != "legacy_proven_identity_migration"
+            or state.get("status") == "archived"
+        ):
+            return
+        archive_legacy_media_flow_records(
+            flow_id,
+            legacy_record_digest=str(
+                state.get("legacy_record_digest") or ""
+            ).strip(),
+            resolution="legacy_proven_identity_migration",
+        )
+
+    def _settle_orphaned_local_restart_flow(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+    ) -> None:
+        """Settle a local flow whose authoritative backend record is gone.
+
+        The backend empty state is authoritative for flow ownership, but it
+        does not authorize dropping local message facts. Physical Journals
+        are recovered first and every local durable blocker must be clear
+        before the stale runtime marker is removed.
+        """
+
+        journal_entries = self._physical_action_journals_for_flow(flow_id)
+        receipt = load_c2_state(self._inflight_finish_receipt_key(flow_id))
+        flow_kind = str(
+            load_runtime_control().get("inflight_flow_kind") or ""
+        ).strip()
+        if flow_kind != "c2_read":
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_TASK_BACKEND_STATE_MISSING",
+                message=(
+                    "本地仍有任务流程，但后端已无对应在途登记；已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id="",
+                metadata={"flow_kind": flow_kind or "unknown"},
+            )
+            return
+        conversation_ids = self._restart_flow_conversation_ids(
+            flow_id,
+            receipt=receipt,
+            journal_entries=journal_entries,
+        )
+        permanent_outbox_error = (
+            c2_outbox_capability_error_for_read_run_id(flow_id)
+        )
+        if (
+            str(receipt.get("terminal_kind") or "").strip()
+            == "technical_failed"
+            and permanent_outbox_error
+        ):
+            # The immutable malformed Outbox remains quarantined for
+            # diagnosis.  With no authoritative backend Flow left, however,
+            # its already-persisted technical failure must be a finite local
+            # terminal rather than a permanent fake ``draining`` state.
+            finish_runtime_flow(flow_id)
+            clear_c2_state(self._inflight_finish_receipt_key(flow_id))
+            if self.api.inflight_flow_id == flow_id:
+                self.api.inflight_flow_id = None
+            self._backend_inflight_flow_state = {}
+            self._restart_recovery_flow_id = None
+            self._restart_backend_probe_pending = False
+            self._restart_flow_reconciliation_incident = None
+            append_log(
+                "ERROR",
+                "restart_orphaned_outbox_technical_failure_settled",
+                "旧版不兼容 Outbox 已隔离；已结束无后端所有者的旧 Flow，保留原始事实并停止接单。",
+                error_code=permanent_outbox_error,
+                metadata={
+                    "flow_id": flow_id,
+                    "conversation_ids": conversation_ids,
+                    "outbox_preserved": True,
+                    "http_retried": False,
+                },
+            )
+            return
+        legacy_status = self._settle_legacy_media_recovery(
+            binding,
+            flow_id=flow_id,
+            journal_entries=journal_entries,
+            conversation_ids=conversation_ids,
+        )
+        if legacy_status in {"retry", "blocked"}:
+            return
+        if legacy_status == "settled":
+            self._clear_restart_flow_after_legacy_settlement(
+                flow_id=flow_id
+            )
+            return
+        if len(conversation_ids) > 1:
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_LOCAL_FLOW_SCOPE_CONFLICT",
+                message=(
+                    "本地旧流程关联了多个客户，已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id="",
+                metadata={"conversation_ids": conversation_ids},
+            )
+            return
+        conversation_id = conversation_ids[0] if conversation_ids else ""
+        if journal_entries:
+            media_status = self._recover_restart_physical_action_journals(
+                binding,
+                flow_id=flow_id,
+                conversation_id=conversation_id,
+            )
+            if media_status == "retry":
+                # A complete immutable Outbox now owns delivery.  Keep the
+                # worker running so the normal retry clock can settle it;
+                # the physical Journal remains as crash evidence until the
+                # backend confirms every source key.
+                return
+            if media_status == "blocked":
+                if binding.run_status != "paused":
+                    self._pause_for_restart_flow_reconciliation(
+                        binding,
+                        error_code=(
+                            "RUNTIME_INFLIGHT_ACTION_JOURNAL_PENDING"
+                        ),
+                        message=(
+                            "旧媒体动作日志无法自动结算；已暂停接单并保留现场。"
+                        ),
+                        local_flow_id=flow_id,
+                        backend_flow_id="",
+                        metadata={"conversation_id": conversation_id},
+                    )
+                return
+        if (
+            conversation_id
+            and has_c2_action_journal_for_origin_read_run_id(flow_id)
+        ):
+            try:
+                self._recover_c2_action_journal(
+                    WechatReadTarget(
+                        conversation_id=conversation_id,
+                        rpa_session_key="",
+                        display_name="",
+                    )
+                )
+            except Exception as exc:
+                self._pause_for_restart_flow_reconciliation(
+                    binding,
+                    error_code="C2_ACTION_JOURNAL_RECOVERY_FAILED",
+                    message=(
+                        "旧 C2 结果日志无法恢复到账本；已暂停接单并保留现场。"
+                    ),
+                    local_flow_id=flow_id,
+                    backend_flow_id="",
+                    metadata={
+                        "conversation_id": conversation_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                return
+        if (
+            conversation_id
+            and not has_pending_c2_outbox_for_read_run_id(flow_id)
+            and has_c2_ledger_for_origin_read_run_id(
+                flow_id,
+                pending_only=True,
+            )
+        ):
+            waiting_entries = [
+                entry
+                for entry in list_c2_ledger_entries(
+                    conversation_id,
+                    ingest_state="waiting",
+                )
+                if str(entry.get("origin_read_run_id") or "").strip()
+                == flow_id
+            ]
+            waiting_types = {
+                str(entry.get("message_type") or "").strip().lower()
+                for entry in waiting_entries
+            }
+            unsupported_types = waiting_types - {"voice", "image"}
+            if not waiting_entries or unsupported_types:
+                self._pause_for_restart_flow_reconciliation(
+                    binding,
+                    error_code="C2_LEDGER_RECOVERY_EVIDENCE_INCOMPLETE",
+                    message=(
+                        "旧等待账本无法重建完整媒体事实；已暂停接单并保留现场。"
+                    ),
+                    local_flow_id=flow_id,
+                    backend_flow_id="",
+                    metadata={
+                        "conversation_id": conversation_id,
+                        "message_types": sorted(waiting_types),
+                    },
+                )
+                return
+            media_status = self._recover_pending_media_transaction(
+                binding,
+                flow_id=flow_id,
+                conversation_id=conversation_id,
+            )
+            if media_status != "settled":
+                return
+        blocker = self._local_restart_flow_blocker(flow_id)
+        if blocker:
+            if blocker != "RUNTIME_INFLIGHT_C2_OUTBOX_PENDING":
+                self._pause_for_restart_flow_reconciliation(
+                    binding,
+                    error_code=blocker,
+                    message=(
+                        "旧流程仍有未结算事实；已暂停接单并继续无界面恢复。"
+                    ),
+                    local_flow_id=flow_id,
+                    backend_flow_id="",
+                    metadata={"conversation_id": conversation_id},
+                )
+            return
+        self._archive_proven_legacy_migration_if_ready(flow_id)
+        finish_runtime_flow(flow_id)
+        clear_c2_state(self._inflight_finish_receipt_key(flow_id))
+        if self.api.inflight_flow_id == flow_id:
+            self.api.inflight_flow_id = None
+        self._backend_inflight_flow_state = {}
+        self._restart_recovery_flow_id = None
+        self._restart_backend_probe_pending = False
+        self._restart_flow_reconciliation_incident = None
+        append_log(
+            "WARN",
+            "restart_orphaned_local_flow_settled",
+            "后端已无对应在途流程；本地事实结算完成后已清除旧流程并恢复接单。",
+            metadata={
+                "flow_id": flow_id,
+                "conversation_id": conversation_id,
+                "backend_flow_state": "empty",
+            },
+        )
+        self._request_task_wake_if_safe(
+            reason="orphaned_local_inflight_flow_settled"
+        )
+
+    def _reconcile_restart_inflight_flow(
+        self,
+        binding: Binding,
+    ) -> bool:
+        """Reconcile the complete local/backend restart-flow state matrix."""
+
+        control = load_runtime_control()
+        local_flow_id = str(
+            control.get("inflight_flow_id") or ""
+        ).strip()
+        backend_flow_id = str(
+            self._backend_inflight_flow_state.get("flow_id") or ""
+        ).strip()
+        backend_status = str(
+            self._backend_inflight_flow_state.get("status") or ""
+        ).strip()
+        persisted_fault = (
+            load_c2_state(
+                self._restart_recovery_fault_key(local_flow_id)
+            )
+            if local_flow_id
+            else {}
+        )
+        if persisted_fault:
+            self._settle_persisted_restart_recovery_fault(
+                binding,
+                flow_id=local_flow_id,
+                backend_flow_id=backend_flow_id,
+                fault=persisted_fault,
+            )
+            return False
+        if not local_flow_id:
+            if self._restart_recovery_flow_id:
+                self._pause_for_restart_flow_reconciliation(
+                    binding,
+                    error_code="RUNTIME_INFLIGHT_LOCAL_POINTER_MISSING",
+                    message=(
+                        "启动时发现的旧流程已失去 SQLite 主记录；已暂停接单并保留现场。"
+                    ),
+                    local_flow_id="",
+                    backend_flow_id=backend_flow_id,
+                    metadata={
+                        "restart_flow_id": self._restart_recovery_flow_id,
+                        "backend_status": backend_status,
+                    },
+                )
+                return False
+            if self._restart_backend_probe_pending and backend_flow_id:
+                self._pause_for_restart_flow_reconciliation(
+                    binding,
+                    error_code="RUNTIME_INFLIGHT_LOCAL_STATE_MISSING",
+                    message=(
+                        "后端仍有在途流程，但客户端缺少对应本地状态；已暂停接单并保留现场。"
+                    ),
+                    local_flow_id="",
+                    backend_flow_id=backend_flow_id,
+                    metadata={"backend_status": backend_status},
+                )
+                self._restart_backend_probe_pending = False
+                return False
+            self._restart_backend_probe_pending = False
+            self._restart_flow_reconciliation_incident = None
+            return True
+        if not self._restart_recovery_flow_id:
+            # This flow was created after the current process started. The
+            # live owner, not the restart-only reconciler, must finish it.
+            self._restart_backend_probe_pending = False
+            return True
+        if (
+            self._restart_recovery_flow_id
+            and self._restart_recovery_flow_id != local_flow_id
+        ):
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_LOCAL_POINTER_MISMATCH",
+                message=(
+                    "客户端内存与 SQLite 的旧流程编号不一致；已暂停接单并保留现场。"
+                ),
+                local_flow_id=local_flow_id,
+                backend_flow_id=backend_flow_id,
+                metadata={
+                    "restart_flow_id": self._restart_recovery_flow_id,
+                },
+            )
+            return False
+        self._restart_backend_probe_pending = False
+        if not backend_flow_id:
+            self._settle_orphaned_local_restart_flow(
+                binding,
+                flow_id=local_flow_id,
+            )
+            return True
+        if backend_flow_id != local_flow_id:
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_FLOW_ID_MISMATCH",
+                message=(
+                    "客户端与后端的在途流程编号不一致；已暂停接单并保留现场。"
+                ),
+                local_flow_id=local_flow_id,
+                backend_flow_id=backend_flow_id,
+                metadata={"backend_status": backend_status},
+            )
+            return False
+        if backend_status not in {"active", "draining"}:
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_BACKEND_STATE_INVALID",
+                message=(
+                    "后端在途流程状态无法确认；已暂停接单并保留现场。"
+                ),
+                local_flow_id=local_flow_id,
+                backend_flow_id=backend_flow_id,
+                metadata={"backend_status": backend_status},
+            )
+            return False
+        self.api.inflight_flow_id = local_flow_id
+        self._restart_flow_reconciliation_incident = None
+        self._finish_restart_recovery_flow_if_settled(binding)
+        return True
+
+    @staticmethod
+    def _restart_recovery_fault_key(flow_id: str) -> str:
+        return f"restart_recovery_fault_v1:{str(flow_id or '').strip()}"
+
+    def _settle_persisted_restart_recovery_fault(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+        backend_flow_id: str,
+        fault: dict[str, Any],
+    ) -> None:
+        """Keep heartbeats alive while a permanent restart fault is terminal."""
+
+        if binding.run_status != "faulted":
+            self.set_run_status("faulted")
+        error_code = str(
+            fault.get("error_code") or "RUNTIME_INFLIGHT_RECOVERY_FAILED"
+        ).strip()
+        conversation_id = str(
+            fault.get("conversation_id") or ""
+        ).strip()
+        if not backend_flow_id:
+            finish_runtime_flow(flow_id)
+            clear_c2_state(self._inflight_finish_receipt_key(flow_id))
+            self._restart_recovery_flow_id = None
+            self._restart_backend_probe_pending = False
+            self.api.inflight_flow_id = None
+            return
+        if backend_flow_id != flow_id:
+            return
+        try:
+            self._finish_inflight_flow(
+                binding,
+                flow_id,
+                terminal_kind="technical_failed",
+                conversation_id=conversation_id or None,
+                error_code=error_code,
+            )
+        except Exception as exc:
+            append_log(
+                "WARN",
+                "restart_recovery_fault_finish_retrying",
+                "重启恢复已进入持久化技术故障，后端 Flow 终态暂未确认；心跳继续并稍后重试。",
+                error_code="RUNTIME_INFLIGHT_FINISH_FAILED",
+                metadata={
+                    "flow_id": flow_id,
+                    "source_error_code": error_code,
+                    "error_type": type(exc).__name__,
+                },
+            )
+
+    def _handle_restart_recovery_exception(
+        self,
+        binding: Binding,
+        exc: Exception,
+    ) -> None:
+        """Convert a restart reconciler exception into a finite safe state."""
+
+        control = load_runtime_control()
+        flow_id = str(
+            control.get("inflight_flow_id")
+            or self._restart_recovery_flow_id
+            or ""
+        ).strip()
+        raw_error = str(exc or "").strip()
+        candidate = raw_error.split(":", 1)[0].strip()
+        legacy_recovery = (
+            load_legacy_media_recovery(flow_id) if flow_id else {}
+        )
+        if (
+            str(legacy_recovery.get("status") or "").strip()
+            == "backend_confirmed"
+        ):
+            # The remote fact has already reached its idempotent terminal.
+            # A local archive/cleanup failure is therefore safe to retry and
+            # must neither report the fact twice nor permanently fault the
+            # Worker.  Keeping the old Flow pointer blocks new work until the
+            # next heartbeat-driven reconciliation finishes the archive.
+            append_log(
+                "WARN",
+                "restart_recovery_local_archive_retrying",
+                "旧媒体事实已由后端确认，但本地归档暂未完成；保留旧 Flow 并在下一轮重试。",
+                error_code="LEGACY_MEDIA_LOCAL_ARCHIVE_RETRYABLE",
+                metadata={
+                    "flow_id": flow_id,
+                    "error_type": type(exc).__name__,
+                    "error_detail": raw_error,
+                    "backend_fact_already_confirmed": True,
+                    "heartbeat_thread_terminated": False,
+                },
+            )
+            return
+        error_code = (
+            candidate
+            if candidate in {
+                "C2_LEDGER_TERMINAL_CONFLICT",
+                "ITEM_OUTCOME_TERMINAL_CONFLICT",
+            }
+            else "RUNTIME_INFLIGHT_RECOVERY_FAILED"
+        )
+        conversation_ids = (
+            self._restart_flow_conversation_ids(flow_id)
+            if flow_id
+            else []
+        )
+        conversation_id = (
+            conversation_ids[0] if len(conversation_ids) == 1 else ""
+        )
+        fault = {
+            "schema_version": 1,
+            "flow_id": flow_id,
+            "conversation_id": conversation_id or None,
+            "error_code": error_code,
+            "error_type": type(exc).__name__,
+            "error_detail": raw_error,
+            "technical_failed": True,
+            "wechat_action_repeated": False,
+            "created_at": self._utc_now_iso(),
+        }
+        if flow_id:
+            save_c2_state(
+                self._restart_recovery_fault_key(flow_id),
+                fault,
+            )
+            save_c2_state(
+                self._inflight_finish_receipt_key(flow_id),
+                {
+                    "terminal_kind": "technical_failed",
+                    "conversation_id": conversation_id or None,
+                    "error_code": error_code,
+                },
+            )
+        self.set_run_status("faulted")
+        append_log(
+            "ERROR",
+            "restart_recovery_technical_failed",
+            "旧流程恢复出现不可自动裁决的本地终态冲突；已停止接单但保留心跳，且未重复操作微信。",
+            error_code=error_code,
+            metadata={
+                **fault,
+                "backend_flow_id": str(
+                    self._backend_inflight_flow_state.get("flow_id") or ""
+                ).strip(),
+                "heartbeat_thread_terminated": False,
+            },
+            force_incident=True,
+        )
+
     def _finish_restart_recovery_flow_if_settled(
         self,
         binding: Binding,
@@ -2081,15 +5554,112 @@ class TaskRunner:
             load_runtime_control().get("inflight_flow_kind") or ""
         ).strip()
         receipt = load_c2_state(self._inflight_finish_receipt_key(flow_id))
+        journal_entries = self._physical_action_journals_for_flow(flow_id)
+        conversation_ids = self._restart_flow_conversation_ids(
+            flow_id,
+            receipt=receipt,
+            journal_entries=journal_entries,
+        )
+        legacy_status = self._settle_legacy_media_recovery(
+            binding,
+            flow_id=flow_id,
+            journal_entries=journal_entries,
+            conversation_ids=conversation_ids,
+        )
+        if legacy_status in {"retry", "blocked"}:
+            return
+        if legacy_status == "settled":
+            self._clear_restart_flow_after_legacy_settlement(
+                flow_id=flow_id
+            )
+            return
+        if len(conversation_ids) > 1:
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_LOCAL_FLOW_SCOPE_CONFLICT",
+                message=(
+                    "旧流程关联了多个客户，已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id=flow_id,
+                metadata={"conversation_ids": conversation_ids},
+            )
+            return
+        conversation_id = conversation_ids[0] if conversation_ids else ""
+        media_recovery_status = self._recover_restart_physical_action_journals(
+            binding,
+            flow_id=flow_id,
+            conversation_id=conversation_id,
+        )
+        if media_recovery_status not in {"settled", "technical_failed"}:
+            return
+        if media_recovery_status == "technical_failed":
+            # Recovery just replaced the pre-restart success/failure receipt
+            # with the authoritative technical terminal. Reload it before
+            # choosing the backend finish kind; otherwise the stale local
+            # variable can incorrectly re-enter the normal-flow blockers and
+            # leave a faulted Worker holding the old Flow forever.
+            receipt = load_c2_state(
+                self._inflight_finish_receipt_key(flow_id)
+            )
+        receipt_terminal_kind = str(
+            receipt.get("terminal_kind") or ""
+        ).strip()
+        if (
+            media_recovery_status != "technical_failed"
+            and receipt_terminal_kind != "technical_failed"
+            and self._local_restart_flow_blocker(flow_id)
+        ):
+            return
+        self._archive_proven_legacy_migration_if_ready(flow_id)
         terminal_kind = str(receipt.get("terminal_kind") or "").strip()
         if flow_kind in {"task", "chat_reply"}:
             terminal_kind = "task_terminal"
+        elif terminal_kind not in {
+            "read_confirmed",
+            "failed_before_message_action",
+            "read_failed_no_fact",
+            "technical_failed",
+        } and flow_kind == "c2_read" and conversation_id:
+            durable_read_artifact_exists = bool(
+                journal_entries
+                or c2_flow_conversation_ids(flow_id)
+            )
+            terminal_kind = (
+                "read_confirmed"
+                if durable_read_artifact_exists
+                else "read_failed_no_fact"
+            )
+            receipt = {
+                "terminal_kind": terminal_kind,
+                "conversation_id": conversation_id,
+                "error_code": (
+                    None
+                    if terminal_kind == "read_confirmed"
+                    else "RUNTIME_INFLIGHT_FINISH_RECEIPT_MISSING"
+                ),
+            }
+            save_c2_state(
+                self._inflight_finish_receipt_key(flow_id),
+                receipt,
+            )
         if terminal_kind not in {
             "task_terminal",
             "read_confirmed",
             "failed_before_message_action",
             "read_failed_no_fact",
+            "technical_failed",
         }:
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_FINISH_RECEIPT_MISSING",
+                message=(
+                    "旧 C2 流程缺少可验证的客户和结束凭证；已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id=flow_id,
+                metadata={"flow_kind": flow_kind},
+            )
             return
         try:
             self._finish_inflight_flow(
@@ -2097,7 +5667,9 @@ class TaskRunner:
                 flow_id,
                 terminal_kind=terminal_kind,
                 conversation_id=(
-                    str(receipt.get("conversation_id") or "").strip()
+                    str(
+                        receipt.get("conversation_id") or conversation_id
+                    ).strip()
                     or None
                 ),
                 error_code=(
@@ -2112,11 +5684,21 @@ class TaskRunner:
                 error_code="RUNTIME_INFLIGHT_RECOVERY_PENDING",
                 metadata={"flow_id": flow_id, "error": str(exc)},
             )
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="RUNTIME_INFLIGHT_RECOVERY_PENDING",
+                message=(
+                    "旧流程尚未达到可验证终态；已暂停接单并继续执行无界面结算。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id=flow_id,
+                metadata={"error": str(exc)},
+            )
 
     def _apply_local_run_status(self, run_status: str) -> None:
         if not self.binding:
             return
-        if run_status == "paused":
+        if run_status in {"paused", "faulted"}:
             request_runtime_pause()
         else:
             clear_runtime_pause()
@@ -2140,10 +5722,15 @@ class TaskRunner:
                 )
         except Exception as exc:
             self.run_status_sync_error = str(exc)
+            pending_label = (
+                "客户端故障状态"
+                if pending == "faulted"
+                else "暂停状态"
+            )
             append_log(
                 "WARN",
                 "run_status_sync_retry_failed",
-                "本地已停止接收新工作，但暂停状态尚未同步到后端；当前在途流程仍按原凭证安全收口。",
+                f"本地已停止接收新工作，但{pending_label}尚未同步到后端；当前在途流程仍按原凭证安全收口。",
                 error_code="RUN_STATUS_SYNC_FAILED",
                 metadata={"requested_run_status": pending, "error": str(exc)},
             )
@@ -2162,16 +5749,16 @@ class TaskRunner:
     def set_run_status(self, run_status: str) -> bool:
         if not self.binding:
             return False
-        if run_status not in {"running", "paused"}:
+        if run_status not in {"running", "paused", "faulted"}:
             self.on_error("接单状态无效。")
             return False
         if run_status == "running" and emergency_stop_requested():
             self.on_error("客户端已触发紧急停止，请重启后再开始接单。")
             return False
-        if run_status == "paused":
+        if run_status in {"paused", "faulted"}:
             # Pause drains the registered flow. Emergency stop remains the
             # separate fail-safe for not-yet-started physical actions.
-            self._apply_local_run_status("paused")
+            self._apply_local_run_status(run_status)
         try:
             profile = self.api.set_run_status(self.binding, run_status)
             if profile.run_status != run_status:
@@ -2189,22 +5776,51 @@ class TaskRunner:
                 self._request_task_wake_if_safe(
                     reason="backend_run_status_running"
                 )
-            append_log("INFO", "run_status_changed", "开始接单。" if run_status == "running" else "暂停接单。")
+            append_log(
+                "ERROR" if run_status == "faulted" else "INFO",
+                "run_status_changed",
+                (
+                    "开始接单。"
+                    if run_status == "running"
+                    else "客户端故障，已停止接单。"
+                    if run_status == "faulted"
+                    else "暂停接单。"
+                ),
+            )
             return True
         except Exception as exc:
-            if run_status == "paused":
-                self._pending_run_status_sync = "paused"
+            if run_status in {"paused", "faulted"}:
+                self._pending_run_status_sync = run_status
                 self.run_status_sync_error = str(exc)
+                is_faulted = run_status == "faulted"
                 self.on_error(
-                    "本地已停止接收新工作；暂停状态尚未同步到后端，"
-                    "当前客户仍会安全处理完，后端状态将自动重试同步。"
+                    (
+                        "本地已进入客户端故障状态；后端故障状态尚未同步，"
+                        "客户端保持故障并自动重试同步。"
+                    )
+                    if is_faulted
+                    else (
+                        "本地已停止接收新工作；暂停状态尚未同步到后端，"
+                        "当前客户仍会安全处理完，后端状态将自动重试同步。"
+                    )
                 )
                 append_log(
                     "WARN",
-                    "run_status_pause_sync_pending",
-                    "本地新工作门禁已生效，后端暂停同步失败并进入自动重试。",
+                    (
+                        "run_status_fault_sync_pending"
+                        if is_faulted
+                        else "run_status_pause_sync_pending"
+                    ),
+                    (
+                        "本地客户端故障门禁已生效，后端故障状态同步失败并进入自动重试。"
+                        if is_faulted
+                        else "本地新工作门禁已生效，后端暂停同步失败并进入自动重试。"
+                    ),
                     error_code="RUN_STATUS_SYNC_FAILED",
-                    metadata={"error": str(exc)},
+                    metadata={
+                        "requested_run_status": run_status,
+                        "error": str(exc),
+                    },
                 )
             else:
                 self._apply_local_run_status("paused")
@@ -2314,12 +5930,30 @@ class TaskRunner:
                 current_step=self.current_step,
                 local_lock_summary=local_lock,
             )
-            if self._pending_run_status_sync == "paused":
-                if profile.run_status == "paused":
+            if binding.run_status == "faulted":
+                # A locally persisted technical fault is authoritative until
+                # an explicit operator transition succeeds.  Heartbeat may
+                # carry a stale remote running/paused value while the status
+                # endpoint or old-Flow finalization endpoint is unavailable;
+                # that stale projection must never downgrade the local fault.
+                if profile.run_status == "faulted":
+                    if self._pending_run_status_sync == "faulted":
+                        self._pending_run_status_sync = None
+                        self.run_status_sync_error = None
+                else:
+                    profile.run_status = "faulted"
+                    self._pending_run_status_sync = "faulted"
+                    if not self.run_status_sync_error:
+                        self.run_status_sync_error = (
+                            "后端尚未确认客户端故障状态"
+                        )
+            elif self._pending_run_status_sync in {"paused", "faulted"}:
+                pending_run_status = self._pending_run_status_sync
+                if profile.run_status == pending_run_status:
                     self._pending_run_status_sync = None
                     self.run_status_sync_error = None
                 else:
-                    profile.run_status = "paused"
+                    profile.run_status = pending_run_status
             elif profile.run_status != binding.run_status:
                 # The run-status endpoint is authoritative. In particular, an
                 # operator pause must not be overwritten by the next heartbeat
@@ -2355,6 +5989,25 @@ class TaskRunner:
             append_log("ERROR", "heartbeat_failed", str(exc))
             return
 
+        # A persisted pre-restart flow owns its Journal recovery.  Run that
+        # recovery before the global new-work barrier: an image Journal is
+        # itself part of that barrier, so checking the barrier first would make
+        # the recovery entry unreachable.  This path is evidence-only and may
+        # finish the old flow; it never performs a WeChat UI action.
+        try:
+            restart_flow_ready = self._reconcile_restart_inflight_flow(
+                binding
+            )
+        except Exception as exc:
+            # Restart recovery runs after the heartbeat.  A corrupt or
+            # contradictory durable record must stop new work, but it must
+            # never terminate the background loop and therefore silently
+            # stop all future heartbeats.
+            self._handle_restart_recovery_exception(binding, exc)
+            return
+        if not restart_flow_ready:
+            return
+
         # All new WeChat work shares one durable transaction barrier. Do not
         # pull add_friend/chat_reply while message facts or sent_ack are pending.
         if (
@@ -2365,8 +6018,6 @@ class TaskRunner:
             )
         ):
             return
-
-        self._finish_restart_recovery_flow_if_settled(binding)
 
         if (
             self._can_start_new_flow(binding)
@@ -2674,6 +6325,7 @@ class TaskRunner:
         *,
         task_id: str,
         source_error_code: str,
+        evidence: dict[str, Any] | None = None,
     ) -> bool:
         """Make a pre-send read failure durable before C2 may scan again."""
 
@@ -2685,18 +6337,33 @@ class TaskRunner:
             append_log(
                 "ERROR",
                 "c3_pre_send_failure_task_missing",
-                "发送前复读失败，但批次没有可结算的 chat_reply 任务；已暂停接单，禁止 C2 扫描重新介入。",
+                "发送前复读失败，但批次没有可结算的 chat_reply 任务；已停止接单，禁止 C2 扫描重新介入。",
                 error_code="C3_REPLY_TASK_MISSING",
                 metadata={"source_error_code": normalized_source_error},
                 force_incident=True,
             )
-            self.set_run_status("paused")
+            self.set_run_status(
+                "faulted"
+                if normalized_source_error
+                in {PRE_SEND_LAYOUT_ERROR, PRE_SEND_FACT_CHECKPOINT_ERROR}
+                else "paused"
+            )
             return False
+        final_error_code = (
+            normalized_source_error
+            if normalized_source_error
+            in {
+                *PRE_SEND_REIDENTIFICATION_ERRORS,
+                PRE_SEND_LAYOUT_ERROR,
+                PRE_SEND_FACT_CHECKPOINT_ERROR,
+            }
+            else "C2_REPLY_CONTEXT_RECOVERY_FAILED"
+        )
         try:
             self.api.fail_task(
                 binding,
                 normalized_task_id,
-                "C2_REPLY_CONTEXT_RECOVERY_FAILED",
+                final_error_code,
                 "pre_send_refresh",
                 normalized_source_error,
             )
@@ -2713,15 +6380,59 @@ class TaskRunner:
                 },
                 force_incident=True,
             )
-            self.set_run_status("paused")
+            self.set_run_status(
+                "faulted"
+                if final_error_code
+                in {PRE_SEND_LAYOUT_ERROR, PRE_SEND_FACT_CHECKPOINT_ERROR}
+                else "paused"
+            )
             return False
+        durable_evidence = (
+            _freeze_phase_metadata(evidence)
+            if isinstance(evidence, dict)
+            else {}
+        )
+        self._upload_evidence_best_effort(
+            binding,
+            normalized_task_id,
+            "发送前复读失败证据",
+            error_code=final_error_code,
+            evidence_path=(
+                _first_persistable_evidence_path(durable_evidence)
+                or None
+            ),
+            metadata={
+                "source_error_code": normalized_source_error,
+                "pre_send_failure_evidence": durable_evidence,
+            },
+        )
+        if final_error_code in {
+            PRE_SEND_LAYOUT_ERROR,
+            PRE_SEND_FACT_CHECKPOINT_ERROR,
+        }:
+            self.set_run_status("faulted")
+            self.on_error(
+                (
+                    "发送前事实 checkpoint 绑定无效，"
+                    "客户端已进入故障状态并停止接单。"
+                    if final_error_code == PRE_SEND_FACT_CHECKPOINT_ERROR
+                    else "微信基本布局无法建立，客户端已进入故障状态并停止接单。"
+                )
+            )
         append_log(
-            "INFO",
+            "ERROR"
+            if final_error_code
+            in {PRE_SEND_LAYOUT_ERROR, PRE_SEND_FACT_CHECKPOINT_ERROR}
+            else "INFO",
             "c3_pre_send_failure_settled",
             "发送前复读失败已在原 C2 单会话流程内结算，释放 UI 锁后不会留下待领取回复任务。",
             task_id=normalized_task_id,
-            error_code="C2_REPLY_CONTEXT_RECOVERY_FAILED",
-            metadata={"source_error_code": normalized_source_error},
+            error_code=final_error_code,
+            metadata={
+                "source_error_code": normalized_source_error,
+                "worker_faulted": final_error_code
+                in {PRE_SEND_LAYOUT_ERROR, PRE_SEND_FACT_CHECKPOINT_ERROR},
+            },
         )
         return True
 
@@ -2800,6 +6511,35 @@ class TaskRunner:
                 },
             },
         )
+        checkpoint_binding = self._bind_pre_send_fact_checkpoint(
+            status=batch_status,
+            target=target,
+        )
+        if checkpoint_binding.get("ok") is not True:
+            self._settle_chat_reply_context_failure_before_unlock(
+                binding,
+                task_id=task.id,
+                source_error_code=PRE_SEND_FACT_CHECKPOINT_ERROR,
+                evidence={
+                    "checkpoint_binding": checkpoint_binding,
+                    "batch_id": batch_id,
+                },
+            )
+            self.on_result(
+                RpaResult(
+                    ok=False,
+                    error_code=PRE_SEND_FACT_CHECKPOINT_ERROR,
+                    failure_step="pre_send_checkpoint",
+                    message=(
+                        "回复任务缺少后端冻结的有效事实 checkpoint，"
+                        "未打开微信或发送。"
+                    ),
+                    evidence_metadata={
+                        "checkpoint_binding": checkpoint_binding,
+                    },
+                )
+            )
+            return
         if not self._batch_authorization_allows_target(batch_status, target):
             self._handle_failed_result(
                 binding,
@@ -2837,6 +6577,35 @@ class TaskRunner:
                 target,
             )
 
+        calibration = (
+            self.bridge.verify_startup_layout_for_inflight_transaction()
+            if mode == "running"
+            else self.bridge.prepare_startup_layout_for_new_transaction()
+        )
+        if not calibration.get("ok"):
+            self._settle_chat_reply_context_failure_before_unlock(
+                binding,
+                task_id=task.id,
+                source_error_code=str(
+                    calibration.get("error_code")
+                    or "WECHAT_UI_STARTUP_CALIBRATION_FAILED"
+                ),
+                evidence={"startup_layout_calibration": calibration},
+            )
+            self.on_result(
+                RpaResult(
+                    ok=False,
+                    error_code=str(
+                        calibration.get("error_code")
+                        or "WECHAT_UI_STARTUP_CALIBRATION_FAILED"
+                    ),
+                    failure_step="startup_layout_calibration",
+                    message="回复事务开始前微信启动布局标定不可用，未打开会话或发送。",
+                    evidence_metadata={"startup_layout_calibration": calibration},
+                )
+            )
+            return
+
         owner = f"{binding.worker_id}:{binding.client_instance_id}:c2_reply:{task.id}"
         try:
             force_recover_stale_lock(reason="before_c2_reply_recovery")
@@ -2867,6 +6636,7 @@ class TaskRunner:
                         refresh.get("error_code")
                         or "恢复回复任务时未能安全重建当前会话"
                     ),
+                    evidence={"pre_send_refresh": refresh},
                 )
                 self.on_result(
                     RpaResult(
@@ -3406,8 +7176,8 @@ class TaskRunner:
             "context_validation": payload.get("context_validation"),
             "send_baseline": {
                 "screenshot_path": send_baseline.get("screenshot_path"),
-                "message_region_sha256": baseline_guard.get(
-                    "message_region_sha256"
+                "message_viewport_change_digest": baseline_guard.get(
+                    "message_viewport_change_digest"
                 ),
                 "sequence_sha256": baseline_guard.get("sequence_sha256"),
                 "message_count": baseline_guard.get("message_count"),
@@ -3430,6 +7200,8 @@ class TaskRunner:
     def _send_identity_frame(
         self,
         sidecar_payload: dict[str, Any],
+        *,
+        allow_empty: bool = False,
     ) -> dict[str, Any]:
         frame_token = str(
             sidecar_payload.get("frame_id")
@@ -3442,7 +7214,7 @@ class TaskRunner:
             for item in (sidecar_payload.get("observations") or [])
             if isinstance(item, dict)
         ]
-        if not frame_token or not observations:
+        if not frame_token or (not observations and not allow_empty):
             return {}
         return {
             "contract_revision": contract_revision(),
@@ -3696,10 +7468,6 @@ class TaskRunner:
             "binding_confirmed": True,
             "action_appended": True,
         }
-        post_sequence = build_post_action_observation_sequence(
-            observations,
-            confirmed_action_mapping=mapping,
-        )
         run_id = str(
             sidecar_result.get("sidecar_run_id")
             or sidecar_result.get("run_id")
@@ -3713,103 +7481,37 @@ class TaskRunner:
             f"send-post:{run_id or reply_action_id}:"
             f"{confirmation_attempt}"
         )
-        try:
-            evidence = align_committed_message_sequence(
-                pre_sequence,
-                post_sequence,
-                mapping,
-                pre_sequence_source="action_frame",
-                pre_frame_id=pre_frame_id,
-                post_frame_id=post_frame_id,
-            )
-        except (TypeError, ValueError) as exc:
-            evidence = {
-                "pre_sequence_source": "action_frame",
-                "pre_frame_id": pre_frame_id,
-                "post_frame_id": post_frame_id,
-                "alignment_status": "unresolved",
-                "candidate_alignment_count": 0,
-                "matched_pairs": [],
-                "old_tail_fully_consumed": False,
-                "new_suffix_observation_ids": [],
-                "error_code": "AI_REPLY_SEQUENCE_ALIGNMENT_INVALID",
-                "error": repr(exc),
-            }
-        new_suffix = [
-            str(value or "").strip()
-            for value in (evidence.get("new_suffix_observation_ids") or [])
-            if str(value or "").strip()
-        ]
-        if (
-            evidence.get("alignment_status") != "unique"
-            or evidence.get("old_tail_fully_consumed") is not True
-            or not new_suffix
-            or new_suffix[0] != confirmed_observation_id
-        ):
-            # The immediate Sidecar confirmation proves that this exact send
-            # action produced one unique bottom-most self bubble while the
-            # input became empty.  A newly appended bubble can clip the old
-            # viewport, and media-only history cannot prove full alignment.
-            # Commit only the action's reserved identity here.  Historical
-            # rows are deliberately not inherited from text, coordinates, or
-            # an old frame; the next authorized read must align them normally.
-            post_index = next(
-                index
-                for index, item in enumerate(post_sequence)
-                if str(item.get("post_observation_id") or "").strip()
-                == confirmed_observation_id
-            )
-            visible_prefix_ids = [
-                str(item.get("post_observation_id") or "").strip()
-                for item in post_sequence[:post_index]
-            ]
-            pre_observation_ids = [
-                str(item.get("pre_observation_id") or "").strip()
-                for item in pre_sequence
-            ]
-            prefix_is_unchanged_pre_suffix = bool(
-                all(visible_prefix_ids)
-                and len(visible_prefix_ids) <= len(pre_observation_ids)
-                and visible_prefix_ids
-                == pre_observation_ids[-len(visible_prefix_ids):]
-            )
-            if not prefix_is_unchanged_pre_suffix:
-                self._mark_possible_ai_send_alignment(
-                    conversation_id=target.conversation_id,
-                    reply_action_id=reply_action_id,
-                    reconciliation_state=(
-                        "identity_unconfirmed_possible_sent"
-                    ),
-                    sequence_alignment_evidence=evidence,
-                    physical_send_confirmed=True,
-                )
-                return False
-            history_alignment = dict(evidence)
-            evidence = {
-                "pre_sequence_source": "action_frame",
-                "pre_frame_id": pre_frame_id,
-                "post_frame_id": post_frame_id,
-                "alignment_status": "unique",
-                "candidate_alignment_count": 1,
-                "matched_pairs": [
-                    {
-                        "identity_state": "selected_action",
-                        "worker_stable_id": reserved_id,
-                        "pre_observation_id": reply_action_id,
-                        "post_observation_id": confirmed_observation_id,
-                        "pre_index": len(pre_sequence),
-                        "post_index": post_index,
-                        "match_basis": "confirmed_action",
-                    }
-                ],
-                "old_tail_fully_consumed": False,
-                "new_suffix_observation_ids": [
-                    confirmed_observation_id
-                ],
-                "confirmed_action_mapping": dict(mapping),
-                "action_identity_only": True,
-                "history_alignment_evidence": history_alignment,
-            }
+        post_index = next(
+            index
+            for index, item in enumerate(observations)
+            if str(item.get("observation_id") or "").strip()
+            == confirmed_observation_id
+        )
+        # The Sidecar receipt proves only the actual result of this send.
+        # It does not compare or inherit historical message identity.
+        evidence = {
+            "pre_sequence_source": "action_frame",
+            "pre_frame_id": pre_frame_id,
+            "post_frame_id": post_frame_id,
+            "alignment_status": "unique",
+            "candidate_alignment_count": 1,
+            "matched_pairs": [
+                {
+                    "identity_state": "selected_action",
+                    "worker_stable_id": reserved_id,
+                    "pre_observation_id": reply_action_id,
+                    "post_observation_id": confirmed_observation_id,
+                    "pre_index": len(pre_sequence),
+                    "post_index": post_index,
+                    "match_basis": "confirmed_action",
+                }
+            ],
+            "old_tail_fully_consumed": False,
+            "new_suffix_observation_ids": [confirmed_observation_id],
+            "confirmed_action_mapping": dict(mapping),
+            "action_identity_only": True,
+            "historical_identity_inherited": False,
+        }
         journal_path = self.bridge.send_transaction_journal_path(
             reply_action_id
         )
@@ -3824,12 +7526,7 @@ class TaskRunner:
                 physical_send_confirmed=True,
             )
             return False
-        confirmed_sequence_item = next(
-            item
-            for item in post_sequence
-            if str(item.get("post_observation_id") or "").strip()
-            == confirmed_observation_id
-        )
+        confirmed_sequence_item = confirmed_matches[0]
         receipt = {
             "reply_action_id": reply_action_id,
             "reply_text": str(possible.get("reply_text") or "").strip(),
@@ -4013,6 +7710,573 @@ class TaskRunner:
             f"message_identity:{target.conversation_id}", reserve
         )
 
+    def _bind_pre_send_fact_checkpoint(
+        self,
+        *,
+        status: dict[str, Any],
+        target: WechatReadTarget,
+    ) -> dict[str, Any]:
+        """Validate and durably bind one backend-frozen reply checkpoint."""
+
+        checkpoint = (
+            dict(status.get("pre_send_fact_checkpoint") or {})
+            if isinstance(status.get("pre_send_fact_checkpoint"), dict)
+            else {}
+        )
+        binding = (
+            dict(status.get("pre_send_fact_checkpoint_binding") or {})
+            if isinstance(
+                status.get("pre_send_fact_checkpoint_binding"), dict
+            )
+            else {}
+        )
+        reply_action = (
+            status.get("reply_action")
+            if isinstance(status.get("reply_action"), dict)
+            else {}
+        )
+        reply_action_id = str(reply_action.get("id") or "").strip()
+        batch_id = str(status.get("batch_id") or "").strip()
+        reason = checkpoint_binding_error(
+            checkpoint,
+            binding,
+            conversation_id=target.conversation_id,
+            batch_id=batch_id,
+            reply_action_id=reply_action_id,
+        )
+        if reason:
+            return {
+                "ok": False,
+                "error_code": PRE_SEND_FACT_CHECKPOINT_ERROR,
+                "reason": reason,
+            }
+        candidate = {
+            "schema_version": 1,
+            "checkpoint": checkpoint,
+            "binding": binding,
+        }
+
+        def persist(previous: dict[str, Any]):
+            if not previous:
+                return candidate, {"ok": True, "restored": False}
+            if pre_send_checkpoint_sha256(previous) != pre_send_checkpoint_sha256(
+                candidate
+            ):
+                return previous, {
+                    "ok": False,
+                    "error_code": PRE_SEND_FACT_CHECKPOINT_ERROR,
+                    "reason": "local_checkpoint_binding_collision",
+                }
+            return previous, {"ok": True, "restored": True}
+
+        result = update_c2_state_atomic(
+            f"pre_send_fact_checkpoint:{reply_action_id}",
+            persist,
+        )
+        if result.get("ok") is not True:
+            return result
+        if not isinstance(target.raw, dict):
+            target.raw = {}
+        target.raw["pre_send_fact_checkpoint_context"] = candidate
+        return {
+            **result,
+            "reply_action_id": reply_action_id,
+            "batch_id": batch_id,
+            "checkpoint_digest": str(
+                binding.get("checkpoint_digest") or ""
+            ).strip(),
+        }
+
+    def _expand_pre_send_continuity_context_once(
+        self,
+        *,
+        target: WechatReadTarget,
+        target_label: str,
+        locate_payload: dict[str, Any],
+        expected_confirmed_self_text: str,
+        cancel_check: Callable[[], bool] | None,
+    ) -> dict[str, Any]:
+        """Perform the single read-only continuity expansion transaction."""
+
+        context = (
+            target.raw.get("pre_send_fact_checkpoint_context")
+            if isinstance(target.raw, dict)
+            and isinstance(
+                target.raw.get("pre_send_fact_checkpoint_context"), dict
+            )
+            else {}
+        )
+        checkpoint = (
+            context.get("checkpoint")
+            if isinstance(context.get("checkpoint"), dict)
+            else {}
+        )
+        tail = [
+            item
+            for item in (checkpoint.get("committed_tail") or [])
+            if isinstance(item, dict)
+        ]
+        anchor_ids: list[str] = []
+        anchor_contents: list[str] = []
+        for item in reversed(tail):
+            if not list(item.get("strong_boundary_tokens") or []):
+                continue
+            anchor = (
+                item.get("strong_boundary_anchor")
+                if isinstance(item.get("strong_boundary_anchor"), dict)
+                else {}
+            )
+            native_id = str(
+                anchor.get("native_source_message_id") or ""
+            ).strip()
+            content = str(anchor.get("normalized_content") or "").strip()
+            if native_id:
+                anchor_ids.append(native_id)
+            if content:
+                anchor_contents.append(content)
+            if native_id or content:
+                break
+        if not (anchor_ids or anchor_contents):
+            return {
+                "ok": False,
+                "error_code": (
+                    "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                ),
+                "reason": "continuity_expansion_strong_boundary_missing",
+            }
+        max_history = max(1, len(tail))
+        expanded = self.bridge.get_messages(
+            display_name=target_label,
+            rpa_session_key="",
+            remark_code=target.remark_code or "",
+            target_mode="current",
+            expected_confirmed_self_text=expected_confirmed_self_text,
+            chat_fact_roi_ocr=False,
+            history_mode="anchor_until_found",
+            anchor_ids=anchor_ids,
+            reply_content_keys=anchor_contents,
+            max_scroll_steps=min(max_history, 16),
+            max_snapshots=min(max_history + 1, 17),
+            restore_to_latest=True,
+            max_duration_seconds=20,
+            cancel_check=cancel_check,
+        )
+        history_load = (
+            expanded.get("history_load")
+            if isinstance(expanded.get("history_load"), dict)
+            else {}
+        )
+        if (
+            expanded.get("ok") is not True
+            or history_load.get("ok") is not True
+            or history_load.get("anchor_found") is not True
+            or history_load.get("restored_to_latest") is not True
+        ):
+            return {
+                "ok": False,
+                "error_code": str(
+                    expanded.get("error_code")
+                    or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                ),
+                "reason": str(
+                    history_load.get("stopped_reason")
+                    or expanded.get("reason")
+                    or "continuity_expansion_failed"
+                ),
+                "expanded": expanded,
+            }
+        expanded_observations = expanded.get("observations")
+        if not isinstance(expanded_observations, list):
+            return {
+                "ok": False,
+                "error_code": (
+                    "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                ),
+                "reason": "continuity_expansion_observations_missing",
+                "expanded": expanded,
+            }
+        latest = self.bridge.get_messages(
+            display_name=target_label,
+            rpa_session_key="",
+            remark_code=target.remark_code or "",
+            target_mode="current",
+            expected_confirmed_self_text=expected_confirmed_self_text,
+            chat_fact_roi_ocr=CONFIG.c3_pre_send_roi_reuse_enabled,
+            max_duration_seconds=20,
+            cancel_check=cancel_check,
+        )
+        latest["target_confirmation"] = locate_payload
+        latest["authoritative_frame_source"] = "initial_read"
+        latest["ui_frame_invalidated"] = False
+        latest["continuity_context_expansion_used"] = True
+        latest["continuity_expanded_observations"] = [
+            dict(item) if isinstance(item, dict) else item
+            for item in expanded_observations
+        ]
+        latest["continuity_context_expansion_evidence"] = {
+            "schema_version": 1,
+            "anchor_ids": anchor_ids,
+            "anchor_content_count": len(anchor_contents),
+            "checkpoint_history_limit": max_history,
+            "history_load": dict(history_load),
+            "expanded_sidecar_run_id": str(
+                expanded.get("sidecar_run_id") or ""
+            ),
+            "latest_sidecar_run_id": str(
+                latest.get("sidecar_run_id") or ""
+            ),
+        }
+        return {
+            "ok": latest.get("ok") is True,
+            "error_code": str(
+                latest.get("error_code") or latest.get("state") or ""
+            ),
+            "reason": str(latest.get("reason") or ""),
+            "payload": latest,
+            "expanded": expanded,
+        }
+
+    def _expand_media_continuity_context_once(
+        self,
+        *,
+        target: WechatReadTarget,
+        target_label: str,
+        pre_payload: dict[str, Any],
+        cancel_check: Callable[[], bool] | None,
+        operation_phase: C2ReadOperationPhase,
+    ) -> dict[str, Any]:
+        """Run the one bounded, read-only media continuity expansion.
+
+        The Sidecar only scrolls, screenshots and OCRs.  This method always
+        obtains a second fresh bottom frame after the Sidecar reports that it
+        restored the viewport; neither returned payload is trusted until the
+        Worker continuity comparator verifies it.
+        """
+
+        anchor_ids, anchor_contents, max_history = (
+            _continuity_expansion_search_terms(pre_payload)
+        )
+        if not (anchor_ids or anchor_contents):
+            return {
+                "ok": False,
+                "error_code": "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
+                "reason": "continuity_expansion_strong_boundary_missing",
+            }
+        expanded = self.bridge.get_messages(
+            display_name=target_label,
+            rpa_session_key="",
+            remark_code=target.remark_code or "",
+            target_mode="current",
+            expected_confirmed_self_text=(
+                self._confirmed_ai_reply_text_for_read(target)
+            ),
+            chat_fact_roi_ocr=False,
+            history_mode="anchor_until_found",
+            anchor_ids=anchor_ids,
+            reply_content_keys=anchor_contents,
+            max_scroll_steps=min(max_history, 16),
+            max_snapshots=min(max_history + 1, 17),
+            restore_to_latest=True,
+            max_duration_seconds=20,
+            cancel_check=cancel_check,
+        )
+        history_load = (
+            expanded.get("history_load")
+            if isinstance(expanded.get("history_load"), dict)
+            else {}
+        )
+        if (
+            expanded.get("ok") is not True
+            or history_load.get("ok") is not True
+            or history_load.get("anchor_found") is not True
+            or history_load.get("restored_to_latest") is not True
+            or not isinstance(expanded.get("observations"), list)
+        ):
+            return {
+                "ok": False,
+                "error_code": str(
+                    expanded.get("error_code")
+                    or "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                ),
+                "reason": str(
+                    history_load.get("stopped_reason")
+                    or "continuity_expansion_failed"
+                ),
+                "expanded": expanded,
+            }
+        latest = self.bridge.get_messages(
+            display_name=target_label,
+            rpa_session_key="",
+            remark_code=target.remark_code or "",
+            target_mode="current",
+            expected_confirmed_self_text=(
+                self._confirmed_ai_reply_text_for_read(target)
+            ),
+            chat_fact_roi_ocr=(
+                operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                and CONFIG.c3_pre_send_roi_reuse_enabled
+            ),
+            max_duration_seconds=20,
+            cancel_check=cancel_check,
+        )
+        if latest.get("ok") is not True or not isinstance(
+            latest.get("observations"), list
+        ):
+            return {
+                "ok": False,
+                "error_code": str(
+                    latest.get("error_code")
+                    or "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                ),
+                "reason": "continuity_expansion_latest_frame_missing",
+                "expanded": expanded,
+                "latest": latest,
+            }
+        latest["continuity_context_expansion_used"] = True
+        latest["continuity_expanded_observations"] = [
+            dict(item) if isinstance(item, dict) else item
+            for item in expanded.get("observations") or []
+        ]
+        latest["continuity_context_expansion_evidence"] = {
+            "schema_version": 1,
+            "anchor_ids": anchor_ids,
+            "anchor_content_count": len(anchor_contents),
+            "checkpoint_history_limit": max_history,
+            "history_load": dict(history_load),
+            "expanded_sidecar_run_id": str(
+                expanded.get("sidecar_run_id") or ""
+            ),
+            "latest_sidecar_run_id": str(
+                latest.get("sidecar_run_id") or ""
+            ),
+        }
+        return {
+            "ok": True,
+            "payload": latest,
+            "expanded": expanded,
+        }
+
+    def _compare_pre_send_fact_checkpoint_frame(
+        self,
+        *,
+        target: WechatReadTarget,
+        sidecar_payload: dict[str, Any],
+        read_run_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Compare facts without re-running committed-message identity."""
+
+        prepared = dict(sidecar_payload)
+        context = (
+            target.raw.get("pre_send_fact_checkpoint_context")
+            if isinstance(target.raw, dict)
+            and isinstance(
+                target.raw.get("pre_send_fact_checkpoint_context"), dict
+            )
+            else {}
+        )
+        checkpoint = (
+            context.get("checkpoint")
+            if isinstance(context.get("checkpoint"), dict)
+            else {}
+        )
+        frame_id = str(
+            prepared.get("frame_id")
+            or prepared.get("sidecar_run_id")
+            or prepared.get("run_id")
+            or ""
+        ).strip()
+        send_context_guard = (
+            prepared.get("send_context_guard")
+            if isinstance(prepared.get("send_context_guard"), dict)
+            else {}
+        )
+        send_context_guard_validation = (
+            _validate_pre_send_context_guard(
+                send_context_guard,
+                prepared.get("observations"),
+            )
+        )
+        raw_observations = prepared.get("observations")
+        empty_viewport_confirmed = (
+            _confirmed_empty_business_viewport(prepared, target)
+        )
+        current_tail_complete = bool(
+            prepared.get("ok") is True
+            and frame_id
+            and isinstance(raw_observations, list)
+            and str(
+                prepared.get("authoritative_frame_source") or ""
+            ).strip()
+            in {"initial_read", "final_read"}
+            and prepared.get("ui_frame_invalidated") is not True
+            and not bool(prepared.get("history_gap"))
+            and not list(prepared.get("flow_gate_errors") or [])
+            and not list(
+                prepared.get("observation_validation_errors") or []
+            )
+            and send_context_guard_validation.get("ok") is True
+        )
+        comparison = compare_checkpoint_to_observations(
+            checkpoint,
+            (
+                list(raw_observations)
+                if isinstance(raw_observations, list)
+                else None
+            ),
+            before_frame_id=(
+                "pre-send-checkpoint:"
+                + str(
+                    (context.get("binding") or {}).get(
+                        "checkpoint_digest"
+                    )
+                    if isinstance(context.get("binding"), dict)
+                    else ""
+                ).strip()
+            ),
+            after_frame_id=f"frame:{frame_id}",
+            current_tail_complete=current_tail_complete,
+            current_empty_viewport_confirmed=empty_viewport_confirmed,
+            context_expansion_used=bool(
+                prepared.get("continuity_context_expansion_used")
+            ),
+            expanded_context_observations=(
+                list(prepared.get("continuity_expanded_observations"))
+                if isinstance(
+                    prepared.get("continuity_expanded_observations"),
+                    list,
+                )
+                else None
+            ),
+        )
+        if (
+            isinstance(raw_observations, list)
+            and not raw_observations
+            and not empty_viewport_confirmed
+        ):
+            comparison.update(
+                {
+                    "comparison_result": "checkpoint_not_continuous",
+                    "reason": "authoritative_observations_missing",
+                    "old_tail_fully_consumed": False,
+                }
+            )
+        comparison["send_context_guard_validation"] = (
+            send_context_guard_validation
+        )
+        prepared["pre_send_fact_checkpoint_comparison"] = comparison
+        if comparison.get("comparison_result") not in {
+            "checkpoint_equal",
+            "checkpoint_unique_prefix_with_suffix",
+            "checkpoint_unique_viewport_slide_with_suffix",
+        }:
+            return prepared, comparison
+
+        prefix_count = int(comparison.get("current_prefix_count") or 0)
+        prepared["pre_send_fact_checkpoint_prefix_count"] = prefix_count
+        suffix_ids = {
+            str(value or "").strip()
+            for value in (
+                comparison.get("new_suffix_observation_ids") or []
+            )
+            if str(value or "").strip()
+        }
+        if suffix_ids:
+            prepared["observations"] = [
+                {
+                    **item,
+                    "_worker_current_flow_media_candidate": True,
+                }
+                if isinstance(item, dict)
+                and str(item.get("observation_id") or "").strip()
+                in suffix_ids
+                and str(item.get("message_type") or "").strip().lower()
+                in {"voice", "image"}
+                else item
+                for item in (prepared.get("observations") or [])
+            ]
+        # The checkpoint proves only the immutable historical prefix.  Never
+        # copy durable identity onto a fresh OCR row here.  The serializer
+        # below consumes the already-made comparison decision and emits the
+        # one formal HTTP evidence shape shared by text, voice and image.
+        evidence = _checkpoint_alignment_evidence(
+            checkpoint,
+            list(prepared.get("observations") or []),
+            comparison,
+        )
+        prepared["sequence_alignment_evidence"] = evidence
+        if comparison.get("comparison_result") in {
+            "checkpoint_unique_prefix_with_suffix",
+            "checkpoint_unique_viewport_slide_with_suffix",
+        }:
+            prepared["observations"] = (
+                self._assign_sequence_new_suffix_identities(
+                    target=target,
+                    observations=list(prepared.get("observations") or []),
+                    evidence=evidence,
+                    read_run_id=read_run_id,
+                )
+            )
+        return prepared, comparison
+
+    def _validate_claim_pre_send_fact_checkpoint(
+        self,
+        *,
+        claim: ReplySendClaim,
+        target: WechatReadTarget,
+        batch_id: str,
+    ) -> dict[str, Any]:
+        """Require claim-send to repeat the exact checkpoint already bound."""
+
+        context = (
+            target.raw.get("pre_send_fact_checkpoint_context")
+            if isinstance(target.raw, dict)
+            and isinstance(
+                target.raw.get("pre_send_fact_checkpoint_context"), dict
+            )
+            else {}
+        )
+        checkpoint = (
+            claim.raw.get("pre_send_fact_checkpoint")
+            if isinstance(claim.raw, dict)
+            and isinstance(
+                claim.raw.get("pre_send_fact_checkpoint"), dict
+            )
+            else {}
+        )
+        binding = (
+            claim.raw.get("pre_send_fact_checkpoint_binding")
+            if isinstance(claim.raw, dict)
+            and isinstance(
+                claim.raw.get("pre_send_fact_checkpoint_binding"), dict
+            )
+            else {}
+        )
+        reason = checkpoint_binding_error(
+            checkpoint,
+            binding,
+            conversation_id=target.conversation_id,
+            batch_id=batch_id,
+            reply_action_id=claim.reply_action_id,
+        )
+        candidate = {
+            "schema_version": 1,
+            "checkpoint": checkpoint,
+            "binding": binding,
+        }
+        if not reason and (
+            not context
+            or pre_send_checkpoint_sha256(context)
+            != pre_send_checkpoint_sha256(candidate)
+        ):
+            reason = "claim_checkpoint_differs_from_local_binding"
+        return {
+            "ok": not bool(reason),
+            "error_code": (
+                None if not reason else PRE_SEND_FACT_CHECKPOINT_ERROR
+            ),
+            "reason": reason,
+        }
+
     def _align_initial_identity_frame(
         self,
         *,
@@ -4023,16 +8287,17 @@ class TaskRunner:
         """Align the first frame with the authoritative backend checkpoint."""
 
         prepared = dict(sidecar_payload)
-        observations = collapse_same_frame_voice_aliases(
-            list(prepared.get("observations") or [])
-        )
+        # Sidecar owns same-frame UI target normalization. Worker consumes
+        # the canonical observations as-is and only establishes durable
+        # message identity after the action receipt is confirmed.
+        observations = list(prepared.get("observations") or [])
         checkpoint = (
             target.raw.get("identity_checkpoint")
             if isinstance(target.raw, dict)
             and isinstance(target.raw.get("identity_checkpoint"), dict)
             else {}
         )
-        if int(checkpoint.get("version") or 0) != 2:
+        if int(checkpoint.get("version") or 0) != 3:
             return prepared, [
                 {
                     "error_code": "MESSAGE_IDENTITY_CHECKPOINT_MISSING",
@@ -4068,6 +8333,53 @@ class TaskRunner:
                     "frame_visual_id": str(
                         item.get("frame_visual_id") or ""
                     ).strip(),
+                    "source_message_key": str(
+                        item.get("source_message_key") or ""
+                    ).strip(),
+                    "business_projection": (
+                        dict(item.get("business_projection") or {})
+                        if isinstance(
+                            item.get("business_projection"), dict
+                        )
+                        else {}
+                    ),
+                    "strong_boundary_tokens": [
+                        str(token)
+                        for token in (
+                            item.get("strong_boundary_tokens") or []
+                        )
+                        if isinstance(token, str) and token.strip()
+                    ],
+                    "message_identity_commit_record": (
+                        dict(
+                            item.get("message_identity_commit_record")
+                            or {}
+                        )
+                        if isinstance(
+                            item.get("message_identity_commit_record"),
+                            dict,
+                        )
+                        else {}
+                    ),
+                    "message_identity_runtime_evidence": (
+                        {
+                            str(key): dict(value)
+                            for key, value in (
+                                item.get(
+                                    "message_identity_runtime_evidence"
+                                )
+                                or {}
+                            ).items()
+                            if isinstance(value, dict)
+                        }
+                        if isinstance(
+                            item.get(
+                                "message_identity_runtime_evidence"
+                            ),
+                            dict,
+                        )
+                        else {}
+                    ),
                 }
             )
         checkpoint_stable_ids = {
@@ -4093,6 +8405,120 @@ class TaskRunner:
         boundary_stable_id = str(
             ai_reply_boundary.get("worker_stable_id") or ""
         ).strip()
+
+        def current_reply_business_signature(
+            expected_reply_text_hash: str,
+        ) -> str:
+            """Return the shared business signature for a sent-ack match.
+
+            ``reply_text_hash`` proves that a current self text equals the
+            text covered by the Worker's formal send receipt.  The business
+            projection deliberately uses a different normalization contract,
+            so its signature must be produced by the shared projector instead
+            of copying the receipt hash into a second comparison scheme.
+            """
+
+            signatures = {
+                stable_business_content_signature(observation)
+                for observation in observations
+                if isinstance(observation, dict)
+                and str(observation.get("sender_role") or "")
+                .strip()
+                .lower()
+                == "self"
+                and str(observation.get("message_type") or "")
+                .strip()
+                .lower()
+                == "text"
+                and str(observation.get("row_kind") or "")
+                .strip()
+                .lower()
+                == "text_bubble"
+                and self._reply_text_hash(
+                    str(observation.get("content_clean") or "")
+                )
+                == str(expected_reply_text_hash or "").strip()
+            }
+            return next(iter(signatures)) if len(signatures) == 1 else ""
+
+        def local_ai_reply_checkpoint_item(
+            *,
+            stable_id: str,
+            reply_action_id: str,
+            reply_text_hash: str,
+            confirmed_at: str,
+            pre_observation_id: str,
+            reconciliation_state: str = "confirmed",
+        ) -> dict[str, Any]:
+            """Project one Worker-owned send receipt into the v3 checkpoint.
+
+            This does not compare frames or create backend facts.  It only
+            gives the sole Worker continuity comparator the same formal
+            sent-ack object that will be attached if the current frame proves
+            the reply is present.
+            """
+
+            receipt = {
+                "reply_action_id": str(reply_action_id or "").strip(),
+                "reply_text_hash": str(reply_text_hash or "").strip(),
+                "worker_stable_id": str(stable_id or "").strip(),
+                "confirmed_at": str(confirmed_at or "").strip(),
+                "reconciliation_state": str(
+                    reconciliation_state or "confirmed"
+                ).strip(),
+            }
+            record = committed_identity_record(
+                worker_stable_id=receipt["worker_stable_id"],
+                commit_basis=MessageCommitBasis.CONFIRMED_SENT_ACK,
+                observation_id=pre_observation_id,
+                sender_role="self",
+                message_type="text",
+                proof={"reply_action_id": receipt["reply_action_id"]},
+            )
+            identity_observation = {
+                "observation_id": pre_observation_id,
+                "row_kind": "text_bubble",
+                "sender_role": "self",
+                "message_type": "text",
+                "_worker_stable_id": receipt["worker_stable_id"],
+                "_worker_identity_scope": "committed",
+                "_worker_ai_reply_receipt": receipt,
+                "_worker_committed_message": record,
+            }
+            committed = require_committed_message(
+                conversation_id=target.conversation_id,
+                observation=identity_observation,
+            )
+            signature = current_reply_business_signature(
+                receipt["reply_text_hash"]
+            )
+            return {
+                "identity_state": "committed",
+                "worker_stable_id": receipt["worker_stable_id"],
+                "pre_observation_id": pre_observation_id,
+                "pre_sequence_index": len(pre_sequence),
+                "sender_role": "self",
+                "message_type": "text",
+                "normalized_content_hash": signature,
+                "native_source_message_id": "",
+                "frame_visual_id": "",
+                "source_message_key": committed.source_message_key,
+                "business_projection": {
+                    "screen_order": len(pre_sequence),
+                    "sender_role": "self",
+                    "message_type": "text",
+                    "normalized_content_signature": signature,
+                    "media_state": "",
+                },
+                "strong_boundary_tokens": [
+                    f"fact:self:text:{signature}:"
+                ],
+                "message_identity_commit_record": record,
+                "message_identity_runtime_evidence": {
+                    "_worker_ai_reply_receipt": receipt,
+                },
+            }
+
         for receipt in identity_state.get("ai_reply_receipts") or []:
             if not isinstance(receipt, dict):
                 continue
@@ -4111,39 +8537,36 @@ class TaskRunner:
                 ).strip()
             ):
                 continue
-            pre_sequence.append(
-                {
-                    "identity_state": "committed",
-                    "worker_stable_id": stable_id,
-                    "pre_observation_id": (
-                        "confirmed-ai-reply:"
-                        f"{receipt['reply_action_id']}"
-                    ),
-                    "pre_sequence_index": len(pre_sequence),
-                    "sender_role": "self",
-                    "message_type": "text",
-                    "normalized_content_hash": str(
-                        receipt.get("reply_text_hash") or ""
-                    ).strip(),
-                    "native_source_message_id": str(
-                        receipt.get("native_source_message_id") or ""
-                    ).strip(),
-                    "frame_visual_id": str(
-                        receipt.get("frame_visual_id") or ""
-                    ).strip(),
-                    "ai_reply_boundary": bool(
-                        boundary_action_id
-                        and boundary_hash
-                        and str(receipt.get("reply_action_id") or "").strip()
-                        == boundary_action_id
-                        and str(receipt.get("reply_text_hash") or "").strip()
-                        == boundary_hash
-                    ),
-                    "_worker_sequence_number": int(
-                        stable_match.group(1)
-                    ),
-                }
+            item = local_ai_reply_checkpoint_item(
+                stable_id=stable_id,
+                reply_action_id=str(
+                    receipt.get("reply_action_id") or ""
+                ),
+                reply_text_hash=str(
+                    receipt.get("reply_text_hash") or ""
+                ),
+                confirmed_at=str(
+                    receipt.get("confirmed_at")
+                    or ai_reply_boundary.get("sent_at")
+                    or ""
+                ),
+                pre_observation_id=(
+                    "confirmed-ai-reply:"
+                    f"{receipt['reply_action_id']}"
+                ),
             )
+            item["ai_reply_boundary"] = bool(
+                boundary_action_id
+                and boundary_hash
+                and str(receipt.get("reply_action_id") or "").strip()
+                == boundary_action_id
+                and str(receipt.get("reply_text_hash") or "").strip()
+                == boundary_hash
+            )
+            item["_worker_sequence_number"] = int(
+                stable_match.group(1)
+            )
+            pre_sequence.append(item)
             checkpoint_stable_ids.add(stable_id)
         if (
             boundary_action_id
@@ -4155,25 +8578,22 @@ class TaskRunner:
                 r"worker-message-(\d+)", boundary_stable_id
             )
             if stable_match is not None:
-                pre_sequence.append(
-                    {
-                        "identity_state": "committed",
-                        "worker_stable_id": boundary_stable_id,
-                        "pre_observation_id": (
-                            f"sent-ack-boundary:{boundary_action_id}"
-                        ),
-                        "pre_sequence_index": len(pre_sequence),
-                        "sender_role": "self",
-                        "message_type": "text",
-                        "normalized_content_hash": boundary_hash,
-                        "native_source_message_id": "",
-                        "frame_visual_id": "",
-                        "ai_reply_boundary": True,
-                        "_worker_sequence_number": int(
-                            stable_match.group(1)
-                        ),
-                    }
+                item = local_ai_reply_checkpoint_item(
+                    stable_id=boundary_stable_id,
+                    reply_action_id=boundary_action_id,
+                    reply_text_hash=boundary_hash,
+                    confirmed_at=str(
+                        ai_reply_boundary.get("sent_at") or ""
+                    ),
+                    pre_observation_id=(
+                        f"sent-ack-boundary:{boundary_action_id}"
+                    ),
                 )
+                item["ai_reply_boundary"] = True
+                item["_worker_sequence_number"] = int(
+                    stable_match.group(1)
+                )
+                pre_sequence.append(item)
                 checkpoint_stable_ids.add(boundary_stable_id)
         possible_state = load_c2_state(
             f"possible_ai_sends:{target.conversation_id}"
@@ -4197,28 +8617,27 @@ class TaskRunner:
                     != boundary_hash
                 ):
                     continue
-                pre_sequence.append(
-                    {
-                        "identity_state": "committed",
-                        "worker_stable_id": reserved_id,
-                        "pre_observation_id": (
-                            f"sent-ack-possible:{boundary_action_id}"
-                        ),
-                        "pre_sequence_index": len(pre_sequence),
-                        "sender_role": "self",
-                        "message_type": "text",
-                        "normalized_content_hash": boundary_hash,
-                        "native_source_message_id": "",
-                        "frame_visual_id": "",
-                        "ai_reply_boundary": True,
-                        "ai_reconciliation_state": str(
-                            possible.get("reconciliation_state") or ""
-                        ),
-                        "_worker_sequence_number": int(
-                            stable_match.group(1)
-                        ),
-                    }
+                reconciliation_state = str(
+                    possible.get("reconciliation_state") or ""
                 )
+                item = local_ai_reply_checkpoint_item(
+                    stable_id=reserved_id,
+                    reply_action_id=boundary_action_id,
+                    reply_text_hash=boundary_hash,
+                    confirmed_at=str(
+                        ai_reply_boundary.get("sent_at") or ""
+                    ),
+                    pre_observation_id=(
+                        f"sent-ack-possible:{boundary_action_id}"
+                    ),
+                    reconciliation_state=reconciliation_state,
+                )
+                item["ai_reply_boundary"] = True
+                item["ai_reconciliation_state"] = reconciliation_state
+                item["_worker_sequence_number"] = int(
+                    stable_match.group(1)
+                )
+                pre_sequence.append(item)
                 checkpoint_stable_ids.add(reserved_id)
         if any("_worker_sequence_number" in item for item in pre_sequence):
             def sequence_number(item: dict[str, Any]) -> int:
@@ -4235,7 +8654,9 @@ class TaskRunner:
             for index, item in enumerate(pre_sequence):
                 item.pop("_worker_sequence_number", None)
                 item["pre_sequence_index"] = index
-        post_sequence = build_post_action_observation_sequence(observations)
+                projection = item.get("business_projection")
+                if isinstance(projection, dict):
+                    projection["screen_order"] = index
         frame_id = str(
             prepared.get("frame_id")
             or prepared.get("sidecar_run_id")
@@ -4259,29 +8680,156 @@ class TaskRunner:
                     "reason": "checkpoint_history_not_visible",
                 }
             ]
-        evidence = align_committed_message_sequence(
-            pre_sequence,
-            post_sequence,
-            pre_sequence_source=(
-                "empty_checkpoint" if explicit_empty else "checkpoint"
+        old_projection = [
+            dict(item.get("business_projection") or {})
+            for item in pre_sequence
+        ]
+        if any(
+            set(item)
+            != {
+                "screen_order",
+                "sender_role",
+                "message_type",
+                "normalized_content_signature",
+                "media_state",
+            }
+            for item in old_projection
+        ):
+            return prepared, [
+                {
+                    "error_code": "MESSAGE_IDENTITY_CHECKPOINT_MISSING",
+                    "reason": "checkpoint_business_projection_missing",
+                }
+            ]
+        old_boundary_tokens = {
+            index: set(item.get("strong_boundary_tokens") or [])
+            for index, item in enumerate(pre_sequence)
+            if item.get("strong_boundary_tokens")
+        }
+        continuity = compare_business_viewport_continuity(
+            old_projection,
+            _business_projection_for_payload(prepared, observations),
+            old_boundary_tokens=old_boundary_tokens,
+            new_boundary_tokens=_business_boundary_tokens_for_payload(
+                prepared,
+                observations,
+                committed_only=False,
             ),
-            pre_frame_id=(
-                f"checkpoint:none:{target.conversation_id}"
-                if explicit_empty
-                else f"checkpoint:{target.authorization_revision}"
+            old_top_boundary_complete=explicit_empty,
+            new_top_boundary_complete=(
+                _confirmed_empty_business_viewport(prepared, target)
             ),
-            post_frame_id=f"frame:{frame_id}",
         )
-        if evidence.get("alignment_status") not in {"unique", "not_required"}:
-            prepared["sequence_alignment_evidence"] = evidence
+        if str(continuity.get("relation") or "") not in {
+            "business_sequence_equal",
+            "unique_tail_append",
+            "unique_viewport_slide_with_tail_append",
+        }:
+            prepared["business_continuity_evidence"] = continuity
             return prepared, [
                 {
                     "error_code": "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
-                    "reason": str(evidence.get("alignment_status") or ""),
-                    "sequence_alignment_evidence": evidence,
+                    "reason": str(continuity.get("reason") or ""),
+                    "business_continuity_evidence": continuity,
                 }
             ]
-        observations = apply_inherited_worker_ids(observations, evidence)
+        old_identity_observations: list[dict[str, Any]] = []
+        for index, item in enumerate(pre_sequence):
+            stable_id = str(item.get("worker_stable_id") or "").strip()
+            source_key = str(
+                item.get("source_message_key") or ""
+            ).strip()
+            commit_record = item.get("message_identity_commit_record")
+            if not isinstance(commit_record, dict) or not commit_record:
+                return prepared, [
+                    {
+                        "error_code": "MESSAGE_IDENTITY_CHECKPOINT_MISSING",
+                        "reason": (
+                            "checkpoint_commit_record_missing"
+                        ),
+                    }
+                ]
+            runtime_evidence = (
+                item.get("message_identity_runtime_evidence")
+                if isinstance(
+                    item.get("message_identity_runtime_evidence"), dict
+                )
+                else {}
+            )
+            old_identity_observations.append(
+                {
+                    "observation_id": str(
+                        item.get("pre_observation_id")
+                        or f"checkpoint-{index}"
+                    ),
+                    "row_kind": {
+                        "text": "text_bubble",
+                        "system": "system_message",
+                        "voice": "voice_transcript",
+                        "image": "image_bubble",
+                    }.get(str(item.get("message_type") or ""), ""),
+                    "sender_role": str(item.get("sender_role") or ""),
+                    "message_type": str(item.get("message_type") or ""),
+                    "_worker_stable_id": stable_id,
+                    "_worker_identity_scope": "committed",
+                    "_worker_committed_message": dict(commit_record),
+                    "source_message": {
+                        "source_message_key": source_key,
+                        "native_source_message_id": str(
+                            item.get("native_source_message_id") or ""
+                        ).strip(),
+                    },
+                    "_worker_strong_boundary_tokens": list(
+                        item.get("strong_boundary_tokens") or []
+                    ),
+                    **{
+                        str(key): dict(value)
+                        for key, value in runtime_evidence.items()
+                        if key
+                        in {
+                            "_worker_voice_action_summary",
+                            "_worker_image_action_summary",
+                            "_worker_ai_reply_receipt",
+                        }
+                        and isinstance(value, dict)
+                    },
+                }
+            )
+        try:
+            observations = _apply_worker_identity_from_continuity(
+                old_identity_observations,
+                observations,
+                continuity,
+            )
+        except ValueError as exc:
+            if str(exc) != "C2_CONTINUITY_MAPPING_INVALID":
+                raise
+            prepared["business_continuity_evidence"] = continuity
+            return prepared, [
+                {
+                    "error_code": (
+                        "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                    ),
+                    "reason": "media_identity_transfer_not_proven",
+                    "business_continuity_evidence": continuity,
+                }
+            ]
+        evidence = (
+            _empty_checkpoint_alignment_evidence(
+                observations,
+                pre_frame_id=f"checkpoint:none:{target.conversation_id}",
+                post_frame_id=f"frame:{frame_id}",
+            )
+            if explicit_empty
+            else _continuity_alignment_evidence_for_suffix(
+                old_identity_observations,
+                observations,
+                continuity,
+                pre_sequence_source="checkpoint",
+                pre_frame_id=f"checkpoint:{target.authorization_revision}",
+                post_frame_id=f"frame:{frame_id}",
+            )
+        )
         observations = self._assign_sequence_new_suffix_identities(
             target=target,
             observations=observations,
@@ -4290,6 +8838,7 @@ class TaskRunner:
         )
         prepared["observations"] = observations
         prepared["sequence_alignment_evidence"] = evidence
+        prepared["business_continuity_evidence"] = continuity
         return prepared, []
 
     def _assign_sequence_new_suffix_identities(
@@ -4342,12 +8891,28 @@ class TaskRunner:
                     or source_message.get("native_message_id")
                     or ""
                 ).strip()
-                if native_source_message_id and message_type in {
-                    "text",
-                    "system",
-                    "voice",
-                    "image",
-                }:
+                terminal_native_media = (
+                    message_type == "voice"
+                    and str(
+                        observation.get("voice_state") or ""
+                    ).strip().lower()
+                    == "transcribed"
+                    and bool(
+                        str(
+                            observation.get("content_clean") or ""
+                        ).strip()
+                    )
+                ) or (
+                    message_type == "image"
+                    and str(
+                        observation.get("item_state") or ""
+                    ).strip().lower()
+                    in {"completed", "failed"}
+                )
+                if native_source_message_id and (
+                    message_type in {"text", "system"}
+                    or terminal_native_media
+                ):
                     stable_id = self._reserve_worker_sequence(
                         target,
                         reservation_key=(
@@ -4411,26 +8976,46 @@ class TaskRunner:
                             },
                         )
                     )
-                elif message_type == "image":
-                    observation["_worker_stable_id"] = (
-                        self._reserve_worker_sequence(
-                            target,
-                            reservation_key=(
-                                f"media-action:{read_run_id}:"
-                                f"{observation_id}"
-                            ),
-                        )
-                    )
-                    observation["_worker_identity_scope"] = (
-                        "current_read_provisional"
-                    )
-                    observation.pop("_worker_committed_message", None)
                 else:
-                    # A voice, including a transcript produced by Sidecar,
-                    # becomes durable only through its confirmed prepare/
-                    # execute mapping.  new_suffix alone is not identity.
-                    observation.pop("_worker_committed_message", None)
+                    # Unselected media remains a frame observation. Only the
+                    # one candidate admitted for the next physical action may
+                    # receive a reserved sequence number and ActionJournal.
+                    committed_record = (
+                        observation.get("_worker_committed_message")
+                        if isinstance(
+                            observation.get("_worker_committed_message"),
+                            dict,
+                        )
+                        else {}
+                    )
+                    worker_action_commit = bool(
+                        str(
+                            observation.get("_worker_identity_scope") or ""
+                        ).strip()
+                        == "committed"
+                        and committed_record.get("object_type")
+                        == "committed_message"
+                        and committed_record.get("commit_basis")
+                        in {
+                            MessageCommitBasis.CONFIRMED_VOICE_ACTION.value,
+                            MessageCommitBasis.CONFIRMED_IMAGE_ACTION.value,
+                        }
+                    )
+                    if not worker_action_commit:
+                        if str(
+                            observation.get("_worker_stable_id") or ""
+                        ).strip() or str(
+                            observation.get("_worker_identity_scope") or ""
+                        ).strip():
+                            raise ValueError(
+                                "MESSAGE_IDENTITY_CONTRACT_INVALID:"
+                                "unselected_media_pre_reserved"
+                            )
+                        observation.pop("_worker_stable_id", None)
+                        observation.pop("_worker_identity_scope", None)
+                        observation.pop("_worker_committed_message", None)
             assigned.append(observation)
+        require_selected_only_media_reservation(assigned)
         return assigned
 
     def _retry_identity_from_backend_checkpoint_once(
@@ -4826,6 +9411,15 @@ class TaskRunner:
             append_log("ERROR", "ui_lock_acquire_failed", str(exc), task_id=task.id, error_code=exc.code, metadata=exc.data)
             return RpaResult(ok=False, error_code=exc.code, failure_step="ui_lock_acquire", message=str(exc), evidence_metadata={"ui_lock": exc.data})
         try:
+            calibration = self.bridge.prepare_startup_layout_for_new_transaction()
+            if not calibration.get("ok"):
+                return RpaResult(
+                    ok=False,
+                    error_code=str(calibration.get("error_code") or "WECHAT_UI_STARTUP_CALIBRATION_FAILED"),
+                    failure_step="startup_layout_calibration",
+                    message="微信启动布局标定失败，未执行加好友点击。",
+                    evidence_metadata={"startup_layout_calibration": calibration},
+                )
             def add_friend_cancel_reason() -> bool | str:
                 if not self._can_continue_inflight_flow():
                     return "WORKER_INTERRUPTED"
@@ -4969,6 +9563,9 @@ class TaskRunner:
     def _recover_pending_image_transaction(
         self,
         binding: Binding,
+        *,
+        conversation_id: str | None = None,
+        allow_ui_resume: bool = True,
     ) -> bool:
         self._discard_not_attempted_image_action_journals()
         pending_conversations = (
@@ -4976,7 +9573,13 @@ class TaskRunner:
         )
         if not pending_conversations:
             return True
-        conversation_id = pending_conversations[0]
+        requested_conversation_id = str(conversation_id or "").strip()
+        if requested_conversation_id:
+            if requested_conversation_id not in pending_conversations:
+                return True
+            conversation_id = requested_conversation_id
+        else:
+            conversation_id = pending_conversations[0]
         recovery_target = WechatReadTarget(
             conversation_id=conversation_id,
             rpa_session_key="",
@@ -4988,67 +9591,24 @@ class TaskRunner:
         )
         if identity_errors:
             first_error = identity_errors[0]
-            prepare_evidence = (
-                first_error.get("prepare_evidence")
-                if isinstance(
-                    first_error.get("prepare_evidence"), dict
-                )
-                else {}
-            )
-            authorization_revision = str(
-                prepare_evidence.get("authorization_revision") or ""
+            error_code = str(
+                first_error.get("error_code")
+                or "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
             ).strip()
-            remark_code = str(
-                prepare_evidence.get("remark_code") or ""
-            ).strip()
-            if not authorization_revision or not remark_code:
-                append_log(
-                    "ERROR",
-                    "c2_image_identity_recovery_authorization_missing",
-                    "图片身份失败恢复缺少原授权摘要；保留 Journal，禁止伪造正式图片事实。",
-                    error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
-                    metadata={"conversation_id": conversation_id},
-                )
-                return False
-            gate_target = WechatReadTarget(
-                conversation_id=conversation_id,
-                rpa_session_key=str(
-                    prepare_evidence.get("rpa_session_key") or ""
-                ),
-                display_name=str(
-                    prepare_evidence.get("display_name") or remark_code
-                ),
-                remark_code=remark_code,
-                read_reason=str(
-                    prepare_evidence.get("read_reason") or ""
-                ),
-                authorization_revision=authorization_revision,
+            self.set_run_status("faulted")
+            append_log(
+                "ERROR",
+                "c2_image_action_recovery_technical_failed",
+                "图片动作结果无法唯一恢复；未转人工、未重复右键或复制，客户端已停止接单并保留 Journal。",
+                error_code=error_code,
+                metadata={
+                    "conversation_id": conversation_id,
+                    "identity_errors": identity_errors,
+                    "handoff_created": False,
+                },
+                force_incident=True,
             )
-            reported = self._report_identity_failure_gate(
-                binding=binding,
-                target=gate_target,
-                read_run_id=str(
-                    first_error.get("origin_read_run_id") or ""
-                ).strip()
-                or f"recovery-{uuid.uuid4()}",
-                error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
-                identity_errors=identity_errors,
-                authoritative_frame_source=(
-                    "action_journal_recovery"
-                ),
-                ui_frame_invalidated=False,
-            )
-            if reported:
-                for item in identity_errors:
-                    journal_path = str(
-                        item.get("action_journal_path") or ""
-                    ).strip()
-                    if journal_path:
-                        remove_action_journal(journal_path)
-            # Even when transport is waiting, the idempotent gate Outbox now
-            # owns delivery.  No uncommitted image fact may keep the global
-            # media recovery barrier closed or force another UI action.
-            return True
+            return False
         journal_entries = list_action_journals(
             conversation_id=conversation_id,
             action_kinds=("image",),
@@ -5144,8 +9704,9 @@ class TaskRunner:
         ).strip()
         if recovery_decision == "settle_without_ui":
             return bool(
-                self._settle_invalid_image_facts_without_ui(
+                self._settle_media_facts_without_ui(
                     binding=binding,
+                    action_kind="image",
                     conversation_id=conversation_id,
                     authorization=authorization,
                     entries=entries,
@@ -5165,6 +9726,15 @@ class TaskRunner:
                     "conversation_id": conversation_id,
                     "recovery_decision": recovery_decision or "missing",
                 },
+            )
+            return False
+        if not allow_ui_resume:
+            append_log(
+                "INFO",
+                "c2_image_fact_restart_waiting_no_ui_settlement",
+                "重启旧流程只允许无界面结算；后端尚未授权该终态，保留旧图片事实稍后重试。",
+                error_code="C2_IMAGE_FACT_RECOVERY_RETRY_LATER",
+                metadata={"conversation_id": conversation_id},
             )
             return False
         target_payload = authorization.get("target")
@@ -5257,10 +9827,192 @@ class TaskRunner:
         )
         return recovered
 
-    def _settle_invalid_image_facts_without_ui(
+    def _recover_pending_media_transaction(
+        self,
+        binding: Binding,
+        *,
+        flow_id: str,
+        conversation_id: str,
+    ) -> Literal["settled", "retry", "blocked"]:
+        """Settle all media in one committed worker-sequence order."""
+
+        entries = [
+            entry
+            for entry in list_c2_ledger_entries(
+                conversation_id,
+                ingest_state="waiting",
+            )
+            if str(entry.get("origin_read_run_id") or "").strip()
+            == str(flow_id or "").strip()
+            and str(entry.get("message_type") or "").strip().lower()
+            in {"voice", "image"}
+        ]
+        if not entries:
+            return "settled"
+        try:
+            ordered_entries = _ordered_media_recovery_entries(
+                conversation_id,
+                entries,
+            )
+        except ValueError as exc:
+            error_code = str(exc or "").strip() or (
+                "C2_MEDIA_FACT_RECOVERY_EVIDENCE_INCOMPLETE"
+            )
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code=error_code,
+                message=(
+                    "旧媒体事实缺少唯一、有序的正式消息身份；已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id="",
+                metadata={"conversation_id": conversation_id},
+            )
+            return "blocked"
+        ordered_source_keys = [
+            str(entry.get("source_message_key") or "").strip()
+            for entry in ordered_entries
+        ]
+        digest_source_keys = sorted(ordered_source_keys)
+        source_digest = hashlib.sha256(
+            "\n".join(digest_source_keys).encode("utf-8")
+        ).hexdigest()
+        action_kind = str(
+            ordered_entries[0].get("message_type") or ""
+        ).strip().lower()
+        physical_transactions = sorted(
+            {
+                str(payload.get("transaction_id") or "").strip()
+                for _path, payload in self._physical_action_journals_for_flow(
+                    flow_id
+                )
+                if str(payload.get("transaction_id") or "").strip()
+            }
+        )
+        transaction_id = (
+            physical_transactions[0]
+            if len(physical_transactions) == 1
+            else f"media-fact-{source_digest[:32]}"
+        )
+        original_revision = next(
+            (
+                str(
+                    (entry.get("result") or {}).get(
+                        "authorization_revision"
+                    )
+                    or ""
+                ).strip()
+                for entry in ordered_entries
+                if str(
+                    (entry.get("result") or {}).get(
+                        "authorization_revision"
+                    )
+                    or ""
+                ).strip()
+            ),
+            f"recovery-{source_digest[:16]}",
+        )
+        try:
+            authorization = self.api.get_wechat_read_authorization(
+                binding,
+                conversation_id,
+                recovery_transaction_id=transaction_id,
+                action_kind=action_kind,
+                source_message_key_digest=source_digest,
+                original_authorization_revision=original_revision,
+            )
+        except Exception as exc:
+            if (
+                not isinstance(exc, ApiError)
+                or exc.retryable is True
+                or classify_outbox_recovery(exc) == "retry"
+            ):
+                append_log(
+                    "WARN",
+                    "c2_media_fact_recovery_authorization_retrying",
+                    "旧媒体事实恢复授权暂时失败；保持原接单状态并稍后重试。",
+                    error_code="C2_MEDIA_FACT_RECOVERY_AUTHORIZATION_RETRY",
+                    metadata={
+                        "conversation_id": conversation_id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                return "retry"
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="C2_MEDIA_FACT_RECOVERY_AUTHORIZATION_CONFLICT",
+                message=(
+                    "旧媒体事实恢复授权被服务端明确拒绝；已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id="",
+                metadata={
+                    "conversation_id": conversation_id,
+                    "error_code": getattr(exc, "code", None),
+                },
+            )
+            return "blocked"
+        if str(
+            authorization.get("recovery_decision") or ""
+        ).strip() != "settle_without_ui":
+            self._pause_for_restart_flow_reconciliation(
+                binding,
+                error_code="C2_MEDIA_FACT_RECOVERY_NOT_AUTHORIZED",
+                message=(
+                    "后端未授权旧媒体事实无界面结算；已暂停接单并保留现场。"
+                ),
+                local_flow_id=flow_id,
+                backend_flow_id="",
+                metadata={
+                    "conversation_id": conversation_id,
+                    "recovery_decision": authorization.get(
+                        "recovery_decision"
+                    ),
+                },
+            )
+            return "blocked"
+        settled = self._settle_media_facts_without_ui(
+            binding=binding,
+            action_kind=action_kind,
+            conversation_id=conversation_id,
+            authorization=authorization,
+            entries=ordered_entries,
+            source_keys=ordered_source_keys,
+            transaction_id=transaction_id,
+            source_digest=source_digest,
+            original_revision=original_revision,
+        )
+        if settled:
+            return "settled"
+        if has_pending_c2_outbox_for_read_run_id(flow_id):
+            return "retry"
+        if (
+            self._has_physical_action_journal_for_flow(flow_id)
+            and not has_c2_ledger_for_origin_read_run_id(
+                flow_id,
+                pending_only=True,
+            )
+        ):
+            # The backend already confirmed every fact; only a retryable
+            # Windows file lock can still hold the local Journal.
+            return "retry"
+        self._pause_for_restart_flow_reconciliation(
+            binding,
+            error_code="C2_MEDIA_FACT_RECOVERY_PENDING",
+            message=(
+                "旧媒体事实未得到逐条确认；已暂停接单并保留现场。"
+            ),
+            local_flow_id=flow_id,
+            backend_flow_id="",
+            metadata={"conversation_id": conversation_id},
+        )
+        return "blocked"
+
+    def _settle_media_facts_without_ui(
         self,
         *,
         binding: Binding,
+        action_kind: str,
         conversation_id: str,
         authorization: dict[str, Any],
         entries: list[dict[str, Any]],
@@ -5269,16 +10021,20 @@ class TaskRunner:
         source_digest: str,
         original_revision: str,
     ) -> bool:
-        """Report deterministic invalid-image facts without reopening WeChat.
+        """Report committed media facts without reopening WeChat."""
 
-        Older clients could leave ``C2_IMAGE_SOURCE_INVALID`` in the waiting
-        ledger after a text menu or non-bitmap clipboard result.  Those facts
-        are already terminal: reopening the chat cannot improve them and can
-        starve every other target.  Recovery therefore rebuilds the original
-        failed message observations and waits for per-message backend
-        confirmation without repeating any WeChat or Vision action.
-        """
+        clean_action_kind = str(action_kind or "").strip().lower()
+        if clean_action_kind not in {"voice", "image"}:
+            raise ValueError("C2_FACT_ACTION_KIND_INVALID")
 
+        entries = _ordered_media_recovery_entries(
+            conversation_id,
+            entries,
+        )
+        entry_action_kinds = {
+            str(entry.get("message_type") or "").strip().lower()
+            for entry in entries
+        }
         recovery_observations: list[dict[str, Any]] = []
         for entry in entries:
             result = (
@@ -5436,8 +10192,8 @@ class TaskRunner:
                 "observation_schema_version": 3,
                 "authoritative_frame_source": "action_journal_recovery",
                 "ui_frame_invalidated": False,
-                "adapter": "local_failed_image_recovery",
-                "state": "failed_image_fact_recovery",
+                "adapter": f"local_{clean_action_kind}_fact_recovery",
+                "state": f"{clean_action_kind}_fact_recovery",
                 "sidecar_run_id": "",
                 "observations": (
                     recovery_observations
@@ -5460,12 +10216,12 @@ class TaskRunner:
         )
         if (
             settlement_mode == "fact_only"
-            and payload_source_keys != source_keys
+            and payload_source_keys != sorted(source_keys)
         ):
             append_log(
                 "ERROR",
-                "c2_invalid_image_recovery_identity_mismatch",
-                "失败图片恢复后的消息身份与本地账本不一致；保持等待且不操作微信。",
+                "c2_media_fact_recovery_identity_mismatch",
+                "媒体恢复后的消息身份与本地账本不一致；保持等待且不操作微信。",
                 error_code="MESSAGE_SOURCE_IDENTITY_MISMATCH",
                 metadata={
                     "conversation_id": conversation_id,
@@ -5479,7 +10235,7 @@ class TaskRunner:
         payload_evidence.update(
             {
                 "recovery_transaction_id": transaction_id,
-                "action_kind": "image",
+                "action_kind": clean_action_kind,
                 "source_message_key_digest": source_digest,
                 "settlement_mode": settlement_mode,
                 "settlement_source_message_keys": source_keys,
@@ -5495,13 +10251,13 @@ class TaskRunner:
         delivery = self._submit_c2_outbox_payload(
             binding=binding,
             payload=payload,
-            operation="invalid_image_failure_gate",
+            operation=f"{clean_action_kind}_fact_recovery",
         )
         if not delivery.get("ok"):
             append_log(
                 "WARN",
-                "c2_invalid_image_failure_gate_waiting",
-                "无效图片失败事实尚未得到后端确认；仅重传本地事实，不重新打开微信。",
+                "c2_media_fact_recovery_waiting",
+                "媒体事实尚未得到后端确认；仅重传本地事实，不重新打开微信。",
                 error_code=str(delivery.get("error_code") or ""),
                 metadata={
                     "conversation_id": conversation_id,
@@ -5514,9 +10270,10 @@ class TaskRunner:
             str(entry.get("source_message_key") or "").strip()
             for entry in list_c2_ledger_entries(
                 target.conversation_id,
-                message_type="image",
                 ingest_state="waiting",
             )
+            if str(entry.get("message_type") or "").strip().lower()
+            in entry_action_kinds
         }
         unconfirmed_source_keys = sorted(
             source_key
@@ -5526,9 +10283,9 @@ class TaskRunner:
         if unconfirmed_source_keys:
             append_log(
                 "WARN",
-                "c2_invalid_image_recovery_unconfirmed",
-                "后端未逐条确认全部失败图片事实；未确认记录继续等待且不操作微信。",
-                error_code="C2_IMAGE_FACT_RECOVERY_PENDING",
+                "c2_media_fact_recovery_unconfirmed",
+                "后端未逐条确认全部媒体事实；未确认记录继续等待且不操作微信。",
+                error_code="C2_MEDIA_FACT_RECOVERY_PENDING",
                 metadata={
                     "conversation_id": target.conversation_id,
                     "remark_code": target.remark_code,
@@ -5537,17 +10294,25 @@ class TaskRunner:
             )
             return False
         removed_journal_count = 0
-        for path, _payload in list_action_journals(
+        deferred_journal_count = 0
+        for path, journal_payload in list_action_journals(
             conversation_id=conversation_id,
-            action_kinds=("image",),
+            action_kinds=tuple(sorted(entry_action_kinds)),
         ):
-            remove_action_journal(path)
-            removed_journal_count += 1
+            if self._action_journal_can_be_removed(journal_payload):
+                if self._remove_confirmed_action_journal_or_defer(
+                    path,
+                    payload=journal_payload,
+                ):
+                    removed_journal_count += 1
+                else:
+                    deferred_journal_count += 1
+        if deferred_journal_count:
+            return False
         append_log(
             "WARN",
-            "c2_invalid_image_failure_gate_reported",
-            "无效图片事实已由后端逐条确认；本地等待和全局门禁已释放。",
-            error_code="C2_IMAGE_SOURCE_INVALID",
+            "c2_media_fact_recovery_reported",
+            "媒体事实已由后端逐条确认；本地等待和全局门禁已释放。",
             metadata={
                 "conversation_id": conversation_id,
                 "remark_code": target.remark_code,
@@ -5954,17 +10719,21 @@ class TaskRunner:
                 self.c2_stats["last_error"] = "C2_SCAN_SKIPPED_BY_HIGH_PRIORITY_ACTION"
                 append_log("INFO", "c2_session_scan_skipped", "C2 第一屏扫描拿锁后发现高优先级动作，已跳过。", error_code="C2_SCAN_SKIPPED_BY_HIGH_PRIORITY_ACTION", metadata={"reason": reason})
                 return
-            sidecar_scan_started_at = time.perf_counter()
-            try:
-                sidecar_payload = self.bridge.list_sessions(
-                    cancel_check=lambda: not self._can_start_new_flow(binding)
-                )
-            finally:
-                sidecar_scan_duration_ms = int(
-                    round(
-                        (time.perf_counter() - sidecar_scan_started_at) * 1000
+            calibration = self.bridge.prepare_startup_layout_for_new_transaction()
+            if not calibration.get("ok"):
+                sidecar_payload = dict(calibration)
+            else:
+                sidecar_scan_started_at = time.perf_counter()
+                try:
+                    sidecar_payload = self.bridge.list_sessions(
+                        cancel_check=lambda: not self._can_start_new_flow(binding)
                     )
-                )
+                finally:
+                    sidecar_scan_duration_ms = int(
+                        round(
+                            (time.perf_counter() - sidecar_scan_started_at) * 1000
+                        )
+                    )
             if not self._can_start_new_flow(binding):
                 return
             payload = build_scan_result_payload(sidecar_payload)
@@ -6974,6 +11743,19 @@ class TaskRunner:
                 sorted(value for value in rejected if value),
             )
 
+    def _pause_for_permanent_outbox_contract_error(
+        self,
+        binding: Binding,
+    ) -> None:
+        """Make a permanent local/HTTP contract failure visible and durable."""
+
+        request_runtime_pause()
+        binding.run_status = "paused"
+        save_binding(binding)
+        if self.binding is not None:
+            self.binding.run_status = "paused"
+        self._pending_run_status_sync = "paused"
+
     def _attempt_c2_outbox_delivery(
         self,
         *,
@@ -7205,6 +11987,11 @@ class TaskRunner:
                     outbox_id,
                     error_code,
                 )
+                # A permanent request-contract rejection is not a transient
+                # network retry.  Keep the immutable Outbox, but make the
+                # Worker state truthful instead of remaining ``running``
+                # while the transaction barrier can never pass.
+                self._pause_for_permanent_outbox_contract_error(binding)
                 append_log(
                     "ERROR",
                     "c2_outbox_capability_paused",
@@ -7427,12 +12214,39 @@ class TaskRunner:
                     if slot.get("fact_scope") == "current_read_run":
                         slot["ledger_state"] = "OUTBOX_WAITING"
             durable_payload["evidence"] = durable_evidence
-            outbox_id = enqueue_c2_outbox(durable_payload)
+            try:
+                outbox_id = enqueue_c2_outbox(durable_payload)
+            except ValueError as exc:
+                error_code = str(exc)
+                if error_code != "C2_OUTBOX_LOGICAL_FACT_COLLISION":
+                    raise
+                append_log(
+                    "ERROR",
+                    "c2_outbox_logical_fact_collision",
+                    "同一本地 Outbox 身份对应的不可变消息事实不一致；已保留原载荷并禁止调用后端。",
+                    error_code=error_code,
+                    metadata={
+                        "outbox_id": c2_outbox_id(durable_payload),
+                        "conversation_id": durable_payload.get(
+                            "conversation_id"
+                        ),
+                        "read_run_id": durable_payload.get("read_run_id"),
+                    },
+                    force_incident=True,
+                )
+                return {
+                    "ok": False,
+                    "outbox_id": c2_outbox_id(durable_payload),
+                    "resolved": False,
+                    "error_code": error_code,
+                    "recovery_action": "logical_fact_collision",
+                }
             outbox_items = self._prepare_persisted_c2_outbox(
                 outbox_id=outbox_id,
                 payload=durable_payload,
             )
             if outbox_items is None:
+                self._pause_for_permanent_outbox_contract_error(binding)
                 return {
                     "ok": False,
                     "outbox_id": outbox_id,
@@ -7486,8 +12300,96 @@ class TaskRunner:
             "conversation_terminated",
         }:
             return []
+        persisted_payload = (
+            copy.deepcopy(existing.get("payload"))
+            if isinstance(existing.get("payload"), dict)
+            else copy.deepcopy(payload)
+        )
         try:
-            partitions = split_ingest_payload(payload)
+            persisted_evidence = (
+                persisted_payload.get("evidence")
+                if isinstance(persisted_payload.get("evidence"), dict)
+                else {}
+            )
+            persisted_alignment = persisted_evidence.get(
+                "sequence_alignment_evidence"
+            )
+            persisted_messages = (
+                persisted_payload.get("messages")
+                if isinstance(persisted_payload.get("messages"), list)
+                else []
+            )
+            persisted_slot_states = (
+                persisted_evidence.get("slot_ledger_states")
+                if isinstance(
+                    persisted_evidence.get("slot_ledger_states"), list
+                )
+                else []
+            )
+            persisted_read_run_id = str(
+                persisted_payload.get("read_run_id") or ""
+            ).strip()
+            has_persisted_ledger = (
+                has_c2_ledger_for_origin_read_run_id(
+                    persisted_read_run_id
+                )
+                if persisted_read_run_id
+                else False
+            )
+            if (
+                persisted_messages
+                or persisted_slot_states
+                or has_persisted_ledger
+            ) and persisted_alignment is None:
+                # A released Outbox is immutable evidence.  Missing sequence
+                # proof cannot be reconstructed locally without guessing at
+                # message order, so quarantine it before any HTTP request.
+                raise ValueError(
+                    "C2_SEQUENCE_ALIGNMENT_EVIDENCE_INVALID"
+                )
+            if persisted_alignment is not None:
+                persisted_observations = (
+                    persisted_evidence.get("observations")
+                    if isinstance(
+                        persisted_evidence.get("observations"), list
+                    )
+                    else []
+                )
+                ordered_persisted_observations = (
+                    ordered_message_viewport_observations(
+                        [
+                            item
+                            for item in persisted_observations
+                            if isinstance(item, dict)
+                        ]
+                    )
+                )
+                persisted_partition = (
+                    persisted_evidence.get("ingest_partition")
+                    if isinstance(
+                        persisted_evidence.get("ingest_partition"), dict
+                    )
+                    else {}
+                )
+                is_incomplete_partition = bool(
+                    persisted_partition
+                    and int(persisted_partition.get("index") or 0)
+                    < int(persisted_partition.get("count") or 0)
+                )
+                validate_sequence_alignment_evidence(
+                    persisted_alignment,
+                    post_observation_ids=(
+                        None
+                        if is_incomplete_partition
+                        else [
+                            str(
+                                item.get("observation_id") or ""
+                            ).strip()
+                            for item in ordered_persisted_observations
+                        ]
+                    ),
+                )
+            partitions = split_ingest_payload(persisted_payload)
             if len(partitions) == 1:
                 prepare_c2_outbox_payload(outbox_id, partitions[0])
                 return [(outbox_id, partitions[0])]
@@ -7521,6 +12423,10 @@ class TaskRunner:
                 )
             except ValueError:
                 pass
+            self._record_permanent_outbox_flow_failure(
+                persisted_payload,
+                error_code=error_code,
+            )
             append_log(
                 "ERROR",
                 "c2_outbox_transport_preparation_failed",
@@ -7534,6 +12440,44 @@ class TaskRunner:
                 },
             )
             return None
+
+    def _record_permanent_outbox_flow_failure(
+        self,
+        payload: dict[str, Any],
+        *,
+        error_code: str,
+    ) -> None:
+        """Close the flow truth without rewriting a malformed fact.
+
+        A released client may restart with an immutable Outbox that cannot
+        satisfy the current transport contract.  The evidence must remain
+        quarantined, but the backend Flow must not stay ``draining`` forever.
+        This receipt is only written for the exact active local C2 read flow;
+        it neither mutates the message/ledger nor authorizes another action.
+        """
+
+        read_run_id = str(payload.get("read_run_id") or "").strip()
+        conversation_id = str(
+            payload.get("conversation_id") or ""
+        ).strip()
+        control = load_runtime_control()
+        if (
+            not read_run_id
+            or str(control.get("inflight_flow_id") or "").strip()
+            != read_run_id
+            or str(control.get("inflight_flow_kind") or "").strip()
+            != "c2_read"
+        ):
+            return
+        save_c2_state(
+            self._inflight_finish_receipt_key(read_run_id),
+            {
+                "terminal_kind": "technical_failed",
+                "conversation_id": conversation_id or None,
+                "error_code": str(error_code or "").strip()
+                or "C2_OUTBOX_TRANSPORT_PREPARATION_FAILED",
+            },
+        )
 
     def _replay_c2_outbox(self, binding: Binding) -> bool:
         with self.c2_outbox_lock:
@@ -7570,6 +12514,7 @@ class TaskRunner:
                 payload=payload,
             )
             if outbox_items is None:
+                self._pause_for_permanent_outbox_contract_error(binding)
                 return False
             delivery: dict[str, Any] = {"ok": True, "result": {}}
             for prepared_id, prepared_payload in outbox_items:
@@ -7688,7 +12633,6 @@ class TaskRunner:
     def _filter_confirmed_messages(self, payload: dict[str, Any]) -> dict[str, Any]:
         filtered = dict(payload)
         messages: list[dict[str, Any]] = []
-        removed_observation_ids: set[str] = set()
         evidence = (
             dict(payload.get("evidence"))
             if isinstance(payload.get("evidence"), dict)
@@ -7717,35 +12661,15 @@ class TaskRunner:
             if already_settled or (
                 ledger and ledger.get("ingest_state") == "not_required"
             ):
-                raw_payload = (
-                    item.get("raw_payload")
-                    if isinstance(item.get("raw_payload"), dict)
-                    else {}
-                )
-                observation = (
-                    raw_payload.get("observation")
-                    if isinstance(raw_payload.get("observation"), dict)
-                    else {}
-                )
-                observation_id = str(
-                    observation.get("observation_id") or ""
-                ).strip()
-                if observation_id:
-                    removed_observation_ids.add(observation_id)
                 continue
             messages.append(item)
         filtered["messages"] = messages
-        observations = evidence.get("observations")
-        if removed_observation_ids and isinstance(observations, list):
-            evidence["observations"] = [
-                observation
-                for observation in observations
-                if not (
-                    isinstance(observation, dict)
-                    and str(observation.get("observation_id") or "").strip()
-                    in removed_observation_ids
-                )
-            ]
+        # ``messages`` is the incremental delivery set, while
+        # ``evidence.observations`` and ``slot_ledger_states`` describe the
+        # complete authoritative WeChat frame.  Historical facts must not be
+        # re-enqueued, but removing their frame observations would turn a
+        # complete five-row view into a two-row delta.  The backend freezes the
+        # pre-send checkpoint from this full-frame evidence, so keep it intact.
         filtered["evidence"] = evidence
         return filtered
 
@@ -8136,9 +13060,40 @@ class TaskRunner:
         clean_read_run_id = str(read_run_id or "").strip()
         if not clean_read_run_id:
             raise ValueError("C2_READ_RUN_ID_MISSING")
+        checkpoint_prefix_count = max(
+            0,
+            int(
+                sidecar_payload.get(
+                    "pre_send_fact_checkpoint_prefix_count"
+                )
+                or 0
+            ),
+        )
+        if checkpoint_prefix_count <= 0 and isinstance(target.raw, dict):
+            checkpoint_context = target.raw.get(
+                "pre_send_fact_checkpoint_context"
+            )
+            checkpoint = (
+                checkpoint_context.get("checkpoint")
+                if isinstance(checkpoint_context, dict)
+                and isinstance(
+                    checkpoint_context.get("checkpoint"), dict
+                )
+                else {}
+            )
+            committed_tail = checkpoint.get("committed_tail")
+            if isinstance(committed_tail, list) and committed_tail:
+                checkpoint_prefix_count = len(committed_tail)
+                # Media execute/final-read payloads are fresh Sidecar objects.
+                # Restore only this Worker-owned phase marker; no historical
+                # identity is copied into the observations themselves.
+                sidecar_payload[
+                    "pre_send_fact_checkpoint_prefix_count"
+                ] = checkpoint_prefix_count
+        preliminary_source = _pre_send_suffix_only_payload(sidecar_payload)
         preliminary_payload = build_preliminary_slot_payload(
             target,
-            sidecar_payload,
+            preliminary_source,
             read_run_id=clean_read_run_id,
         )
         canonical_by_observation_id: dict[str, dict[str, Any]] = {}
@@ -8152,6 +13107,28 @@ class TaskRunner:
                 canonical_by_observation_id[observation_id] = message
 
         observations = sidecar_payload.get("observations") if isinstance(sidecar_payload.get("observations"), list) else []
+        alignment_evidence = (
+            sidecar_payload.get("sequence_alignment_evidence")
+            if isinstance(
+                sidecar_payload.get("sequence_alignment_evidence"), dict
+            )
+            else {}
+        )
+        frame_local_unselected_ids = {
+            str(item.get("post_observation_id") or "").strip()
+            for item in (alignment_evidence.get("matched_pairs") or [])
+            if isinstance(item, dict)
+            and item.get("identity_state") == "frame_local_unselected"
+            and not str(item.get("worker_stable_id") or "").strip()
+            and str(item.get("post_observation_id") or "").strip()
+        }
+        new_suffix_ids = {
+            str(value or "").strip()
+            for value in (
+                alignment_evidence.get("new_suffix_observation_ids") or []
+            )
+            if str(value or "").strip()
+        }
 
         slots = [
             {
@@ -8172,9 +13149,11 @@ class TaskRunner:
         provisional_continuity_states: list[dict[str, Any]] = []
         identity_errors: list[dict[str, Any]] = []
         new_image_observation_ids: set[str] = set()
+        new_image_observation_ids_in_screen_order: list[str] = []
         seen_source_keys: set[str] = set()
         backend_confirmed_origins: dict[str, str] | None = None
         outbox_origins: dict[str, str] | None = None
+        business_screen_order = 0
         for screen_order, (index, observation) in enumerate(ordered, start=1):
             row_kind = str(observation.get("row_kind") or "").strip().lower()
             voice_state = str(observation.get("voice_state") or "").strip().lower()
@@ -8182,6 +13161,13 @@ class TaskRunner:
                 continue
             if row_kind not in {"text_bubble", "voice_bubble", "voice_transcript", "image_bubble", "system_message"}:
                 continue
+            business_screen_order += 1
+            if business_screen_order <= checkpoint_prefix_count:
+                # v0.9.37 already proved this immutable historical prefix as
+                # fact-continuous. It must not be re-identified, re-numbered,
+                # sent to Ledger/Outbox, or reconsidered as a media action.
+                continue
+            screen_order = business_screen_order
             observation_id = str(observation.get("observation_id") or "").strip()
             trusted_role = observation_role_is_trusted(observation)
             if not trusted_role:
@@ -8205,11 +13191,23 @@ class TaskRunner:
             ).strip().lower()
             if (
                 row_kind == "image_bubble"
-                and identity_scope == "current_read_provisional"
+                and identity_scope != "committed"
                 and item_state == "discovered"
+                and observation_id
+                and (
+                    observation_id
+                    in (frame_local_unselected_ids | new_suffix_ids)
+                    or observation.get(
+                        "_worker_current_flow_media_candidate"
+                    )
+                    is True
+                )
             ):
                 if observation_id:
                     new_image_observation_ids.add(observation_id)
+                    new_image_observation_ids_in_screen_order.append(
+                        observation_id
+                    )
                     # The row is not yet a durable message and therefore has
                     # no source key or Ledger state.  Its visual order still
                     # participates in the current-frame continuity check so
@@ -8219,6 +13217,23 @@ class TaskRunner:
                     provisional_continuity_states.append(
                         {
                             "observation_id": observation_id,
+                            "message_viewport_change_digest": str(
+                                (
+                                    sidecar_payload.get(
+                                        "message_viewport_change_evidence"
+                                    )
+                                    or {}
+                                ).get(
+                                    "message_viewport_change_digest"
+                                )
+                                if isinstance(
+                                    sidecar_payload.get(
+                                        "message_viewport_change_evidence"
+                                    ),
+                                    dict,
+                                )
+                                else ""
+                            ),
                             "screen_order": screen_order,
                             "order_source": frame_order_source,
                             "row_kind": row_kind,
@@ -8238,10 +13253,9 @@ class TaskRunner:
                             "error_code": "MESSAGE_IDENTITY_UNCONFIRMED",
                         }
                     )
-                # A provisional image is an action candidate, not a message
-                # fact.  Do not derive a source key or consult any cross-run
-                # Ledger, Outbox or backend checkpoint until its confirmed
-                # action receipt commits the reserved sequence number.
+                # A frame-local unselected image is an action candidate, not
+                # a message fact. It stays unnumbered until the Worker admits
+                # this exact candidate as the next physical action.
                 continue
             if row_kind == "image_bubble":
                 try:
@@ -8613,6 +13627,9 @@ class TaskRunner:
             "history_gap": history_gap,
             "identity_errors": identity_errors,
             "new_image_observation_ids": new_image_observation_ids,
+            "new_image_observation_ids_in_screen_order": (
+                new_image_observation_ids_in_screen_order
+            ),
             "flow_gate_details": flow_gate_details,
             "historical_warnings": historical_warnings,
             "recoverable_handoff_resolution": recovery_resolution,
@@ -8652,29 +13669,108 @@ class TaskRunner:
         payload: dict[str, Any],
         observation: dict[str, Any],
         action_local_id: str,
+        image_flow_action_slot: dict[str, Any] | None = None,
         cancel_check: Callable[[], bool | str] | None,
         flow_outcomes: FlowOutcomeAccumulator | None,
+        operation_phase: C2ReadOperationPhase = C2_AUTHORIZED_READ_PHASE,
     ) -> dict[str, Any]:
         image_action_journal: Path | None = None
         image_action_id = ""
+        pre_frame_id = ""
+        selected_observation_id = str(
+            observation.get("observation_id") or ""
+        ).strip()
+        frame_action_binding = _validated_image_frame_action_binding(
+            payload,
+            observation,
+        )
+        if not frame_action_binding:
+            return {
+                "state": "failed",
+                "reason": "C2_IMAGE_EXECUTE_CONTRACT_INVALID",
+                "action_phase": "not_attempted",
+                "business_state": "not_attempted",
+                "business_result_confirmed": False,
+                "ui_action_performed": False,
+                "diagnostics": {
+                    "events": [],
+                    "image_persisted": False,
+                },
+            }
         if flow_outcomes is not None:
             payload_observations = list(payload.get("observations") or [])
-            image_action_id = str(action_local_id or "").strip() or (
-                f"image:{target.conversation_id}:{uuid.uuid4()}"
+            resolved_image_flow_action_slot = (
+                dict(image_flow_action_slot)
+                if isinstance(image_flow_action_slot, dict)
+                else {
+                    "read_run_id": flow_outcomes.origin_read_run_id,
+                    "action_plan_revision": 1,
+                    "selected_sequence_ordinal": int(
+                        frame_action_binding[
+                            "selected_business_screen_order"
+                        ]
+                    ),
+                    "pre_action_business_projection_digest": (
+                        _canonical_business_projection_digest(
+                            _business_projection_for_payload(payload)
+                        )
+                    ),
+                }
             )
-            selected_observation_id = str(
-                observation.get("observation_id") or ""
-            ).strip()
-            reserved_worker_stable_id = str(
-                observation.get("_worker_stable_id") or ""
-            ).strip()
-            if not selected_observation_id or not reserved_worker_stable_id:
+            if set(resolved_image_flow_action_slot) != {
+                "read_run_id",
+                "action_plan_revision",
+                "selected_sequence_ordinal",
+                "pre_action_business_projection_digest",
+            }:
                 return {
                     "state": "failed",
                     "reason": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
                     "action_phase": "not_attempted",
                     "diagnostics": {"events": [], "image_persisted": False},
                 }
+            image_action_id = str(action_local_id or "").strip() or (
+                f"image:{target.conversation_id}:{uuid.uuid4()}"
+            )
+            try:
+                require_selected_only_media_reservation(
+                    payload_observations,
+                    selected_observation_id=selected_observation_id,
+                )
+            except ValueError:
+                return {
+                    "state": "failed",
+                    "reason": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "action_phase": "not_attempted",
+                    "diagnostics": {
+                        "events": [],
+                        "image_persisted": False,
+                    },
+                }
+            reserved_worker_stable_id = str(
+                observation.get("_worker_stable_id") or ""
+            ).strip()
+            if not selected_observation_id:
+                return {
+                    "state": "failed",
+                    "reason": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "action_phase": "not_attempted",
+                    "diagnostics": {"events": [], "image_persisted": False},
+                }
+            if not re.fullmatch(
+                r"worker-message-[1-9]\d*",
+                reserved_worker_stable_id,
+            ):
+                reserved_worker_stable_id = self._reserve_worker_sequence(
+                    target,
+                    reservation_key=f"selected-action:{image_action_id}",
+                )
+                observation["_worker_stable_id"] = (
+                    reserved_worker_stable_id
+                )
+                observation["_worker_identity_scope"] = (
+                    "current_read_provisional"
+                )
             committed_ids: dict[str, str] = {}
             for item in payload_observations:
                 if not isinstance(item, dict):
@@ -8700,29 +13796,16 @@ class TaskRunner:
                     except ValueError:
                         continue
                 committed_ids[item_observation_id] = item_worker_stable_id
-            provisional_ids = {
-                str(item.get("observation_id") or "").strip(): str(
-                    item.get("_worker_stable_id") or ""
-                ).strip()
-                for item in payload_observations
-                if isinstance(item, dict)
-                and str(item.get("observation_id") or "").strip()
-                and str(item.get("_worker_stable_id") or "").strip()
-                and str(item.get("observation_id") or "").strip()
-                != selected_observation_id
-                and str(item.get("_worker_identity_scope") or "").strip()
-                == "current_read_provisional"
-            }
             pre_action_sequence = build_pre_action_identity_sequence(
                 payload_observations,
                 committed_ids=committed_ids,
-                provisional_ids=provisional_ids,
                 selected_observation_id=selected_observation_id,
                 canonical_action_id=image_action_id,
                 reserved_worker_stable_id=reserved_worker_stable_id,
             )
             pre_frame_id = str(
-                payload.get("frame_id")
+                frame_action_binding.get("pre_frame_id")
+                or payload.get("frame_id")
                 or payload.get("sidecar_run_id")
                 or payload.get("run_id")
                 or ""
@@ -8759,6 +13842,22 @@ class TaskRunner:
                 pre_frame_id=pre_frame_id,
                 reserved_worker_stable_id=reserved_worker_stable_id,
                 prepare_evidence={
+                    "frame_action_binding": frame_action_binding,
+                    "image_flow_action_slot": (
+                        resolved_image_flow_action_slot
+                    ),
+                    "selected_action_token": str(
+                        frame_action_binding.get(
+                            "selected_action_token"
+                        )
+                        or ""
+                    ),
+                    "candidate_group_count": int(
+                        frame_action_binding.get(
+                            "candidate_group_count"
+                        )
+                        or 0
+                    ),
                     "authorization_revision": str(
                         target.authorization_revision or ""
                     ),
@@ -8774,7 +13873,10 @@ class TaskRunner:
             from .omniauto_vision import process_image_slot
 
             result = process_image_slot(
-                observation=observation,
+                observation={
+                    **observation,
+                    "_c2_operation_phase": operation_phase,
+                },
                 remark_code=str(target.remark_code or ""),
                 session_key=str(target.rpa_session_key or ""),
                 window_context=(
@@ -8787,6 +13889,7 @@ class TaskRunner:
                 action_journal_path=image_action_journal,
                 action_local_id=image_action_id,
                 artifact_dir=str(payload.get("artifact_dir") or "") or None,
+                frame_action_binding=frame_action_binding,
             )
         except Exception as exc:
             result = {
@@ -8863,20 +13966,41 @@ class TaskRunner:
                 "_image_action_journal_item_id": image_action_id,
             }
             return result
-        image_anchor = (
-            observation.get("image_physical_anchor")
-            if isinstance(observation.get("image_physical_anchor"), dict)
-            else {}
-        )
         selected_observation_id = str(
             observation.get("observation_id") or ""
         ).strip()
         reserved_worker_stable_id = str(
             observation.get("_worker_stable_id") or ""
         ).strip()
-        image_fingerprint = str(
-            image_anchor.get("bubble_visual_fingerprint") or ""
+        trigger_observation_id = str(
+            transaction.get("trigger_observation_id") or ""
         ).strip()
+        action_frame_observations = [
+            dict(item)
+            for item in (
+                transaction.get("action_frame_observations") or []
+            )
+            if isinstance(item, dict)
+        ]
+        actual_action_rows = [
+            item
+            for item in action_frame_observations
+            if str(item.get("observation_id") or "").strip()
+            == trigger_observation_id
+            and str(item.get("row_kind") or "").strip().lower()
+            == "image_bubble"
+            and str(item.get("sender_role") or "").strip().lower()
+            == str(observation.get("sender_role") or "").strip().lower()
+        ]
+        receipt_observation: dict[str, Any] = {}
+        if len(actual_action_rows) == 1:
+            receipt_observation = copy.deepcopy(actual_action_rows[0])
+            receipt_observation["_worker_stable_id"] = (
+                reserved_worker_stable_id
+            )
+            receipt_observation["_worker_identity_scope"] = (
+                "current_read_provisional"
+            )
         selected_rows: list[dict[str, Any]] = []
         persisted_receipt: dict[str, Any] | None = None
         if image_action_journal is not None:
@@ -8897,10 +14021,6 @@ class TaskRunner:
                 == reserved_worker_stable_id
                 and str(item.get("pre_observation_id") or "").strip()
                 == selected_observation_id
-                and str(
-                    item.get("image_visual_fingerprint") or ""
-                ).strip()
-                == image_fingerprint
             ]
             candidate_receipt, receipt_item_id = (
                 _confirmed_image_receipt_from_journal(
@@ -8911,7 +14031,7 @@ class TaskRunner:
                 receipt_item_id == image_action_id
             ):
                 if confirmed_image_identity_receipt(
-                    observation,
+                    receipt_observation,
                     {
                         "_confirmed_image_action_receipt": (
                             candidate_receipt
@@ -8923,6 +14043,13 @@ class TaskRunner:
             result["_confirmed_image_action_receipt"] = (
                 persisted_receipt
             )
+        existing_receipt = (
+            result.get("_confirmed_image_action_receipt")
+            if isinstance(
+                result.get("_confirmed_image_action_receipt"), dict
+            )
+            else None
+        )
         if (
             image_action_id
             and str(
@@ -8931,24 +14058,62 @@ class TaskRunner:
                 or ""
             )
             == "confirmed"
-            and transaction.get("slot_identity_confirmed") is True
+            and transaction.get("current_frame_target_selected") is True
+            and transaction.get(
+                "physical_identity_inherited_from_prepare"
+            ) is False
             and reserved_worker_stable_id
             and selected_observation_id
-            and image_fingerprint
+            and str(
+                transaction.get("trigger_observation_id") or ""
+            ).strip()
+            and len(actual_action_rows) == 1
+            and isinstance(
+                transaction.get("trigger_business_screen_order"),
+                int,
+            )
+            and not isinstance(
+                transaction.get("trigger_business_screen_order"),
+                bool,
+            )
+            and int(
+                transaction.get("trigger_business_screen_order")
+            )
+            >= 0
+            and len(
+                str(transaction.get("image_sha256") or "").strip()
+            )
+            == 64
             and len(selected_rows) == 1
             and persisted_receipt is None
+            and existing_receipt is None
         ):
             result["_confirmed_image_action_receipt"] = {
                 "canonical_action_id": image_action_id,
                 "reserved_worker_stable_id": reserved_worker_stable_id,
+                "selected_action_token": str(
+                    frame_action_binding.get("selected_action_token")
+                    or ""
+                ),
                 "pre_observation_id": selected_observation_id,
-                "post_observation_id": selected_observation_id,
+                "post_observation_id": trigger_observation_id,
+                "trigger_observation_id": trigger_observation_id,
+                "physical_identity_inherited_from_prepare": False,
+                "result_screen_order": int(
+                    transaction["trigger_business_screen_order"]
+                ),
                 "binding_confirmed": True,
-                "image_visual_fingerprint": image_fingerprint,
+                "image_sha256": str(
+                    transaction.get("image_sha256") or ""
+                ).strip().lower(),
             }
         if (
             str(result.get("state") or "").strip() == "completed"
-            and confirmed_image_identity_receipt(observation, result) is None
+            and confirmed_image_identity_receipt(
+                receipt_observation,
+                result,
+            )
+            is None
         ):
             # Vision success is not identity success.  Preserve that a UI
             # action may have happened, but discard all business content and
@@ -9032,15 +14197,13 @@ class TaskRunner:
                     ),
                 }
                 receipt = confirmed_image_identity_receipt(
-                    observation,
+                    receipt_observation,
                     result,
                 )
                 terminal_payload["media_action_terminal"] = (
                     MediaActionTerminal.COMMITTED_COMPLETED.value
                     if receipt is not None and completed
-                    else MediaActionTerminal.COMMITTED_FAILED.value
-                    if receipt is not None
-                    else MediaActionTerminal.IDENTITY_UNRESOLVED.value
+                    else MediaActionTerminal.TECHNICAL_FAILED.value
                 )
                 if receipt is not None:
                     terminal_payload["confirmed_action_mapping"] = {
@@ -9048,14 +14211,18 @@ class TaskRunner:
                         for key in (
                             "canonical_action_id",
                             "reserved_worker_stable_id",
+                            "selected_action_token",
                             "pre_observation_id",
                             "post_observation_id",
+                            "trigger_observation_id",
+                            "physical_identity_inherited_from_prepare",
+                            "result_screen_order",
                             "binding_confirmed",
                         )
                     }
-                    terminal_payload["image_visual_fingerprint"] = (
-                        receipt["image_visual_fingerprint"]
-                    )
+                    terminal_payload["image_sha256"] = receipt[
+                        "image_sha256"
+                    ]
                 update_action_journal_item(
                     image_action_journal,
                     journal_item_id=image_action_id,
@@ -9063,14 +14230,17 @@ class TaskRunner:
                         result.get("action_phase") or "not_attempted"
                     ),
                     business_state=(
-                        "completed" if completed else "failed"
+                        "completed" if completed else "technical_failed"
                     ),
                     business_result_confirmed=completed,
                     error_code=error_code,
                     terminal_payload=terminal_payload,
                 )
         journal_receipt_confirmed = False
-        receipt = confirmed_image_identity_receipt(observation, result)
+        receipt = confirmed_image_identity_receipt(
+            receipt_observation,
+            result,
+        )
         if image_action_journal is not None and receipt is not None:
             committed_journal = read_action_journal(image_action_journal)
             journal_receipt, receipt_item_id = (
@@ -9098,13 +14268,13 @@ class TaskRunner:
                     image_action_journal,
                     journal_item_id=image_action_id,
                     action_phase=current_phase,
-                    business_state="failed",
+                    business_state="technical_failed",
                     business_result_confirmed=False,
                     error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
                     terminal_payload={
-                        "state": "failed",
+                        "state": "technical_failed",
                         "media_action_terminal": (
-                            MediaActionTerminal.IDENTITY_UNRESOLVED.value
+                            MediaActionTerminal.TECHNICAL_FAILED.value
                         ),
                         "error_code": (
                             "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
@@ -9131,11 +14301,19 @@ class TaskRunner:
             )
             result.pop("customer_image_understanding", None)
             result.pop("visual_bridge_input", None)
+        if receipt_observation:
+            result["_actual_image_action_observation"] = copy.deepcopy(
+                receipt_observation
+            )
         result["_image_action_id"] = image_action_id
         result["_image_action_journal_path"] = (
             str(image_action_journal) if image_action_journal else ""
         )
         result["_image_action_journal_item_id"] = image_action_id
+        if flow_outcomes is not None:
+            result["_image_flow_action_slot"] = dict(
+                resolved_image_flow_action_slot
+            )
         return result
 
     @staticmethod
@@ -9232,9 +14410,12 @@ class TaskRunner:
             raw_terminal_state != "cancelled"
             and action_outcome["result"] != "completed"
         ):
+            normalized_reason = str(
+                normalized.get("reason") or ""
+            )
             raw_reason = str(
-                action_outcome.get("error_code")
-                or normalized.get("reason")
+                normalized_reason
+                or action_outcome.get("error_code")
                 or ""
             )
             reason_detail = str(
@@ -9242,10 +14423,18 @@ class TaskRunner:
                 or normalized.get("reason_detail")
                 or raw_reason
             )
+            technical_contract_error = raw_reason in {
+                "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "C2_IMAGE_ACTION_RESULT_INCOMPLETE",
+            }
             normalized = {
                 **normalized,
                 "state": "failed",
-                "reason": formal_image_failure_code(raw_reason),
+                "reason": (
+                    raw_reason
+                    if technical_contract_error
+                    else formal_image_failure_code(raw_reason)
+                ),
                 "reason_detail": reason_detail,
                 "action_outcome": action_outcome,
             }
@@ -9262,6 +14451,576 @@ class TaskRunner:
             "terminal_state": str(normalized.get("state") or "failed"),
         }
 
+    def _finalize_pending_image_action_after_reread(
+        self,
+        *,
+        target: WechatReadTarget,
+        target_label: str,
+        pre_payload: dict[str, Any],
+        post_observations: list[Any],
+        flow_outcomes: FlowOutcomeAccumulator,
+        stats: dict[str, Any],
+        cancel_check: Callable[[], bool] | None,
+        operation_phase: C2ReadOperationPhase,
+    ) -> dict[str, Any]:
+        pending = (
+            pre_payload.get("_pending_image_action")
+            if isinstance(pre_payload.get("_pending_image_action"), dict)
+            else None
+        )
+        if pending is None:
+            return {
+                "ok": True,
+                "payload": pre_payload,
+                "continuity_evidence": None,
+            }
+        slot = (
+            pending.get("image_flow_action_slot")
+            if isinstance(pending.get("image_flow_action_slot"), dict)
+            else {}
+        )
+        selected_observation = (
+            copy.deepcopy(pending.get("selected_observation"))
+            if isinstance(pending.get("selected_observation"), dict)
+            else {}
+        )
+        result = (
+            copy.deepcopy(pending.get("result"))
+            if isinstance(pending.get("result"), dict)
+            else {}
+        )
+        result_transaction = (
+            result.get("transaction")
+            if isinstance(result.get("transaction"), dict)
+            else {}
+        )
+        action_frame_observations = [
+            dict(item)
+            for item in (
+                result_transaction.get("action_frame_observations") or []
+            )
+            if isinstance(item, dict)
+        ]
+        trigger_observation_id = str(
+            result_transaction.get("trigger_observation_id") or ""
+        ).strip()
+        selected_stable_id = str(
+            selected_observation.get("_worker_stable_id") or ""
+        ).strip()
+        selected_scope = str(
+            selected_observation.get("_worker_identity_scope") or ""
+        ).strip()
+        ordered_action_frame = ordered_message_viewport_observations(
+            action_frame_observations
+        )
+        action_result_raw_indexes: list[int] = []
+        action_result_indexes = [
+            index
+            for index, item in enumerate(ordered_action_frame)
+            if str(item.get("observation_id") or "").strip()
+            == trigger_observation_id
+            and str(item.get("row_kind") or "").strip().lower()
+            == "image_bubble"
+        ]
+        pre_to_action_continuity = _image_flow_action_slot_continuity(
+            pre_payload=pre_payload,
+            post_observations=action_frame_observations,
+            image_flow_action_slot=slot,
+        )
+        action_frame_identity_observations: list[Any] = []
+        if (
+            len(action_result_indexes) != 1
+            or not selected_stable_id
+            or selected_scope != "current_read_provisional"
+            or pre_to_action_continuity.get("ok") is not True
+        ):
+            continuity = {
+                "ok": False,
+                "relation": "business_sequence_not_continuous",
+                "reason": (
+                    "actual_image_action_frame_binding_invalid"
+                    if len(action_result_indexes) != 1
+                    or not selected_stable_id
+                    or selected_scope != "current_read_provisional"
+                    else "pre_to_action_frame_not_continuous"
+                ),
+                "matched_pairs": [],
+                "new_suffix_indexes": [],
+                "overlap_candidates": [],
+                "mapping_source": "actual_image_action_frame",
+                "pre_to_action_continuity": pre_to_action_continuity,
+            }
+        else:
+            try:
+                action_frame_identity_observations = (
+                    _apply_worker_identity_from_continuity(
+                        list(pre_payload.get("observations") or []),
+                        action_frame_observations,
+                        pre_to_action_continuity,
+                        current_flow_read_run_id=str(
+                            slot.get("read_run_id") or ""
+                        ).strip(),
+                    )
+                )
+                action_result_raw_indexes = [
+                    index
+                    for index, item in enumerate(
+                        action_frame_identity_observations
+                    )
+                    if isinstance(item, dict)
+                    and str(item.get("observation_id") or "").strip()
+                    == trigger_observation_id
+                ]
+                if len(action_result_raw_indexes) != 1:
+                    raise ValueError(
+                        "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                    )
+                action_result_observation = dict(
+                    action_frame_identity_observations[
+                        action_result_raw_indexes[0]
+                    ]
+                )
+                action_result_observation["_worker_stable_id"] = (
+                    selected_stable_id
+                )
+                action_result_observation["_worker_identity_scope"] = (
+                    "current_read_provisional"
+                )
+                action_result_observation.pop(
+                    "_worker_committed_message",
+                    None,
+                )
+                action_frame_identity_observations[
+                    action_result_raw_indexes[0]
+                ] = action_result_observation
+                continuity = _image_action_frame_to_reread_continuity(
+                    action_frame_observations=(
+                        action_frame_identity_observations
+                    ),
+                    post_observations=post_observations,
+                )
+                continuity["pre_to_action_continuity"] = (
+                    pre_to_action_continuity
+                )
+                continuity["actual_action_observation_id"] = (
+                    trigger_observation_id
+                )
+            except ValueError as exc:
+                continuity = {
+                    "ok": False,
+                    "relation": "business_sequence_not_continuous",
+                    "reason": "action_frame_identity_projection_failed",
+                    "matched_pairs": [],
+                    "new_suffix_indexes": [],
+                    "overlap_candidates": [],
+                    "mapping_source": "actual_image_action_frame",
+                    "pre_to_action_continuity": (
+                        pre_to_action_continuity
+                    ),
+                    "projection_error_type": type(exc).__name__,
+                }
+        authoritative_post_observations = list(post_observations)
+        expansion_payload: dict[str, Any] | None = None
+        if (
+            continuity.get("relation")
+            == "continuity_context_expansion_required"
+        ):
+            expansion = self._expand_media_continuity_context_once(
+                target=target,
+                target_label=target_label,
+                pre_payload={
+                    **pre_payload,
+                    "observations": action_frame_identity_observations,
+                },
+                cancel_check=cancel_check,
+                operation_phase=operation_phase,
+            )
+            if expansion.get("ok") is True:
+                expansion_payload = dict(expansion.get("payload") or {})
+                authoritative_post_observations = list(
+                    expansion_payload.get("observations") or []
+                )
+                continuity = _image_action_frame_to_reread_continuity(
+                    action_frame_observations=(
+                        action_frame_identity_observations
+                    ),
+                    post_observations=authoritative_post_observations,
+                    expanded_observations=list(
+                        expansion_payload.get(
+                            "continuity_expanded_observations"
+                        )
+                        or []
+                    ),
+                    context_expansion_used=True,
+                )
+                continuity["pre_to_action_continuity"] = (
+                    pre_to_action_continuity
+                )
+                continuity["actual_action_observation_id"] = (
+                    trigger_observation_id
+                )
+            else:
+                continuity = {
+                    **continuity,
+                    "ok": False,
+                    "relation": "business_sequence_not_continuous",
+                    "reason": str(
+                        expansion.get("reason")
+                        or "continuity_context_expansion_failed"
+                    ),
+                    "context_expansion_used": True,
+                    "context_expansion_evidence": expansion,
+                }
+        journal_path = str(pending.get("journal_path") or "").strip()
+        journal_item_id = str(
+            pending.get("journal_item_id") or ""
+        ).strip()
+        if not journal_path or not journal_item_id:
+            continuity = {
+                **continuity,
+                "ok": False,
+                "relation": "business_sequence_not_continuous",
+                "reason": "image_action_journal_reference_missing",
+            }
+        else:
+            try:
+                record_action_business_continuity(
+                    journal_path,
+                    continuity,
+                )
+            except (OSError, ValueError) as exc:
+                continuity = {
+                    **continuity,
+                    "ok": False,
+                    "relation": "business_sequence_not_continuous",
+                    "reason": "image_continuity_journal_persist_failed",
+                    "journal_error_type": type(exc).__name__,
+                }
+        if continuity.get("ok") is not True:
+            if journal_path and journal_item_id:
+                _set_image_flow_action_slot_status(
+                    journal_path=journal_path,
+                    journal_item_id=journal_item_id,
+                    status="technical_failed",
+                    continuity_evidence=continuity,
+                )
+            append_log(
+                "ERROR",
+                "c2_image_flow_action_slot_continuity_failed",
+                "图片动作后的完整业务序列无法证明连续；保留动作回执并停止 Worker，不生成正式图片或转人工。",
+                error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                metadata={
+                    "conversation_id": target.conversation_id,
+                    "remark_code": target.remark_code,
+                    "journal_path": journal_path,
+                    "continuity_evidence": continuity,
+                    "image_persisted": False,
+                },
+                force_incident=True,
+            )
+            return {
+                "ok": False,
+                "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "terminal_gate": {
+                    "state": "technical_failed",
+                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "technical_failure": True,
+                    "reason": "image_flow_action_slot_not_continuous",
+                    "physical_action_count": (
+                        1 if pending.get("action_was_attempted") else 0
+                    ),
+                    "result_candidate_count": 0,
+                    "retry_allowed": False,
+                    "handoff_required": False,
+                    "action_journal_path": journal_path,
+                    "continuity_evidence": continuity,
+                },
+                "payload": pre_payload,
+                "continuity_evidence": continuity,
+            }
+
+        image_action = (
+            copy.deepcopy(pending.get("action_outcome"))
+            if isinstance(pending.get("action_outcome"), dict)
+            else {}
+        )
+        if (
+            len(action_result_indexes) != 1
+            or len(action_result_raw_indexes) != 1
+        ):
+            if journal_path and journal_item_id:
+                _set_image_flow_action_slot_status(
+                    journal_path=journal_path,
+                    journal_item_id=journal_item_id,
+                    status="technical_failed",
+                    continuity_evidence={
+                        **continuity,
+                        "ok": False,
+                        "relation": "actual_action_row_missing",
+                    },
+                )
+            return {
+                "ok": False,
+                "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "terminal_gate": {
+                    "state": "technical_failed",
+                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "technical_failure": True,
+                    "reason": "image_action_actual_row_missing",
+                    "physical_action_count": 1,
+                    "result_candidate_count": 0,
+                    "retry_allowed": False,
+                    "handoff_required": False,
+                    "action_journal_path": journal_path,
+                },
+                "payload": pre_payload,
+                "continuity_evidence": continuity,
+            }
+        actual_action_ordinal = action_result_indexes[0]
+        actual_action_raw_index = action_result_raw_indexes[0]
+        mapped_indexes = [
+            int(pair.get("new_index"))
+            for pair in (continuity.get("matched_pairs") or [])
+            if isinstance(pair, dict)
+            and int(pair.get("old_index", -1))
+            == actual_action_ordinal
+            and isinstance(pair.get("new_index"), int)
+        ]
+        ordered_post = ordered_message_viewport_observations(
+            [
+                item
+                for item in authoritative_post_observations
+                if isinstance(item, dict)
+            ]
+        )
+        if len(mapped_indexes) != 1:
+            if journal_path and journal_item_id:
+                _set_image_flow_action_slot_status(
+                    journal_path=journal_path,
+                    journal_item_id=journal_item_id,
+                    status="technical_failed",
+                    continuity_evidence={
+                        **continuity,
+                        "ok": False,
+                        "reason": "image_action_result_mapping_not_unique",
+                    },
+                )
+            return {
+                "ok": False,
+                "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "terminal_gate": {
+                    "state": "technical_failed",
+                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "technical_failure": True,
+                    "reason": "image_action_result_mapping_not_unique",
+                    "physical_action_count": 1,
+                    "result_candidate_count": len(mapped_indexes),
+                    "retry_allowed": False,
+                    "handoff_required": False,
+                    "action_journal_path": journal_path,
+                },
+                "payload": pre_payload,
+                "continuity_evidence": continuity,
+            }
+        mapped_index = mapped_indexes[0]
+        if mapped_index < 0 or mapped_index >= len(ordered_post):
+            raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
+        mapped_observation_id = str(
+            ordered_post[mapped_index].get("observation_id") or ""
+        ).strip()
+        mapped_raw_indexes = [
+            index
+            for index, item in enumerate(authoritative_post_observations)
+            if isinstance(item, dict)
+            and str(item.get("observation_id") or "").strip()
+            == mapped_observation_id
+        ]
+        if not mapped_observation_id or len(mapped_raw_indexes) != 1:
+            raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
+        mapped_raw_index = mapped_raw_indexes[0]
+        actual_action_observation = copy.deepcopy(
+            action_frame_identity_observations[
+                actual_action_raw_index
+            ]
+        )
+        terminal_observation = apply_image_terminal_result(
+            actual_action_observation,
+            result,
+        )
+        summary = (
+            terminal_observation.get("_worker_image_action_summary")
+            if isinstance(
+                terminal_observation.get("_worker_image_action_summary"),
+                dict,
+            )
+            else {}
+        )
+        summary["image_flow_action_slot"] = dict(slot)
+        summary["image_flow_action_slot_status"] = "processed"
+        summary["image_flow_action_slot_continuity"] = dict(continuity)
+        terminal_observation["_worker_image_action_summary"] = summary
+        try:
+            validate_committed_image_identity(
+                terminal_observation,
+                conversation_id=target.conversation_id,
+                require_formalization_proof=True,
+            )
+            source_key = image_observation_source_key(
+                target,
+                terminal_observation,
+            )
+            terminal_source = (
+                terminal_observation.get("source_message")
+                if isinstance(
+                    terminal_observation.get("source_message"), dict
+                )
+                else {}
+            )
+            terminal_observation["source_message"] = {
+                **terminal_source,
+                "source_message_key": source_key,
+            }
+            _set_image_flow_action_slot_status(
+                journal_path=journal_path,
+                journal_item_id=journal_item_id,
+                status="processed",
+                continuity_evidence=continuity,
+            )
+            commit_action_journal_item_identity(
+                journal_path,
+                journal_item_id=journal_item_id,
+                source_message_key=source_key,
+            )
+        except (OSError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                "terminal_gate": {
+                    "state": "technical_failed",
+                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "technical_failure": True,
+                    "reason": "image_action_formalization_failed",
+                    "physical_action_count": 1,
+                    "result_candidate_count": 0,
+                    "retry_allowed": False,
+                    "handoff_required": False,
+                    "action_journal_path": journal_path,
+                    "error_type": type(exc).__name__,
+                },
+                "payload": pre_payload,
+                "continuity_evidence": continuity,
+            }
+
+        image_action["source_message_key"] = source_key
+        image_evidence = dict(image_action.get("evidence") or {})
+        image_evidence.update(
+            {
+                "action_kind": "image",
+                "image_flow_action_slot": dict(slot),
+                "image_flow_action_slot_continuity": dict(continuity),
+            }
+        )
+        image_action["evidence"] = image_evidence
+        image_action["terminal_payload"] = {
+            "state": "completed",
+            "media_action_terminal": (
+                MediaActionTerminal.COMMITTED_COMPLETED.value
+            ),
+            "error_code": None,
+            "reason_detail": None,
+            "customer_image_understanding": (
+                dict(result.get("customer_image_understanding") or {})
+                if isinstance(
+                    result.get("customer_image_understanding"), dict
+                )
+                else None
+            ),
+            "visual_bridge_input": (
+                dict(result.get("visual_bridge_input") or {})
+                if isinstance(result.get("visual_bridge_input"), dict)
+                else None
+            ),
+            "transaction": _safe_c2_image_transaction(
+                result.get("transaction")
+            ),
+            "image_flow_action_slot": dict(slot),
+            "image_flow_action_slot_status": "processed",
+        }
+        flow_outcomes.record(image_action)
+        (
+            terminal_observation,
+            terminal_state,
+            terminal_reason,
+        ) = self._persist_one_image_slot_terminal(
+            target=target,
+            payload=pre_payload,
+            terminal_observation=terminal_observation,
+            source_key=source_key,
+            origin_read_run_id=flow_outcomes.origin_read_run_id,
+            result=result,
+            stats=stats,
+        )
+        finalized_payload = (
+            dict(expansion_payload)
+            if isinstance(expansion_payload, dict)
+            else dict(pre_payload)
+        )
+        finalized_payload.pop("_pending_image_action", None)
+        finalized_payload["observations"] = (
+            _apply_worker_identity_from_continuity(
+                action_frame_identity_observations,
+                authoritative_post_observations,
+                continuity,
+                current_flow_read_run_id=str(
+                    slot.get("read_run_id") or ""
+                ).strip(),
+            )
+        )
+        current_row = dict(
+            finalized_payload["observations"][mapped_raw_index]
+        )
+        mapped_current = copy.deepcopy(terminal_observation)
+        # Continuity orders the actual action result in the latest viewport;
+        # it never rewrites the result's observation id or commit proof to the
+        # reread row.  Current geometry is retained only for this frame's
+        # ordering/diagnostics.
+        for geometry_field in ("bubble_rect", "bounds", "anchor"):
+            if geometry_field in current_row:
+                mapped_current[geometry_field] = copy.deepcopy(
+                    current_row[geometry_field]
+                )
+        mapped_current["_current_frame_geometry_evidence"] = {
+            "layout_snapshot_id": str(
+                finalized_payload.get("layout_snapshot_id") or ""
+            ),
+            "reread_observation_id": mapped_observation_id,
+            "current_sequence_ordinal": mapped_index,
+        }
+        finalized_payload["observations"][mapped_raw_index] = mapped_current
+        finalized_payload["committed_image_action_result"] = (
+            copy.deepcopy(terminal_observation)
+        )
+        finalized_payload["image_action_continuity"] = dict(continuity)
+        append_log(
+            "INFO",
+            "c2_image_flow_action_slot_processed",
+            "图片动作后的完整业务序列已证明连续；本次临时动作槽已结算并生成正式图片事实。",
+            metadata={
+                "conversation_id": target.conversation_id,
+                "remark_code": target.remark_code,
+                "source_message_key": source_key,
+                "terminal_state": terminal_state,
+                "terminal_reason": terminal_reason,
+                "continuity_evidence": continuity,
+                "image_persisted": False,
+            },
+        )
+        return {
+            "ok": True,
+            "payload": finalized_payload,
+            "continuity_evidence": continuity,
+        }
+
     @staticmethod
     def _persist_one_image_slot_terminal(
         *,
@@ -9274,13 +15033,8 @@ class TaskRunner:
         stats: dict[str, Any],
     ) -> tuple[dict[str, Any], str, str]:
         terminal_state = str(result.get("state") or "failed")
-        if terminal_state not in {"completed", "failed"}:
-            terminal_state = "failed"
-            result = {
-                **result,
-                "state": "failed",
-                "reason": "vision_terminal_state_invalid",
-            }
+        if terminal_state != "completed":
+            raise ValueError("C2_IMAGE_ACTION_RESULT_INCOMPLETE")
         validate_committed_image_identity(
             terminal_observation,
             conversation_id=target.conversation_id,
@@ -9294,27 +15048,14 @@ class TaskRunner:
         projected_state = str(
             terminal_observation.get("item_state") or terminal_state
         )
-        if projected_state in {"completed", "failed"}:
-            terminal_state = projected_state
+        if projected_state != "completed":
+            raise ValueError("C2_IMAGE_ACTION_RESULT_INCOMPLETE")
+        terminal_state = "completed"
         terminal_reason = str(
             terminal_observation.get("error_code")
             or result.get("reason")
             or ""
         )
-        if terminal_state == "failed":
-            artifact_dir_value = str(
-                payload.get("artifact_dir") or ""
-            ).strip()
-            if artifact_dir_value:
-                record_artifact_outcome(
-                    Path(artifact_dir_value),
-                    {
-                        "ok": False,
-                        "error_code": (
-                            terminal_reason or "C2_IMAGE_SLOT_FAILED"
-                        ),
-                    },
-                )
         ledger_result: dict[str, Any] = {
             "state": terminal_state,
             "reason": terminal_reason,
@@ -9327,21 +15068,20 @@ class TaskRunner:
                 source_message_key=source_key,
             ),
         }
-        if terminal_state == "completed":
-            ledger_result.update(
-                {
-                    "customer_image_understanding": dict(
-                        terminal_observation.get(
-                            "customer_image_understanding"
-                        )
-                        or {}
-                    ),
-                    "visual_bridge_input": dict(
-                        terminal_observation.get("visual_bridge_input")
-                        or {}
-                    ),
-                }
-            )
+        ledger_result.update(
+            {
+                "customer_image_understanding": dict(
+                    terminal_observation.get(
+                        "customer_image_understanding"
+                    )
+                    or {}
+                ),
+                "visual_bridge_input": dict(
+                    terminal_observation.get("visual_bridge_input")
+                    or {}
+                ),
+            }
+        )
         save_c2_ledger_terminal(
             conversation_id=target.conversation_id,
             source_message_key=source_key,
@@ -9349,11 +15089,7 @@ class TaskRunner:
             dedupe_key=None,
             message_type="image",
             terminal_state=terminal_state,
-            ingest_state=(
-                "waiting"
-                if terminal_state in {"completed", "failed"}
-                else "not_required"
-            ),
+            ingest_state="waiting",
             result=ledger_result,
         )
         mark_image_terminal(
@@ -9575,9 +15311,13 @@ class TaskRunner:
         cancel_check: Callable[[], bool | str] | None = None,
         allowed_new_observation_ids: set[str] | None = None,
         flow_outcomes: FlowOutcomeAccumulator | None = None,
+        operation_phase: C2ReadOperationPhase = C2_AUTHORIZED_READ_PHASE,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         observations = sidecar_payload.get("observations")
         stats = new_image_phase_result()
+        is_pre_send_refresh = (
+            operation_phase == C2_PRE_SEND_REFRESH_PHASE
+        )
         if not isinstance(observations, list):
             return sidecar_payload, stats
         payload = dict(sidecar_payload)
@@ -9598,7 +15338,14 @@ class TaskRunner:
         ]
         stats["discovered"] = len(indexed)
         image_action_started = False
-        for index, observation in sorted(indexed, key=lambda value: (visual_top(value[1]), value[0])):
+        # The frozen media orchestration handles the maximum current
+        # screen_order first. Geometry is used only to order rows inside this
+        # one authoritative frame; it is never copied into durable identity.
+        for index, observation in sorted(
+            indexed,
+            key=lambda value: (visual_top(value[1]), value[0]),
+            reverse=True,
+        ):
             source = observation.get("source_message") if isinstance(observation.get("source_message"), dict) else {}
             observation_id = str(
                 observation.get("observation_id") or ""
@@ -9629,9 +15376,11 @@ class TaskRunner:
             item_state = str(
                 observation.get("item_state") or "discovered"
             ).strip().lower()
-            provisional = (
-                identity_scope == "current_read_provisional"
-                and item_state == "discovered"
+            provisional = bool(
+                item_state == "discovered"
+                and identity_scope != "committed"
+                and allowed_new_observation_ids is not None
+                and observation_id in allowed_new_observation_ids
             )
             source_key = ""
             if not provisional:
@@ -9649,6 +15398,8 @@ class TaskRunner:
                         "error_code": (
                             "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
                         ),
+                        "technical_failure": True,
+                        "reason": "committed_image_identity_invalid",
                         "identity_errors": [
                             {
                                 "observation_id": observation_id,
@@ -9686,25 +15437,89 @@ class TaskRunner:
                         force_incident=True,
                     )
                     break
-            action_local_key = (
-                "image-action-candidate:"
-                + hashlib.sha256(
-                    json.dumps(
-                        {
-                            "conversation_id": target.conversation_id,
-                            "read_run_id": (
-                                flow_outcomes.origin_read_run_id
-                                if flow_outcomes is not None
-                                else ""
-                            ),
-                            "observation_id": observation_id,
-                        },
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                ).hexdigest()[:40]
-            )
+            image_flow_action_slot: dict[str, Any] | None = None
+            action_local_key = source_key or observation_id
+            if provisional:
+                frame_action_binding = _validated_image_frame_action_binding(
+                    payload,
+                    observation,
+                )
+                ordered_current_observations = (
+                    ordered_message_viewport_observations(
+                        [
+                            item
+                            for item in payload.get("observations") or []
+                            if isinstance(item, dict)
+                        ]
+                    )
+                )
+                selected_orders = [
+                    order
+                    for order, item in enumerate(
+                        ordered_current_observations
+                    )
+                    if str(item.get("observation_id") or "").strip()
+                    == observation_id
+                ]
+                if flow_outcomes is None or len(selected_orders) != 1:
+                    stats["terminal_gate"] = {
+                        "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                        "technical_failure": True,
+                        "reason": "image_flow_action_slot_contract_invalid",
+                        "identity_errors": [],
+                        "authoritative_frame_source": str(
+                            payload.get("authoritative_frame_source")
+                            or "initial_read"
+                        ),
+                        "ui_frame_invalidated": False,
+                    }
+                    enriched_observations[index] = None
+                    break
+                selected_sequence_ordinal = selected_orders[0]
+                if frame_action_binding and int(
+                    frame_action_binding[
+                        "selected_business_screen_order"
+                    ]
+                ) != selected_sequence_ordinal:
+                    stats["terminal_gate"] = {
+                        "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                        "technical_failure": True,
+                        "reason": "image_flow_action_slot_order_conflict",
+                        "identity_errors": [],
+                        "authoritative_frame_source": str(
+                            payload.get("authoritative_frame_source")
+                            or "initial_read"
+                        ),
+                        "ui_frame_invalidated": False,
+                    }
+                    enriched_observations[index] = None
+                    break
+                try:
+                    (
+                        image_flow_action_slot,
+                        action_local_key,
+                    ) = _plan_image_flow_action_slot(
+                        conversation_id=target.conversation_id,
+                        read_run_id=flow_outcomes.origin_read_run_id,
+                        payload=payload,
+                        selected_sequence_ordinal=(
+                            selected_sequence_ordinal
+                        ),
+                    )
+                except ValueError:
+                    stats["terminal_gate"] = {
+                        "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                        "technical_failure": True,
+                        "reason": "image_flow_action_slot_contract_invalid",
+                        "identity_errors": [],
+                        "authoritative_frame_source": str(
+                            payload.get("authoritative_frame_source")
+                            or "initial_read"
+                        ),
+                        "ui_frame_invalidated": False,
+                    }
+                    enriched_observations[index] = None
+                    break
             common_metadata = {
                 "conversation_id": target.conversation_id,
                 "remark_code": target.remark_code,
@@ -9723,6 +15538,7 @@ class TaskRunner:
                 "review_path": payload.get("review_path"),
                 "image_persisted": False,
             }
+            recovered_pending_result: dict[str, Any] | None = None
             if provisional:
                 prior_journal_path = action_journal_path(
                     "image",
@@ -9756,6 +15572,20 @@ class TaskRunner:
                         or prior_terminal.get("error_code")
                         or ""
                     ).strip()
+                    prior_phase = str(
+                        prior_item.get("action_phase") or ""
+                    ).strip()
+                    prior_mapping = (
+                        prior_terminal.get("confirmed_action_mapping")
+                        if isinstance(
+                            prior_terminal.get("confirmed_action_mapping"),
+                            dict,
+                        )
+                        else {}
+                    )
+                    prior_image_sha256 = str(
+                        prior_terminal.get("image_sha256") or ""
+                    ).strip().lower()
                     if str(
                         prior_item.get("action_phase") or ""
                     ).strip() == "cancelled_before_trigger":
@@ -9787,6 +15617,8 @@ class TaskRunner:
                     ):
                         stats["terminal_gate"] = {
                             "error_code": prior_error,
+                            "technical_failure": True,
+                            "reason": "persisted_image_action_result_invalid",
                             "identity_errors": [
                                 {
                                     "observation_id": observation_id,
@@ -9817,22 +15649,158 @@ class TaskRunner:
                             metadata=common_metadata,
                         )
                         break
+                    if (
+                        prior_phase == "confirmed"
+                        and prior_mapping.get("binding_confirmed") is True
+                        and len(prior_image_sha256) == 64
+                        and not prior_error
+                    ):
+                        reserved_id = str(
+                            prior_journal.get("reserved_worker_stable_id")
+                            or ""
+                        ).strip()
+                        if not re.fullmatch(
+                            r"worker-message-[1-9]\d*",
+                            reserved_id,
+                        ):
+                            stats["terminal_gate"] = {
+                                "error_code": (
+                                    "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                                ),
+                                "technical_failure": True,
+                                "reason": (
+                                    "persisted_image_action_reservation_invalid"
+                                ),
+                                "identity_errors": [],
+                                "authoritative_frame_source": (
+                                    "action_journal_recovery"
+                                ),
+                                "ui_frame_invalidated": False,
+                                "action_journal_path": str(
+                                    prior_journal_path
+                                ),
+                            }
+                            enriched_observations[index] = None
+                            break
+                        prior_action_frame_observations = [
+                            copy.deepcopy(item)
+                            for item in (
+                                prior_terminal.get(
+                                    "action_frame_observations"
+                                )
+                                or []
+                            )
+                            if isinstance(item, dict)
+                        ]
+                        prior_trigger_observation_id = str(
+                            prior_mapping.get("trigger_observation_id")
+                            or prior_mapping.get("post_observation_id")
+                            or ""
+                        ).strip()
+                        prior_actual_rows = [
+                            item
+                            for item in prior_action_frame_observations
+                            if str(
+                                item.get("observation_id") or ""
+                            ).strip()
+                            == prior_trigger_observation_id
+                            and str(
+                                item.get("row_kind") or ""
+                            ).strip().lower()
+                            == "image_bubble"
+                        ]
+                        if len(prior_actual_rows) != 1:
+                            stats["terminal_gate"] = {
+                                "error_code": (
+                                    "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                                ),
+                                "technical_failure": True,
+                                "reason": (
+                                    "persisted_image_action_frame_missing"
+                                ),
+                                "identity_errors": [],
+                                "authoritative_frame_source": (
+                                    "action_journal_recovery"
+                                ),
+                                "ui_frame_invalidated": False,
+                                "action_journal_path": str(
+                                    prior_journal_path
+                                ),
+                            }
+                            enriched_observations[index] = None
+                            break
+                        recovered_actual_observation = copy.deepcopy(
+                            prior_actual_rows[0]
+                        )
+                        recovered_actual_observation[
+                            "_worker_stable_id"
+                        ] = reserved_id
+                        recovered_actual_observation[
+                            "_worker_identity_scope"
+                        ] = "current_read_provisional"
+                        observation["_worker_stable_id"] = reserved_id
+                        observation["_worker_identity_scope"] = (
+                            "current_read_provisional"
+                        )
+                        receipt = {
+                            **dict(prior_mapping),
+                            "image_sha256": prior_image_sha256,
+                        }
+                        recovered_pending_result = {
+                            "state": "completed",
+                            "action_phase": "confirmed",
+                            "business_state": "completed",
+                            "business_result_confirmed": True,
+                            "ui_action_performed": False,
+                            "transaction": {
+                                **dict(prior_mapping),
+                                "current_frame_target_selected": True,
+                                "image_sha256": prior_image_sha256,
+                                "action_frame_observations": (
+                                    prior_action_frame_observations
+                                ),
+                                "action_frame_layout_snapshot_id": str(
+                                    prior_terminal.get(
+                                        "action_frame_layout_snapshot_id"
+                                    )
+                                    or ""
+                                ),
+                            },
+                            "customer_image_understanding": (
+                                prior_terminal.get(
+                                    "customer_image_understanding"
+                                )
+                            ),
+                            "visual_bridge_input": prior_terminal.get(
+                                "visual_bridge_input"
+                            ),
+                            "_confirmed_image_action_receipt": receipt,
+                            "_actual_image_action_observation": (
+                                recovered_actual_observation
+                            ),
+                            "_image_identity_receipt_confirmed": True,
+                            "_image_action_id": action_local_key,
+                            "_image_action_journal_path": str(
+                                prior_journal_path
+                            ),
+                            "_image_action_journal_item_id": (
+                                action_local_key
+                            ),
+                            "_image_flow_action_slot": dict(
+                                image_flow_action_slot or {}
+                            ),
+                        }
             append_log(
                 "INFO",
                 "c2_image_slot_discovered",
                 "C2 在最终权威画面发现图片槽位。",
                 metadata=common_metadata,
             )
-            if provisional and (
-                not observation_id
-                or not str(
-                    observation.get("_worker_stable_id") or ""
-                ).strip()
-            ):
+            if provisional and not observation_id:
                 append_log(
                     "WARN",
                     "c2_image_identity_rejected",
-                    "C2 图片临时身份合同不完整；本轮不调用 Vision。",
+                    "C2 图片本帧动作候选缺少观察编号；本轮不调用 Vision。",
                     error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
                     metadata=common_metadata,
                 )
@@ -9905,7 +15873,9 @@ class TaskRunner:
                 )
                 break
             else:
-                if image_action_started:
+                if recovered_pending_result is not None:
+                    result = recovered_pending_result
+                elif image_action_started:
                     # Every irreversible image operation invalidates the
                     # frame. Remaining candidates are selected only after a
                     # fresh read and sequence alignment.
@@ -9933,8 +15903,10 @@ class TaskRunner:
                     payload=payload,
                     observation=observation,
                     action_local_id=action_local_key,
+                    image_flow_action_slot=image_flow_action_slot,
                     cancel_check=cancel_check,
                     flow_outcomes=flow_outcomes,
+                    operation_phase=operation_phase,
                 )
             normalized = self._normalize_one_image_slot_result(
                 result,
@@ -9946,6 +15918,45 @@ class TaskRunner:
             result_action_phase = normalized["action_phase"]
             if normalized["removed_from_final_screen"]:
                 image_action_started = True
+                if result_reason == "C2_PRE_SEND_LAYOUT_INVALID":
+                    stats["terminal_gate"] = {
+                        "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+                        "identity_errors": [],
+                        "authoritative_frame_source": str(
+                            payload.get("authoritative_frame_source")
+                            or "final_read"
+                        ),
+                        "ui_frame_invalidated": False,
+                        "action_journal_path": str(
+                            result.get("_image_action_journal_path") or ""
+                        ),
+                        "layout_evidence": dict(
+                            (transaction or {}).get(
+                                "message_viewport_change_evidence"
+                            )
+                            or {}
+                        ),
+                    }
+                    enriched_observations[index] = None
+                    break
+                if (
+                    result_reason in PRE_SEND_REIDENTIFICATION_ERRORS
+                    and is_pre_send_refresh
+                ):
+                    stats["terminal_gate"] = {
+                        "error_code": result_reason,
+                        "identity_errors": [],
+                        "authoritative_frame_source": str(
+                            payload.get("authoritative_frame_source")
+                            or "final_read"
+                        ),
+                        "ui_frame_invalidated": False,
+                        "action_journal_path": str(
+                            result.get("_image_action_journal_path") or ""
+                        ),
+                    }
+                    enriched_observations[index] = None
+                    break
                 stats["removed_from_final_screen"] += 1
                 mark_image_removed_from_final_screen(
                     stats,
@@ -10019,84 +16030,43 @@ class TaskRunner:
                     metadata={**common_metadata, "image_persisted": False},
                 )
                 break
-            terminal_observation = apply_image_terminal_result(
-                observation,
-                result,
-            )
-            try:
-                validate_committed_image_identity(
-                    terminal_observation,
-                    conversation_id=target.conversation_id,
-                    require_formalization_proof=True,
-                )
-            except ValueError:
+            if terminal_state != "completed":
                 journal_path = str(
                     result.get("_image_action_journal_path") or ""
                 ).strip()
+                technical_error = str(
+                    result.get("reason")
+                    or "C2_IMAGE_ACTION_RESULT_INCOMPLETE"
+                ).strip()
                 stats["terminal_gate"] = {
-                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
-                    "identity_errors": [
-                        {
-                            "observation_id": observation_id,
-                            "row_kind": "image_bubble",
-                            "error_code": (
-                                "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
-                            ),
-                            "reason": str(
-                                terminal_observation.get("reason_detail")
-                                or "confirmed_image_identity_receipt_missing_or_invalid"
-                            ),
-                        }
-                    ],
-                    "authoritative_frame_source": (
-                        "action_journal_recovery"
+                    "error_code": technical_error,
+                    "technical_failure": True,
+                    "reason": "image_action_did_not_produce_complete_result",
+                    "identity_errors": [],
+                    "authoritative_frame_source": "action_result",
+                    "ui_frame_invalidated": bool(
+                        normalized["ui_frame_invalidated"]
                     ),
-                    "ui_frame_invalidated": False,
                     "action_journal_path": journal_path,
                 }
                 enriched_observations[index] = None
                 append_log(
                     "ERROR",
-                    "c2_image_identity_receipt_rejected",
-                    "图片动作缺少合法身份确认回执；未生成正式消息、Ledger 或 Outbox，已转入独立身份门禁。",
-                    error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "c2_image_action_technical_failed",
+                    "图片动作未形成完整唯一回执；保留证据并停止 Worker，不生成正式消息或转人工。",
+                    error_code=technical_error,
                     metadata={
                         **common_metadata,
                         "action_phase": result_action_phase,
+                        "action_was_attempted": action_was_attempted,
                         "action_journal_path": journal_path,
-                        "reason": result_reason,
                         "reason_detail": str(
                             result.get("reason_detail") or ""
                         ),
-                        "diagnostics": {
-                            "events": [
-                                _safe_c2_image_diagnostic_event(item)
-                                for item in (
-                                    diagnostics.get("events") or []
-                                )
-                                if isinstance(item, dict)
-                            ],
-                            "image_persisted": False,
-                        },
                     },
                     force_incident=True,
                 )
                 break
-            source_key = image_observation_source_key(
-                target,
-                terminal_observation,
-            )
-            terminal_source = (
-                terminal_observation.get("source_message")
-                if isinstance(
-                    terminal_observation.get("source_message"), dict
-                )
-                else {}
-            )
-            terminal_observation["source_message"] = {
-                **terminal_source,
-                "source_message_key": source_key,
-            }
             journal_path = str(
                 result.get("_image_action_journal_path") or ""
             ).strip()
@@ -10104,155 +16074,127 @@ class TaskRunner:
                 result.get("_image_action_journal_item_id")
                 or action_local_key
             ).strip()
-            if journal_path:
-                try:
-                    commit_action_journal_item_identity(
-                        journal_path,
-                        journal_item_id=journal_item_id,
-                        source_message_key=source_key,
-                    )
-                except (OSError, ValueError) as exc:
-                    stats["terminal_gate"] = {
-                        "error_code": (
-                            "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
-                        ),
-                        "identity_errors": [
-                            {
-                                "observation_id": observation_id,
-                                "row_kind": "image_bubble",
-                                "error_code": (
-                                    "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
-                                ),
-                                "reason": "image_identity_journal_commit_failed",
-                                "signature": type(exc).__name__,
-                            }
-                        ],
-                        "authoritative_frame_source": (
-                            "action_journal_recovery"
-                        ),
-                        "ui_frame_invalidated": False,
-                        "action_journal_path": journal_path,
-                    }
-                    enriched_observations[index] = None
-                    append_log(
-                        "ERROR",
-                        "c2_image_identity_journal_commit_failed",
-                        "图片身份回执有效，但 ActionJournal 正式化失败；已禁止 Ledger、Outbox、入库和 Brain。",
-                        error_code=(
-                            "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
-                        ),
-                        metadata={
-                            **common_metadata,
-                            "error_type": type(exc).__name__,
-                        },
-                        force_incident=True,
-                    )
-                    break
-            image_action["source_message_key"] = source_key
-            image_evidence = dict(image_action.get("evidence") or {})
-            image_evidence["action_kind"] = "image"
-            image_action["evidence"] = image_evidence
-            image_action["terminal_payload"] = {
-                "state": str(result.get("state") or "failed"),
-                "media_action_terminal": (
-                    MediaActionTerminal.COMMITTED_COMPLETED.value
-                    if str(result.get("state") or "") == "completed"
-                    else MediaActionTerminal.COMMITTED_FAILED.value
+            actual_action_observation = (
+                result.get("_actual_image_action_observation")
+                if isinstance(
+                    result.get("_actual_image_action_observation"),
+                    dict,
+                )
+                else {}
+            )
+            receipt = confirmed_image_identity_receipt(
+                actual_action_observation,
+                result,
+            )
+            if (
+                receipt is None
+                or not journal_path
+                or not journal_item_id
+                or not isinstance(image_flow_action_slot, dict)
+            ):
+                stats["terminal_gate"] = {
+                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "technical_failure": True,
+                    "reason": "image_action_result_receipt_invalid",
+                    "identity_errors": [],
+                    "authoritative_frame_source": "action_result",
+                    "ui_frame_invalidated": bool(
+                        normalized["ui_frame_invalidated"]
+                    ),
+                    "action_journal_path": journal_path,
+                }
+                enriched_observations[index] = None
+                break
+            # A successful copy/Vision receipt is still only an action result.
+            # Do not create a durable image, Ledger or Outbox until the next
+            # full frame proves one of the allowed continuity relations.
+            pending_terminal_payload = {
+                "state": "confirmed_result_pending_continuity",
+                "media_action_terminal": None,
+                "error_code": None,
+                "confirmed_action_mapping": dict(receipt),
+                "image_sha256": str(
+                    receipt.get("image_sha256") or ""
+                ).strip().lower(),
+                "customer_image_understanding": copy.deepcopy(
+                    result.get("customer_image_understanding")
                 ),
-                "error_code": (
-                    str(result.get("reason") or "")
-                    if str(result.get("state") or "") == "failed"
-                    else None
-                ),
-                "reason_detail": (
-                    str(transaction.get("status") or result_reason)
-                    if str(result.get("state") or "") == "failed"
-                    else None
-                ),
-                "customer_image_understanding": (
-                    dict(result.get("customer_image_understanding") or {})
-                    if isinstance(
-                        result.get("customer_image_understanding"), dict
-                    )
-                    else None
-                ),
-                "visual_bridge_input": (
-                    dict(result.get("visual_bridge_input") or {})
-                    if isinstance(result.get("visual_bridge_input"), dict)
-                    else None
+                "visual_bridge_input": copy.deepcopy(
+                    result.get("visual_bridge_input")
                 ),
                 "transaction": _safe_c2_image_transaction(
                     result.get("transaction")
                 ),
-            }
-            if flow_outcomes is not None and (
-                action_was_attempted
-                or raw_terminal_state in {"completed", "failed"}
-            ):
-                flow_outcomes.record(image_action)
-            append_log(
-                "INFO" if terminal_state == "completed" else "WARN",
-                "c2_image_slot_finished",
-                "C2 单张图片处理已得到明确终态。",
-                error_code=(str(result.get("reason") or "") or None)
-                if terminal_state != "completed"
-                else None,
-                metadata={
-                    **common_metadata,
-                    "terminal_state": str(result.get("state") or "failed"),
-                    "reason": str(result.get("reason") or ""),
-                    "error_type": str(result.get("error_type") or ""),
-                    "total_duration_ms": diagnostics.get("total_duration_ms"),
-                    "transaction": _safe_c2_image_transaction(result.get("transaction")),
-                    "image_persisted": False,
-                },
-            )
-            (
-                terminal_observation,
-                terminal_state,
-                terminal_reason,
-            ) = self._persist_one_image_slot_terminal(
-                target=target,
-                payload=payload,
-                terminal_observation=terminal_observation,
-                source_key=source_key,
-                origin_read_run_id=(
-                    flow_outcomes.origin_read_run_id
-                    if flow_outcomes is not None
-                    else ""
-                ),
-                result=result,
-                stats=stats,
-            )
-            enriched_observations[index] = terminal_observation
-            summary = str(terminal_observation.get("content_clean") or "") if isinstance(terminal_observation, dict) else ""
-            append_log(
-                "INFO" if terminal_state == "completed" else "WARN",
-                "c2_image_slot_terminalized",
-                "C2 图片结果已映射回统一消息槽位。",
-                error_code=(str(result.get("reason") or "") or None) if terminal_state != "completed" else None,
-                metadata={
-                    **common_metadata,
-                    "terminal_state": terminal_state,
-                    "reason": terminal_reason,
-                    "vision_summary_length": len(summary),
-                    "vision_summary_sha256": _c2_text_fingerprint(summary),
-                    "transaction": _safe_c2_image_transaction(
+                "action_frame_observations": [
+                    copy.deepcopy(item)
+                    for item in (
+                        (
+                            result.get("transaction")
+                            if isinstance(
+                                result.get("transaction"), dict
+                            )
+                            else {}
+                        ).get("action_frame_observations")
+                        or []
+                    )
+                    if isinstance(item, dict)
+                ],
+                "action_frame_layout_snapshot_id": str(
+                    (
                         result.get("transaction")
+                        if isinstance(result.get("transaction"), dict)
+                        else {}
+                    ).get("action_frame_layout_snapshot_id")
+                    or ""
+                ),
+                "image_flow_action_slot": dict(image_flow_action_slot),
+                "image_flow_action_slot_status": (
+                    "confirmed_result_pending_continuity"
+                ),
+            }
+            update_action_journal_item(
+                journal_path,
+                journal_item_id=journal_item_id,
+                action_phase=result_action_phase,
+                business_state="confirmed_result_pending_continuity",
+                business_result_confirmed=False,
+                error_code="",
+                terminal_payload=pending_terminal_payload,
+            )
+            payload["_pending_image_action"] = {
+                "schema_version": 1,
+                "action_local_key": action_local_key,
+                "journal_path": journal_path,
+                "journal_item_id": journal_item_id,
+                "selected_observation": copy.deepcopy(observation),
+                "result": copy.deepcopy(result),
+                "action_outcome": copy.deepcopy(image_action),
+                "action_was_attempted": action_was_attempted,
+                "raw_terminal_state": raw_terminal_state,
+                "image_flow_action_slot": dict(image_flow_action_slot),
+            }
+            append_log(
+                "INFO",
+                "c2_image_action_result_waiting_full_reread",
+                "图片动作回执已确认；等待同一 read flow 的完整画面连续性验证后再生成正式消息。",
+                metadata={
+                    **common_metadata,
+                    "action_plan_revision": image_flow_action_slot[
+                        "action_plan_revision"
+                    ],
+                    "selected_sequence_ordinal": image_flow_action_slot[
+                        "selected_sequence_ordinal"
+                    ],
+                    "pre_action_business_projection_digest": (
+                        image_flow_action_slot[
+                            "pre_action_business_projection_digest"
+                        ]
                     ),
-                    "diagnostics": {
-                        "trace_id": str(diagnostics.get("trace_id") or ""),
-                        "total_duration_ms": diagnostics.get("total_duration_ms"),
-                        "events": [
-                            _safe_c2_image_diagnostic_event(item)
-                            for item in (diagnostics.get("events") or [])
-                            if isinstance(item, dict)
-                        ],
-                    },
                     "image_persisted": False,
                 },
-                force_incident=terminal_state == "failed",
             )
+            enriched_observations[index] = observation
+            break
         payload["observations"] = [
             item
             for item in enriched_observations
@@ -10352,6 +16294,11 @@ class TaskRunner:
                     "error_code": "C2_TARGET_NOT_ALLOWED_BY_BATCH_AUTHORIZATION",
                     "batch_id": current_batch_id,
                 }
+            task_payload = (
+                status.get("task")
+                if isinstance(status.get("task"), dict)
+                else {}
+            )
             status_fingerprint = json.dumps(
                 {
                     "batch_id": status.get("batch_id"),
@@ -10379,11 +16326,31 @@ class TaskRunner:
                     self.current_ui_lock.update_step("c3_brain_waiting")
                 time.sleep(max(0.1, CONFIG.c3_brain_poll_interval_seconds))
                 continue
-            task_payload = (
-                status.get("task")
-                if isinstance(status.get("task"), dict)
-                else {}
+            checkpoint_binding = self._bind_pre_send_fact_checkpoint(
+                status=status,
+                target=target,
             )
+            if checkpoint_binding.get("ok") is not True:
+                reply_task_id = str(task_payload.get("id") or "").strip()
+                reply_task_settled = (
+                    self._settle_chat_reply_context_failure_before_unlock(
+                        binding,
+                        task_id=reply_task_id,
+                        source_error_code=PRE_SEND_FACT_CHECKPOINT_ERROR,
+                        evidence={
+                            "checkpoint_binding": checkpoint_binding,
+                            "batch_id": current_batch_id,
+                        },
+                    )
+                )
+                return {
+                    "ok": False,
+                    "error_code": PRE_SEND_FACT_CHECKPOINT_ERROR,
+                    "failure_step": "pre_send_checkpoint",
+                    "batch": status,
+                    "checkpoint_binding": checkpoint_binding,
+                    "reply_task_settled": reply_task_settled,
+                }
             reply_task_id = str(task_payload.get("id") or "").strip()
             self._emit_runtime_process(
                 {"event": "reply_ready", **self._runtime_process_context}
@@ -10411,6 +16378,7 @@ class TaskRunner:
                             refresh_read.get("error_code")
                             or "PRE_SEND_REFRESH_FAILED"
                         ),
+                        evidence={"pre_send_refresh": refresh_read},
                     )
                 )
                 return {
@@ -10418,6 +16386,55 @@ class TaskRunner:
                     "error_code": str(refresh_read.get("error_code") or "PRE_SEND_REFRESH_FAILED"),
                     "batch": status,
                     "pre_send_refresh": refresh_read,
+                    "reply_task_settled": reply_task_settled,
+                }
+            expected_context_guard = (
+                refresh_read.get("send_context_guard")
+                if isinstance(refresh_read.get("send_context_guard"), dict)
+                else {}
+            )
+            send_identity_frame = (
+                refresh_read.get("send_identity_frame")
+                if isinstance(refresh_read.get("send_identity_frame"), dict)
+                else {}
+            )
+            raw_pre_send_observations = send_identity_frame.get(
+                "observations"
+            )
+            pre_send_observations = [
+                dict(item)
+                for item in (raw_pre_send_observations or [])
+                if isinstance(item, dict)
+            ]
+            expected_guard_validation = (
+                _validate_pre_send_context_guard(
+                    expected_context_guard,
+                    raw_pre_send_observations,
+                )
+            )
+            if expected_guard_validation.get("ok") is not True:
+                reply_task_settled = (
+                    self._settle_chat_reply_context_failure_before_unlock(
+                        binding,
+                        task_id=reply_task_id,
+                        source_error_code=PRE_SEND_LAYOUT_ERROR,
+                        evidence={
+                            "pre_send_refresh": refresh_read,
+                            "send_context_guard_validation": (
+                                expected_guard_validation
+                            ),
+                        },
+                    )
+                )
+                return {
+                    "ok": False,
+                    "error_code": PRE_SEND_LAYOUT_ERROR,
+                    "failure_step": "pre_send_refresh",
+                    "batch": status,
+                    "pre_send_refresh": refresh_read,
+                    "send_context_guard_validation": (
+                        expected_guard_validation
+                    ),
                     "reply_task_settled": reply_task_settled,
                 }
             if int(refresh_read.get("new_self_message_count") or 0) > 0:
@@ -10441,39 +16458,59 @@ class TaskRunner:
                     "batch": status,
                     "pre_send_refresh": refresh_read,
                 }
-            expected_context_guard = (
-                refresh_read.get("send_context_guard")
-                if isinstance(refresh_read.get("send_context_guard"), dict)
-                else {}
-            )
-            if (
-                int(expected_context_guard.get("schema_version") or 0) != 1
-                or not isinstance(expected_context_guard.get("sequence"), list)
-            ):
-                return {
-                    "ok": False,
-                    "error_code": "C3_SEND_CONTEXT_GUARD_MISSING",
-                    "batch": status,
-                    "pre_send_refresh": refresh_read,
-                }
-            send_identity_frame = (
-                refresh_read.get("send_identity_frame")
-                if isinstance(refresh_read.get("send_identity_frame"), dict)
-                else {}
-            )
-            pre_send_observations = [
-                dict(item)
-                for item in (send_identity_frame.get("observations") or [])
-                if isinstance(item, dict)
-            ]
             pre_send_frame_id = str(
                 send_identity_frame.get("frame_id") or ""
             ).strip()
+            empty_welcome_baseline = bool(
+                refresh_read.get("pre_send_empty_welcome_baseline")
+                is True
+            )
+            checkpoint_context = (
+                target.raw.get("pre_send_fact_checkpoint_context")
+                if isinstance(target.raw, dict)
+                and isinstance(
+                    target.raw.get("pre_send_fact_checkpoint_context"),
+                    dict,
+                )
+                else {}
+            )
+            expected_context_guard = (
+                _bind_worker_continuity_contract_to_send_guard(
+                    expected_context_guard,
+                    pre_send_observations,
+                    checkpoint=(
+                        dict(checkpoint_context.get("checkpoint") or {})
+                        if isinstance(
+                            checkpoint_context.get("checkpoint"), dict
+                        )
+                        else {}
+                    ),
+                    checkpoint_comparison=(
+                        dict(
+                            refresh_read.get(
+                                "pre_send_fact_checkpoint_comparison"
+                            )
+                            or {}
+                        )
+                        if isinstance(
+                            refresh_read.get(
+                                "pre_send_fact_checkpoint_comparison"
+                            ),
+                            dict,
+                        )
+                        else {}
+                    ),
+                    empty_welcome_baseline=empty_welcome_baseline,
+                )
+            )
             if (
                 send_identity_frame.get("contract_revision")
                 != contract_revision()
                 or not pre_send_frame_id
-                or not pre_send_observations
+                or (
+                    not pre_send_observations
+                    and not empty_welcome_baseline
+                )
             ):
                 return {
                     "ok": False,
@@ -10568,6 +16605,40 @@ class TaskRunner:
                 send_token=claim.send_token,
                 reply_text_hash=claim.reply_text_hash,
             )
+            claim_checkpoint = (
+                self._validate_claim_pre_send_fact_checkpoint(
+                    claim=claim,
+                    target=target,
+                    batch_id=current_batch_id,
+                )
+            )
+            if claim_checkpoint.get("ok") is not True:
+                self._queue_and_submit_reply_send_ack(
+                    binding,
+                    claim,
+                    send_result="failed",
+                    action_phase="not_attempted",
+                    reply_text_hash=claim.reply_text_hash,
+                    evidence={
+                        "claim_pre_send_fact_checkpoint": claim_checkpoint,
+                    },
+                    error_code=PRE_SEND_FACT_CHECKPOINT_ERROR,
+                    remark=(
+                        "claim-send 返回的事实 checkpoint 与发送前已绑定副本"
+                        "不一致，未操作微信。"
+                    ),
+                )
+                self.set_run_status("faulted")
+                self.on_error(
+                    "发送票事实 checkpoint 无效，客户端已进入故障状态并停止接单。"
+                )
+                return {
+                    "ok": False,
+                    "error_code": PRE_SEND_FACT_CHECKPOINT_ERROR,
+                    "failure_step": "claim_send_checkpoint",
+                    "batch": status,
+                    "claim_checkpoint": claim_checkpoint,
+                }
             send_journal_path = (
                 self.bridge.send_transaction_journal_path(
                     claim.reply_action_id
@@ -10651,7 +16722,10 @@ class TaskRunner:
                 pre_send_observations,
                 committed_ids=committed_pre_ids,
             )
-            if not pre_send_identity_sequence:
+            if (
+                not pre_send_identity_sequence
+                and not empty_welcome_baseline
+            ):
                 self._queue_and_submit_reply_send_ack(
                     binding,
                     claim,
@@ -10932,6 +17006,7 @@ class TaskRunner:
         read_run_id: str,
         excluded_voice_anchor_keys: set[str],
         flow_outcomes: FlowOutcomeAccumulator | None = None,
+        operation_phase: C2ReadOperationPhase = C2_AUTHORIZED_READ_PHASE,
     ) -> dict[str, Any]:
         """The only production voice orchestrator: prepare, persist, execute."""
 
@@ -10945,16 +17020,197 @@ class TaskRunner:
         current_payload["ui_frame_invalidated"] = bool(
             current_payload.get("ui_frame_invalidated")
         )
+        is_pre_send_refresh = (
+            operation_phase == C2_PRE_SEND_REFRESH_PHASE
+        )
         item_outcomes: list[dict[str, Any]] = []
         failure_code = ""
         terminal_gate: dict[str, Any] | None = None
-        cancelled_prepares = 0
+        reidentification_used = bool(
+            is_pre_send_refresh
+            and
+            int(
+                current_payload.get("pre_send_reidentification_attempts")
+                or 0
+            )
+        )
         remaining_actions = 32
-        attempted_fingerprints: set[str] = set()
+
+        def viewport_digest(payload: dict[str, Any]) -> str:
+            for key in (
+                "send_context_guard",
+                "message_viewport_change_evidence",
+            ):
+                evidence = (
+                    payload.get(key)
+                    if isinstance(payload.get(key), dict)
+                    else {}
+                )
+                digest = str(
+                    evidence.get("message_viewport_change_digest") or ""
+                ).strip()
+                if digest:
+                    return digest
+            return str(
+                payload.get("message_viewport_change_digest") or ""
+            ).strip()
+
+        def reconcile_prepare_frame(
+            before_payload: dict[str, Any],
+            after_payload: dict[str, Any],
+        ) -> tuple[
+            list[Any],
+            dict[str, Any],
+            dict[str, Any] | None,
+            bool,
+        ]:
+            before_observations = list(
+                before_payload.get("observations") or []
+            )
+            after_observations = list(
+                after_payload.get("observations") or []
+            )
+            # A Sidecar prepare response is the newest immutable action
+            # frame.  It is not required to prove a provisional media row's
+            # durable identity before the first click.  When the previous
+            # frame has no committed Worker identity, adopt the fresh frame
+            # as-is and number only its non-media/new facts below.  This is
+            # deliberately not reported as a continuity success.
+            has_committed_before = any(
+                isinstance(item, dict)
+                and str(item.get("_worker_stable_id") or "").strip()
+                and (
+                    str(item.get("_worker_identity_scope") or "")
+                    .strip()
+                    .lower()
+                    == "committed"
+                    or isinstance(
+                        item.get("_worker_committed_message"), dict
+                    )
+                )
+                for item in before_observations
+            )
+            if not has_committed_before:
+                latest_frame_observations = [
+                    {
+                        **item,
+                        "_worker_current_flow_media_candidate": True,
+                    }
+                    if isinstance(item, dict)
+                    and str(item.get("message_type") or "")
+                    .strip()
+                    .lower()
+                    in {"voice", "image"}
+                    and str(item.get("_worker_identity_scope") or "")
+                    .strip()
+                    .lower()
+                    != "committed"
+                    else item
+                    for item in after_observations
+                ]
+                return (
+                    latest_frame_observations,
+                    {
+                        "relation": "continuity_context_expansion_required",
+                        "reason": (
+                            "fresh_action_frame_has_no_prior_committed_identity"
+                        ),
+                        "matched_pairs": [],
+                        "new_suffix_indexes": [],
+                        "overlap_candidates": [],
+                    },
+                    None,
+                    True,
+                )
+            continuity = compare_business_viewport_continuity(
+                _business_projection_for_payload(before_payload),
+                _business_projection_for_payload(
+                    after_payload,
+                    after_observations,
+                ),
+                old_boundary_tokens=(
+                    _business_boundary_tokens_for_payload(
+                        before_payload,
+                        committed_only=True,
+                    )
+                ),
+                new_boundary_tokens=(
+                    _business_boundary_tokens_for_payload(
+                        after_payload,
+                        after_observations,
+                        committed_only=False,
+                    )
+                ),
+                context_expansion_used=bool(
+                    before_payload.get(
+                        "continuity_context_expansion_used"
+                    )
+                ),
+            )
+            if (
+                continuity.get("relation")
+                == "continuity_context_expansion_required"
+            ):
+                expansion = self._expand_media_continuity_context_once(
+                    target=target,
+                    target_label=target_label,
+                    pre_payload=before_payload,
+                    cancel_check=action_cancel_requested,
+                    operation_phase=operation_phase,
+                )
+                if expansion.get("ok") is True:
+                    return (
+                        [],
+                        continuity,
+                        dict(expansion.get("payload") or {}),
+                        False,
+                    )
+                continuity = {
+                    **continuity,
+                    "relation": "business_sequence_not_continuous",
+                    "reason": str(
+                        expansion.get("reason")
+                        or "continuity_context_expansion_failed"
+                    ),
+                }
+            if str(continuity.get("relation") or "") not in {
+                "business_sequence_equal",
+                "unique_tail_append",
+                "unique_viewport_slide_with_tail_append",
+            }:
+                return [], continuity, None, False
+            reconciled = _apply_worker_identity_from_continuity(
+                before_observations,
+                after_observations,
+                continuity,
+                current_flow_read_run_id=(
+                    flow_outcomes.origin_read_run_id
+                ),
+            )
+            alignment = _continuity_alignment_evidence_for_suffix(
+                before_observations,
+                reconciled,
+                continuity,
+                pre_sequence_source="action_frame",
+                pre_frame_id=_payload_frame_id(before_payload),
+                post_frame_id=_payload_frame_id(after_payload),
+            )
+            reconciled = self._assign_sequence_new_suffix_identities(
+                target=target,
+                observations=reconciled,
+                evidence=alignment,
+                read_run_id=flow_outcomes.origin_read_run_id,
+            )
+            return reconciled, continuity, None, False
 
         def result() -> dict[str, Any]:
+            nonlocal current_payload, failure_code, terminal_gate
+            if reidentification_used:
+                current_payload[
+                    "pre_send_reidentification_attempts"
+                ] = 1
             payload = {
-                "ok": True,
+                "ok": terminal_gate is None,
                 "payload": current_payload,
                 "failure_code": failure_code,
                 "item_outcomes": list(item_outcomes),
@@ -10967,46 +17223,6 @@ class TaskRunner:
             if terminal_gate is not None:
                 payload["terminal_gate"] = dict(terminal_gate)
             return payload
-
-        def quarantine_voice_identity(
-            *,
-            action_id: str,
-            action_error_code: str,
-        ) -> None:
-            """Project an unbound physical result as a conversation gate.
-
-            The action id is durable audit evidence for the one physical
-            click. It is deliberately not promoted to a message identity,
-            and the reserved worker sequence remains burned and uncommitted.
-            """
-
-            nonlocal failure_code, terminal_gate
-            failure_code = str(
-                action_error_code or "C2_VOICE_RESULT_AMBIGUOUS"
-            ).strip()
-            terminal_gate = {
-                "error_code": (
-                    "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                ),
-                "identity_errors": [
-                    {
-                        "observation_id": "",
-                        "row_kind": "voice_bubble",
-                        "error_code": (
-                            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                        ),
-                        "signature": action_id,
-                        "reason": (
-                            "action_triggered_without_confirmed_post_alignment"
-                        ),
-                        "screen_order": 0,
-                        "order_source": "",
-                    }
-                ],
-                "authoritative_frame_source": "final_read",
-                "ui_frame_invalidated": True,
-                "action_error_code": failure_code,
-            }
 
         while remaining_actions > 0:
             if action_cancel_requested():
@@ -11045,6 +17261,60 @@ class TaskRunner:
             if contract_error:
                 return {"ok": False, "error_code": contract_error, "payload": current_payload}
             prepare_state = str(prepared.get("state") or "")
+            previous_viewport_digest = viewport_digest(current_payload)
+            prepared_viewport_digest = viewport_digest(prepared)
+            if not previous_viewport_digest or not prepared_viewport_digest:
+                return {
+                    "ok": False,
+                    "error_code": PRE_SEND_LAYOUT_ERROR,
+                    "payload": current_payload,
+                    "before_frame_id": str(
+                        current_payload.get("frame_id")
+                        or (current_payload.get("frame_observation") or {}).get(
+                            "frame_id"
+                        )
+                        or ""
+                    ),
+                    "after_frame_id": str(prepared.get("pre_frame_id") or ""),
+                    "evidence_refs": [
+                        str(prepared.get("screenshot_path") or "")
+                    ],
+                }
+            if (
+                is_pre_send_refresh
+                and previous_viewport_digest != prepared_viewport_digest
+            ):
+                if reidentification_used:
+                    return {
+                        "ok": False,
+                        "error_code": (
+                            "C2_PRE_SEND_MESSAGE_VIEWPORT_CHANGED_AGAIN"
+                        ),
+                        "payload": current_payload,
+                        "reidentification_attempts": 1,
+                        "before_frame_id": str(
+                            current_payload.get("frame_id")
+                            or (
+                                current_payload.get("frame_observation")
+                                or {}
+                            ).get("frame_id")
+                            or ""
+                        ),
+                        "after_frame_id": str(
+                            prepared.get("pre_frame_id") or ""
+                        ),
+                        "evidence_refs": [
+                            str(prepared.get("screenshot_path") or "")
+                        ],
+                    }
+                # This prepare frame is the one complete latest-frame
+                # reidentification allowed by v0.9.35. Consume the global
+                # budget before creating a replacement action/reservation so
+                # any second viewport change fails closed without another
+                # prepare loop.
+                reidentification_used = True
+                current_payload["pre_send_reidentification_attempts"] = 1
+                prepared["pre_send_reidentification_attempts"] = 1
             if prepare_state == "voice_action_prepare_empty":
                 if not isinstance(prepared.get("observations"), list):
                     return {
@@ -11058,45 +17328,95 @@ class TaskRunner:
                 prepared_observations = list(
                     prepared.get("observations") or []
                 )
-                current_candidate_ids = {
-                    str(item.get("observation_id") or "").strip()
-                    for item in current_executable_voices
-                    if str(item.get("observation_id") or "").strip()
-                }
-                prepared_voice_ids = {
-                    str(item.get("observation_id") or "").strip()
-                    for item in _untranscribed_voice_observations(prepared)
-                    if str(item.get("observation_id") or "").strip()
-                }
-                if current_candidate_ids & prepared_voice_ids:
-                    return {
-                        "ok": False,
-                        "error_code": "C2_AUTHORITATIVE_FRAME_SOURCE_INVALID",
-                        "payload": current_payload,
-                    }
-                aligned, alignment_evidence = (
-                    align_post_action_observations(
-                        current_observations,
-                        prepared_observations,
-                    )
+                aligned, continuity, expanded_payload, frame_rebased = (
+                    reconcile_prepare_frame(current_payload, prepared)
                 )
-                if alignment_evidence.get("alignment_status") not in {
-                    "unique",
-                    "not_required",
+                if expanded_payload is not None:
+                    current_payload = expanded_payload
+                    continue
+                if not frame_rebased and str(
+                    continuity.get("relation") or ""
+                ) not in {
+                    "business_sequence_equal",
+                    "unique_tail_append",
+                    "unique_viewport_slide_with_tail_append",
                 }:
                     return {
                         "ok": False,
                         "error_code": (
-                            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                            "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                            if is_pre_send_refresh
+                            else "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
                         ),
                         "payload": current_payload,
+                        "business_continuity_evidence": continuity,
                     }
-                aligned = self._assign_sequence_new_suffix_identities(
-                    target=target,
-                    observations=aligned,
-                    evidence=alignment_evidence,
-                    read_run_id=flow_outcomes.origin_read_run_id,
+                alignment_evidence = (
+                    _empty_checkpoint_alignment_evidence(
+                        aligned,
+                        pre_frame_id=(
+                            f"checkpoint:none:{target.conversation_id}"
+                        ),
+                        post_frame_id=str(
+                            prepared.get("pre_frame_id") or ""
+                        ),
+                    )
+                    if frame_rebased
+                    else _continuity_alignment_evidence_for_suffix(
+                        current_observations,
+                        aligned,
+                        continuity,
+                        pre_sequence_source="action_frame",
+                        pre_frame_id=_payload_frame_id(current_payload),
+                        post_frame_id=str(
+                            prepared.get("pre_frame_id") or ""
+                        ),
+                    )
                 )
+                if is_pre_send_refresh:
+                    reidentification_validation = (
+                        pre_send_new_suffix_validation(
+                            aligned,
+                            alignment_evidence,
+                        )
+                    )
+                    if reidentification_validation.get("ok") is not True:
+                        return {
+                            "ok": False,
+                            "error_code": str(
+                                reidentification_validation.get(
+                                    "error_code"
+                                )
+                                or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                            ),
+                            "payload": current_payload,
+                            "pre_send_error_evidence": (
+                                reidentification_validation
+                            ),
+                            "reidentification_attempts": 1,
+                            "after_frame_id": str(
+                                prepared.get("pre_frame_id") or ""
+                            ),
+                            "evidence_refs": [
+                                str(prepared.get("screenshot_path") or "")
+                            ],
+                        }
+                    if current_executable_voices:
+                        return {
+                            "ok": False,
+                            "error_code": (
+                                "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND"
+                            ),
+                            "payload": current_payload,
+                            "reidentification_attempts": 1,
+                            "candidate_count": 0,
+                            "after_frame_id": str(
+                                prepared.get("pre_frame_id") or ""
+                            ),
+                            "evidence_refs": [
+                                str(prepared.get("screenshot_path") or "")
+                            ],
+                        }
                 completed_voice_summary = current_payload.get(
                     "voice_transcription"
                 )
@@ -11106,6 +17426,7 @@ class TaskRunner:
                     "state": "messages_ocr",
                     "observations": aligned,
                     "sequence_alignment_evidence": alignment_evidence,
+                    "business_continuity_evidence": continuity,
                     "authoritative_frame_source": "final_read",
                     "ui_frame_invalidated": bool(
                         current_payload.get("ui_frame_invalidated")
@@ -11115,7 +17436,11 @@ class TaskRunner:
                     current_payload["voice_transcription"] = (
                         completed_voice_summary
                     )
-                continue
+                # Sidecar owns action-local exclusion and has authoritatively
+                # reported that no selectable voice remains in this frame.
+                # Return the updated frame to the caller instead of comparing
+                # aliases in Worker or preparing the same frame again.
+                return result()
             prepare_fields = {
                 key: str(prepared.get(key) or "").strip()
                 for key in (
@@ -11123,6 +17448,7 @@ class TaskRunner:
                     "selected_pre_observation_id",
                     "selected_action_token",
                     "selected_target_fingerprint",
+                    "message_viewport_change_digest",
                 )
             }
             if (
@@ -11137,116 +17463,120 @@ class TaskRunner:
                     "payload": current_payload,
                 }
             fingerprint = prepare_fields["selected_target_fingerprint"]
-            if fingerprint in attempted_fingerprints:
-                failure_code = failure_code or "VOICE_TRANSCRIBE_NO_PROGRESS"
-                return result()
             current_observations = list(
                 current_payload.get("observations") or []
             )
             pre_observations = list(prepared.get("observations") or [])
-            current_has_committed_identity = any(
-                isinstance(item, dict)
-                and str(item.get("_worker_stable_id") or "").strip()
-                for item in current_observations
-            )
-            current_ids = [
-                str(item.get("observation_id") or "").strip()
-                for item in current_observations
-                if isinstance(item, dict)
-            ]
-            prepared_ids = [
-                str(item.get("observation_id") or "").strip()
-                for item in pre_observations
-                if isinstance(item, dict)
-            ]
-            exact_read_only_frame = bool(
-                current_ids
-                and current_ids == prepared_ids
-                and len(set(current_ids)) == len(current_ids)
-                and all(current_ids)
-            )
-            if exact_read_only_frame:
-                committed_by_id = {
-                    str(item.get("observation_id") or "").strip(): str(
-                        item.get("_worker_stable_id") or ""
-                    ).strip()
-                    for item in current_observations
-                    if isinstance(item, dict)
-                    and str(item.get("observation_id") or "").strip()
-                    and str(item.get("_worker_stable_id") or "").strip()
-                }
-                voice_action_summary_by_id = {
-                    str(item.get("observation_id") or "").strip(): dict(
-                        item.get("_worker_voice_action_summary") or {}
-                    )
-                    for item in current_observations
-                    if isinstance(item, dict)
-                    and str(item.get("observation_id") or "").strip()
-                    and isinstance(
-                        item.get("_worker_voice_action_summary"), dict
-                    )
-                    and item.get("_worker_voice_action_summary")
-                }
-                inherited_pre_observations: list[Any] = []
-                for raw_observation in pre_observations:
-                    if not isinstance(raw_observation, dict):
-                        inherited_pre_observations.append(raw_observation)
-                        continue
-                    observation = dict(raw_observation)
-                    observation_id = str(
-                        observation.get("observation_id") or ""
-                    ).strip()
-                    committed_id = committed_by_id.get(observation_id)
-                    if committed_id:
-                        observation["_worker_stable_id"] = committed_id
-                    voice_action_summary = (
-                        voice_action_summary_by_id.get(observation_id)
-                    )
-                    if voice_action_summary:
-                        observation["_worker_voice_action_summary"] = dict(
-                            voice_action_summary
-                        )
-                    inherited_pre_observations.append(observation)
-                pre_observations = inherited_pre_observations
-                prepared = {
-                    **prepared,
-                    "observations": pre_observations,
-                }
-            elif current_has_committed_identity:
-                pre_observations, prepare_alignment_evidence = (
-                    align_post_action_observations(
-                        current_observations,
-                        pre_observations,
-                    )
+            selected_id = prepare_fields["selected_pre_observation_id"]
+            physical_anchor_keys = sorted({
+                str(value).strip()
+                for value in (
+                    prepared.get("selected_physical_anchor_keys") or []
                 )
-                if prepare_alignment_evidence.get(
-                    "alignment_status"
-                ) not in {"unique", "not_required"}:
+                if str(value).strip()
+            })
+            if not physical_anchor_keys:
+                return {
+                    "ok": False,
+                    "error_code": "C2_VOICE_PREPARE_CONTRACT_INVALID",
+                    "payload": current_payload,
+                }
+            (
+                pre_observations,
+                prepare_continuity,
+                expanded_payload,
+                frame_rebased,
+            ) = (
+                reconcile_prepare_frame(current_payload, prepared)
+            )
+            if expanded_payload is not None:
+                current_payload = expanded_payload
+                continue
+            if not frame_rebased and str(
+                prepare_continuity.get("relation") or ""
+            ) not in {
+                "business_sequence_equal",
+                "unique_tail_append",
+                "unique_viewport_slide_with_tail_append",
+            }:
+                return {
+                    "ok": False,
+                    "error_code": (
+                        "C2_PRE_SEND_VOICE_TARGET_AMBIGUOUS"
+                        if is_pre_send_refresh
+                        else "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                    ),
+                    "payload": current_payload,
+                    "pre_send_error_evidence": (
+                        prepare_continuity
+                    ),
+                    "candidate_count": int(
+                        prepared.get("candidate_group_count") or 0
+                    ),
+                    "before_frame_id": str(
+                        current_payload.get("frame_id")
+                        or (current_payload.get("frame_observation") or {}).get(
+                            "frame_id"
+                        )
+                        or ""
+                    ),
+                    "after_frame_id": prepare_fields["pre_frame_id"],
+                    "evidence_refs": [
+                        str(prepared.get("screenshot_path") or "")
+                    ],
+                }
+            prepare_alignment_evidence = (
+                _empty_checkpoint_alignment_evidence(
+                    pre_observations,
+                    pre_frame_id=(
+                        f"checkpoint:none:{target.conversation_id}"
+                    ),
+                    post_frame_id=prepare_fields["pre_frame_id"],
+                )
+                if frame_rebased
+                else _continuity_alignment_evidence_for_suffix(
+                    list(current_payload.get("observations") or []),
+                    pre_observations,
+                    prepare_continuity,
+                    pre_sequence_source="action_frame",
+                    pre_frame_id=_payload_frame_id(current_payload),
+                    post_frame_id=prepare_fields["pre_frame_id"],
+                )
+            )
+            prepare_frame_changed = (
+                not frame_rebased
+                and
+                str(prepare_continuity.get("relation") or "")
+                != "business_sequence_equal"
+            )
+            prepared = {
+                **prepared,
+                "observations": pre_observations,
+                "sequence_alignment_evidence": prepare_alignment_evidence,
+                "business_continuity_evidence": prepare_continuity,
+            }
+            if is_pre_send_refresh and prepare_frame_changed:
+                reidentification_validation = pre_send_new_suffix_validation(
+                    pre_observations,
+                    prepare_alignment_evidence,
+                )
+                if reidentification_validation.get("ok") is not True:
                     return {
                         "ok": False,
-                        "error_code": (
-                            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                        "error_code": str(
+                            reidentification_validation.get("error_code")
+                            or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
                         ),
                         "payload": current_payload,
-                    }
-                pre_observations = (
-                    self._assign_sequence_new_suffix_identities(
-                        target=target,
-                        observations=pre_observations,
-                        evidence=prepare_alignment_evidence,
-                        read_run_id=(
-                            flow_outcomes.origin_read_run_id
+                        "pre_send_error_evidence": (
+                            reidentification_validation
                         ),
-                    )
-                )
-                prepared = {
-                    **prepared,
-                    "observations": pre_observations,
-                    "sequence_alignment_evidence": (
-                        prepare_alignment_evidence
-                    ),
-                }
-            selected_id = prepare_fields["selected_pre_observation_id"]
+                        "reidentification_attempts": 1,
+                        "after_frame_id": prepare_fields["pre_frame_id"],
+                        "evidence_refs": [
+                            str(prepared.get("screenshot_path") or "")
+                        ],
+                    }
             selected_observations = [
                 item
                 for item in pre_observations
@@ -11261,15 +17591,24 @@ class TaskRunner:
                 )
                 else {}
             )
-            executable_prepared_ids = {
-                str(item.get("observation_id") or "").strip()
-                for item in _executable_untranscribed_voice_observations(
-                    target,
-                    {**prepared, "observations": pre_observations},
-                    excluded_anchor_keys=excluded_voice_anchor_keys,
+            prepared_voice_candidates = (
+                _untranscribed_voice_observations(
+                    {**prepared, "observations": pre_observations}
                 )
-                if str(item.get("observation_id") or "").strip()
-            }
+            )
+            # This validates the Sidecar's declared current-frame operation
+            # policy; it is not a message-identity decision.  Worker approves
+            # one voice action at a time and Sidecar must select the last
+            # untranscribed voice in the freshly returned business sequence.
+            # No old observation id, geometry, alias or stable id participates.
+            expected_selected_id = str(
+                (
+                    prepared_voice_candidates[-1]
+                    if prepared_voice_candidates
+                    else {}
+                ).get("observation_id")
+                or ""
+            ).strip()
             selected_observation = (
                 selected_observations[0]
                 if len(selected_observations) == 1
@@ -11277,7 +17616,7 @@ class TaskRunner:
             )
             if (
                 len(selected_observations) != 1
-                or selected_id not in executable_prepared_ids
+                or selected_id != expected_selected_id
                 or not observation_role_is_trusted(selected_observation)
                 or str(
                     selected_observation.get("message_type") or ""
@@ -11297,27 +17636,86 @@ class TaskRunner:
                 != str(
                     selected_observation.get("sender_role") or ""
                 ).strip().lower()
+                or str(
+                    selected_observation.get(
+                        "_worker_identity_scope"
+                    )
+                    or ""
+                ).strip()
+                == "committed"
             ):
+                if is_pre_send_refresh:
+                    candidate_count = int(
+                        prepared.get("candidate_group_count") or 0
+                    )
+                    if candidate_count <= 0 or not selected_observations:
+                        prepare_error = (
+                            "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND"
+                        )
+                    elif len(selected_observations) > 1 or candidate_count > 1:
+                        prepare_error = (
+                            "C2_PRE_SEND_VOICE_TARGET_AMBIGUOUS"
+                        )
+                    elif not observation_role_is_trusted(
+                        selected_observation
+                    ):
+                        prepare_error = (
+                            "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED"
+                        )
+                    else:
+                        prepare_error = (
+                            "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                        )
+                    return {
+                        "ok": False,
+                        "error_code": prepare_error,
+                        "payload": current_payload,
+                        "reidentification_attempts": 1,
+                        "candidate_count": candidate_count,
+                        "after_frame_id": prepare_fields["pre_frame_id"],
+                        "evidence_refs": [
+                            str(prepared.get("screenshot_path") or "")
+                        ],
+                    }
                 return {"ok": False, "error_code": "C2_VOICE_PREPARE_CONTRACT_INVALID", "payload": current_payload}
-            physical_anchor_keys = sorted({
-                str(value).strip()
-                for value in (prepared.get("selected_physical_anchor_keys") or [])
-                if str(value).strip()
-            })
-            if not physical_anchor_keys:
-                return {"ok": False, "error_code": "C2_VOICE_PREPARE_CONTRACT_INVALID", "payload": current_payload}
-
             action_id = f"voice:{target.conversation_id}:{uuid.uuid4()}"
-            reserved_id = self._reserve_worker_sequence(
-                target,
-                reservation_key=f"selected-action:{action_id}",
+            try:
+                require_selected_only_media_reservation(
+                    pre_observations,
+                    selected_observation_id=selected_id,
+                )
+            except ValueError:
+                return {
+                    "ok": False,
+                    "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                    "payload": current_payload,
+                }
+            reserved_id = (
+                str(
+                    selected_observation.get("_worker_stable_id")
+                    or ""
+                ).strip()
+                if str(
+                    selected_observation.get(
+                        "_worker_identity_scope"
+                    )
+                    or ""
+                ).strip()
+                == "current_read_provisional"
+                else ""
             )
+            if not re.fullmatch(r"worker-message-[1-9]\d*", reserved_id):
+                reserved_id = self._reserve_worker_sequence(
+                    target,
+                    reservation_key=f"selected-action:{action_id}",
+                )
             committed_ids = {
                 str(item.get("observation_id") or ""): str(item.get("_worker_stable_id") or "")
                 for item in pre_observations
                 if isinstance(item, dict)
                 and str(item.get("observation_id") or "")
                 and str(item.get("_worker_stable_id") or "")
+                and str(item.get("observation_id") or "") != selected_id
             }
             pre_sequence = build_pre_action_identity_sequence(
                 pre_observations,
@@ -11328,10 +17726,46 @@ class TaskRunner:
             )
             prepare_evidence = {
                 **prepare_fields,
+                # A prepare result is a one-frame action capability, not a
+                # committed message identity.  The Sidecar revalidates this
+                # exact frame/token/target immediately before the trigger;
+                # only its confirmed receipt may later commit reserved_id.
+                "frame_action_binding": {
+                    "schema_version": 1,
+                    "status": "prepared",
+                    "pre_frame_id": prepare_fields["pre_frame_id"],
+                    "selected_pre_observation_id": selected_id,
+                    "selected_action_token": prepare_fields[
+                        "selected_action_token"
+                    ],
+                    "selected_target_fingerprint": fingerprint,
+                    "message_viewport_change_digest": prepare_fields[
+                        "message_viewport_change_digest"
+                    ],
+                    "candidate_group_count": int(
+                        prepared.get("candidate_group_count") or 0
+                    ),
+                    "selection_policy": (
+                        "latest_frame_bottommost_untranscribed_voice"
+                    ),
+                    "physical_identity_inherited_from_prepare": False,
+                    "sender_role": str(
+                        selected_observation.get("sender_role") or ""
+                    ).strip().lower(),
+                    "message_type": "voice",
+                },
+                "operation_phase": operation_phase,
                 "selected_physical_anchor_keys": physical_anchor_keys,
                 "candidate_group_count": int(
                     prepared.get("candidate_group_count") or 0
                 ),
+                "authorization_revision": str(
+                    target.authorization_revision or ""
+                ),
+                "remark_code": str(target.remark_code or ""),
+                "rpa_session_key": str(target.rpa_session_key or ""),
+                "display_name": str(target.display_name or ""),
+                "read_reason": str(target.read_reason or ""),
             }
             journal = self._start_irreversible_action_journal(
                 action_kind="voice",
@@ -11396,22 +17830,65 @@ class TaskRunner:
                         },
                     )
                     return
-                if phase in {"cancelled_before_trigger", "quarantined"}:
+                if phase == "cancelled_before_trigger":
                     return
+                existing_terminal = (
+                    dict(item.get("terminal_payload"))
+                    if isinstance(item.get("terminal_payload"), dict)
+                    else {}
+                )
                 update_action_journal_item(
                     journal,
                     journal_item_id=action_id,
                     action_phase="quarantined",
+                    business_state="technical_failed",
+                    business_result_confirmed=False,
                     error_code=error_code,
                     terminal_payload={
-                        "state": "quarantined",
+                        **existing_terminal,
+                        "state": "technical_failed",
                         "media_action_terminal": (
-                            MediaActionTerminal.IDENTITY_UNRESOLVED.value
+                            MediaActionTerminal.TECHNICAL_FAILED.value
                         ),
                         "error_code": error_code,
                         "previous_action_phase": phase,
+                        "continuity_state": "technical_failed",
                     },
                 )
+
+            def voice_technical_failure(
+                error_code: str,
+                *,
+                reason: str,
+            ) -> dict[str, Any]:
+                """Stop this Worker when one attempted action has no result."""
+
+                terminate_created_voice_action(error_code)
+                failure_payload = {
+                    **current_payload,
+                    "voice_transcription": dict(executed),
+                    "observations": list(
+                        executed.get("observations")
+                        or current_payload.get("observations")
+                        or []
+                    ),
+                    "authoritative_frame_source": "action_result",
+                    "ui_frame_invalidated": True,
+                }
+                return {
+                    "ok": False,
+                    "error_code": error_code,
+                    "payload": failure_payload,
+                    "terminal_gate": {
+                        "error_code": error_code,
+                        "technical_failure": True,
+                        "reason": reason,
+                        "identity_errors": [],
+                        "authoritative_frame_source": "action_result",
+                        "ui_frame_invalidated": True,
+                        "action_journal_path": str(journal),
+                    },
+                }
 
             if enforce_read_targets and not self._backend_still_allows_read_target_for_voice(
                 binding,
@@ -11436,6 +17913,9 @@ class TaskRunner:
                     selected_pre_observation_id=selected_id,
                     selected_action_token=prepare_fields["selected_action_token"],
                     selected_target_fingerprint=fingerprint,
+                    message_viewport_change_digest=prepare_fields[
+                        "message_viewport_change_digest"
+                    ],
                     remark_code=target.remark_code or "",
                     target_mode="current",
                     expected_confirmed_self_text=(
@@ -11504,9 +17984,53 @@ class TaskRunner:
                         "error_code": "C2_TARGET_NOT_ALLOWED_BY_READ_TARGETS",
                         "payload": current_payload,
                     }
-                cancelled_prepares += 1
-                if cancelled_prepares >= 4:
-                    return {"ok": False, "error_code": "C2_VOICE_PREPARE_TARGET_UNSTABLE", "payload": current_payload}
+                if is_pre_send_refresh and reidentification_used:
+                    candidate_count = int(
+                        executed.get("candidate_count") or 0
+                    )
+                    matched_count = int(
+                        executed.get("matched_candidate_count") or 0
+                    )
+                    if candidate_count <= 0:
+                        terminal_error = (
+                            "C2_PRE_SEND_VOICE_TARGET_NOT_FOUND"
+                        )
+                    elif matched_count > 1 or candidate_count > 1:
+                        terminal_error = (
+                            "C2_PRE_SEND_VOICE_TARGET_AMBIGUOUS"
+                        )
+                    else:
+                        terminal_error = (
+                            "C2_PRE_SEND_MESSAGE_VIEWPORT_CHANGED_AGAIN"
+                        )
+                    return {
+                        "ok": False,
+                        "error_code": terminal_error,
+                        "payload": current_payload,
+                        "reidentification_attempts": 1,
+                        "candidate_count": candidate_count,
+                        "before_frame_id": prepare_fields["pre_frame_id"],
+                        "after_frame_id": str(
+                            executed.get("post_frame_id")
+                            or executed.get("execute_frame_id")
+                            or ""
+                        ),
+                        "evidence_refs": [
+                            str(
+                                executed.get("screenshot_path")
+                                or executed.get("evidence_path")
+                                or ""
+                            )
+                        ],
+                    }
+                # The cancelled action and its reserved worker-message-N are
+                # burned. The next loop obtains exactly one latest immutable
+                # frame and creates a new action/reservation from it.
+                if is_pre_send_refresh:
+                    reidentification_used = True
+                    current_payload[
+                        "pre_send_reidentification_attempts"
+                    ] = 1
                 continue
 
             binding_status = str(
@@ -11522,8 +18046,6 @@ class TaskRunner:
                 )
                 else {}
             )
-            tracking_edges = executed.get("tracking_edges")
-            tracking_frame_ids = executed.get("tracking_frame_ids")
             try:
                 binding_candidate_count = int(
                     executed.get("binding_candidate_count")
@@ -11549,11 +18071,6 @@ class TaskRunner:
                 ).strip()
                 == prepare_fields["selected_action_token"]
                 and str(
-                    executed.get("selected_target_fingerprint") or ""
-                ).strip()
-                == fingerprint
-                and
-                str(
                     executed.get("canonical_voice_action_id") or ""
                 ).strip()
                 == action_id
@@ -11561,11 +18078,9 @@ class TaskRunner:
                     executed.get("reserved_worker_stable_id") or ""
                 ).strip()
                 == reserved_id
-                and binding_status in {"confirmed", "ambiguous", "failed"}
-                and binding_method
-                and binding_candidate_count >= 0
-                and isinstance(tracking_frame_ids, list)
-                and isinstance(tracking_edges, list)
+                and binding_status == "confirmed"
+                and binding_method == "actual_action_result"
+                and binding_candidate_count == 1
                 and str(
                     confirmed_mapping.get("canonical_action_id") or ""
                 ).strip()
@@ -11583,267 +18098,32 @@ class TaskRunner:
                     confirmed_mapping.get("pre_observation_id") or ""
                 ).strip()
                 == selected_id
-                and isinstance(executed.get("ui_action_performed"), bool)
+                and confirmed_mapping.get("binding_confirmed") is True
+                and executed.get("ui_action_performed") is True
             )
-            if execute_state == "voice_transcribe_completed":
-                execute_identity_contract_valid = bool(
-                    execute_identity_contract_valid
-                    and binding_status == "confirmed"
-                    and binding_candidate_count == 1
-                    and confirmed_mapping.get("binding_confirmed") is True
-                )
-            elif execute_state == "voice_transcribe_ambiguous":
-                execute_identity_contract_valid = bool(
-                    execute_identity_contract_valid
-                    and binding_status == "ambiguous"
-                    and confirmed_mapping.get("binding_confirmed") is False
-                )
-            else:
-                execute_identity_contract_valid = bool(
-                    execute_identity_contract_valid
-                    and binding_status == "failed"
-                    and binding_candidate_count == 1
-                    and confirmed_mapping.get("binding_confirmed") is True
-                    and str(
-                        confirmed_mapping.get("post_observation_id") or ""
-                    ).strip()
-                    and executed.get("ui_action_performed") is True
+            if execute_state != "voice_transcribe_completed":
+                return voice_technical_failure(
+                    str(
+                        executed.get("error_code")
+                        or "C2_VOICE_RESULT_AMBIGUOUS"
+                    ),
+                    reason=(
+                        "voice_action_did_not_produce_one_unique_transcript"
+                    ),
                 )
             if not execute_identity_contract_valid:
-                terminate_created_voice_action(
+                return voice_technical_failure(
                     "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                    definitely_before_trigger=bool(
-                        executed.get("ui_action_performed") is False
-                        and action_phase
-                        in {"not_attempted", "cancelled_before_trigger"}
-                    ),
+                    reason="voice_action_result_contract_invalid",
                 )
-                return {
-                    "ok": False,
-                    "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                    "payload": current_payload,
-                }
 
             remaining_actions -= 1
-            attempted_fingerprints.add(fingerprint)
-            sender_role = str((prepared.get("selected_voice_observation") or {}).get("sender_role") or "")
-            if execute_state == "voice_transcribe_ambiguous":
-                # Sidecar has exhausted its bounded evidence-only reads but
-                # cannot bind the result to one physical voice. This is an
-                # independent terminal gate, not a failed message slot: keep
-                # the quarantined Journal, burn the reservation, and never
-                # ask normal slot settlement for a source_message_key.
-                ambiguous_error_code = str(
-                    executed.get("error_code")
-                    or "C2_VOICE_RESULT_AMBIGUOUS"
+            sender_role = str(
+                (prepared.get("selected_voice_observation") or {}).get(
+                    "sender_role"
                 )
-                terminate_created_voice_action(ambiguous_error_code)
-                excluded_voice_anchor_keys.update(physical_anchor_keys)
-                current_payload = {
-                    **executed,
-                    "ok": True,
-                    "state": "messages_ocr",
-                    "observations": list(
-                        executed.get("observations") or []
-                    ),
-                    "voice_transcription": executed,
-                    "authoritative_frame_source": "final_read",
-                    "ui_frame_invalidated": True,
-                }
-                quarantine_voice_identity(
-                    action_id=action_id,
-                    action_error_code=ambiguous_error_code,
-                )
-                return result()
-
-            if execute_state != "voice_transcribe_completed":
-                post_observations = list(executed.get("observations") or [])
-                try:
-                    mapping = confirmed_voice_action_mapping(
-                        voice_payload=executed,
-                        pre_observations=pre_observations,
-                        post_observations=post_observations,
-                        canonical_action_id=action_id,
-                        reserved_worker_stable_id=reserved_id,
-                        expected_pre_frame_id=(
-                            prepare_fields["pre_frame_id"]
-                        ),
-                        pre_observation_id=selected_id,
-                        selected_action_token=(
-                            prepare_fields["selected_action_token"]
-                        ),
-                        selected_anchor_keys=set(physical_anchor_keys),
-                    )
-                except ValueError:
-                    terminate_created_voice_action(
-                        "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                    )
-                    return {
-                        "ok": False,
-                        "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                        "payload": current_payload,
-                    }
-                aligned, alignment_evidence = align_post_action_observations(
-                    pre_observations,
-                    post_observations,
-                    confirmed_action_mapping=mapping,
-                )
-                record_action_sequence_alignment(journal, alignment_evidence)
-                if alignment_evidence.get("alignment_status") != "unique":
-                    terminate_created_voice_action(
-                        "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                    )
-                    current_payload = {
-                        **executed,
-                        "ok": True,
-                        "state": "messages_ocr",
-                        "observations": post_observations,
-                        "sequence_alignment_evidence": alignment_evidence,
-                        "voice_transcription": executed,
-                        "authoritative_frame_source": "final_read",
-                        "ui_frame_invalidated": True,
-                    }
-                    quarantine_voice_identity(
-                        action_id=action_id,
-                        action_error_code=(
-                            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                        ),
-                    )
-                    return result()
-                aligned = self._assign_sequence_new_suffix_identities(
-                    target=target,
-                    observations=aligned,
-                    evidence=alignment_evidence,
-                    read_run_id=flow_outcomes.origin_read_run_id,
-                )
-                confirmed_post_observation_id = str(
-                    mapping.get("post_observation_id") or ""
-                ).strip()
-                confirmed_post_anchor_keys: set[str] = set()
-                committed_voice_observation: dict[str, Any] | None = None
-                for observation in aligned:
-                    if (
-                        isinstance(observation, dict)
-                        and str(
-                            observation.get("observation_id") or ""
-                        ).strip()
-                        == confirmed_post_observation_id
-                    ):
-                        observation["_worker_voice_action_summary"] = {
-                            **dict(executed),
-                            # The normalized mapping is the Worker-verified
-                            # commit proof.  Do not persist a weaker raw
-                            # Sidecar projection that omits the selected pre
-                            # observation.
-                            "confirmed_action_mapping": dict(mapping),
-                        }
-                        committed_voice_observation = observation
-                        # Exclusions are deliberately frame-local.  The
-                        # failed bubble may have moved after a new message
-                        # arrived, so carrying the pre-click seat/anchor into
-                        # the next prepare could suppress the new bubble that
-                        # now occupies that seat.  Continuous tracking has
-                        # already proved which post-action observation owns
-                        # this failure; exclude only that latest observation's
-                        # aliases during the remainder of this UI flow.
-                        confirmed_post_anchor_keys.update(
-                            voice_action_journal_anchor_keys(observation)
-                        )
-                if not confirmed_post_anchor_keys:
-                    terminate_created_voice_action(
-                        "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                    )
-                    return {
-                        "ok": False,
-                        "error_code": (
-                            "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                        ),
-                        "payload": current_payload,
-                    }
-                if committed_voice_observation is None:
-                    terminate_created_voice_action(
-                        "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                    )
-                    return {
-                        "ok": False,
-                        "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                        "payload": current_payload,
-                    }
-                committed_voice = commit_message_identity(
-                    conversation_id=target.conversation_id,
-                    observation=committed_voice_observation,
-                )
-                if isinstance(committed_voice, IdentityCommitRejection):
-                    terminate_created_voice_action(
-                        "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                    )
-                    return {
-                        "ok": False,
-                        "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                        "identity_rejection_reason": committed_voice.reason,
-                        "payload": current_payload,
-                    }
-                durable_source_key = committed_voice.source_message_key
-                commit_action_journal_item_identity(
-                    journal,
-                    journal_item_id=action_id,
-                    source_message_key=durable_source_key,
-                )
-                outcome = classify_action_result(
-                    "voice",
-                    executed,
-                    source_message_key=durable_source_key,
-                )
-                evidence = dict(outcome.get("evidence") or {})
-                evidence.update(
-                    {"action_kind": "voice", "sender_role": sender_role}
-                )
-                outcome["evidence"] = evidence
-                outcome["terminal_payload"] = _voice_terminal_payload(
-                    executed,
-                    anchor_keys=physical_anchor_keys,
-                    result="failed",
-                    error_code=str(
-                        executed.get("error_code")
-                        or "C2_VOICE_TRANSCRIBE_FAILED"
-                    ),
-                    identity_confirmed=True,
-                )
-                update_action_journal_item(
-                    journal,
-                    journal_item_id=action_id,
-                    action_phase=action_phase,
-                    business_state="failed",
-                    business_result_confirmed=False,
-                    error_code=str(
-                        executed.get("error_code")
-                        or "C2_VOICE_TRANSCRIBE_FAILED"
-                    ),
-                    terminal_payload=outcome["terminal_payload"],
-                )
-                flow_outcomes.record(outcome)
-                item_outcomes = merge_item_outcomes(
-                    item_outcomes,
-                    [outcome],
-                )
-                failure_code = str(
-                    executed.get("error_code")
-                    or "C2_VOICE_TRANSCRIBE_FAILED"
-                )
-                excluded_voice_anchor_keys.update(
-                    confirmed_post_anchor_keys
-                )
-                current_payload = {
-                    **executed,
-                    "ok": True,
-                    "state": "messages_ocr",
-                    "observations": aligned,
-                    "sequence_alignment_evidence": alignment_evidence,
-                    "voice_transcription": executed,
-                    "authoritative_frame_source": "final_read",
-                    "ui_frame_invalidated": True,
-                }
-                continue
+                or ""
+            )
 
             post_observations = list(executed.get("observations") or [])
             try:
@@ -11863,88 +18143,374 @@ class TaskRunner:
                     selected_anchor_keys=set(physical_anchor_keys),
                 )
             except ValueError:
-                terminate_created_voice_action(
-                    "C2_VOICE_IDENTITY_CONTRACT_INVALID"
+                return voice_technical_failure(
+                    "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                    reason="voice_actual_result_receipt_rejected",
                 )
-                return {"ok": False, "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID", "payload": current_payload}
-            aligned, alignment_evidence = align_post_action_observations(
-                pre_observations,
-                post_observations,
+            confirmed_post_observation_id = str(
+                mapping.get("post_observation_id") or ""
+            ).strip()
+            actual_result_matches = [
+                dict(observation)
+                for observation in post_observations
+                if isinstance(observation, dict)
+                and str(observation.get("observation_id") or "").strip()
+                == confirmed_post_observation_id
+            ]
+            ordered_pre = ordered_message_viewport_observations(
+                [
+                    item
+                    for item in pre_observations
+                    if isinstance(item, dict)
+                ]
+            )
+            selected_ordinals = [
+                index
+                for index, observation in enumerate(ordered_pre)
+                if str(observation.get("observation_id") or "").strip()
+                == selected_id
+            ]
+            if len(actual_result_matches) != 1 or len(selected_ordinals) != 1:
+                return voice_technical_failure(
+                    "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                    reason="voice_actual_transcript_observation_missing",
+                )
+            selected_ordinal = selected_ordinals[0]
+            actual_result_observation = actual_result_matches[0]
+            actual_result_observation["_worker_stable_id"] = reserved_id
+            actual_result_observation["_worker_identity_scope"] = (
+                "current_read_provisional"
+            )
+            actual_result_observation[
+                "_worker_media_result_pending_continuity"
+            ] = True
+            actual_result_observation["_worker_voice_action_summary"] = {
+                **dict(executed),
+                "confirmed_action_mapping": dict(mapping),
+                "canonical_action_id": action_id,
+                "origin_read_run_id": flow_outcomes.origin_read_run_id,
+            }
+            expected_observations = [
+                dict(item) if isinstance(item, dict) else item
+                for item in pre_observations
+            ]
+            pre_selected = ordered_pre[selected_ordinal]
+            pre_selected_id = str(
+                pre_selected.get("observation_id") or ""
+            ).strip()
+            replacement_indexes = [
+                index
+                for index, item in enumerate(expected_observations)
+                if isinstance(item, dict)
+                and str(item.get("observation_id") or "").strip()
+                == pre_selected_id
+            ]
+            if len(replacement_indexes) != 1:
+                return voice_technical_failure(
+                    "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                    reason="voice_action_frame_selected_row_missing",
+                )
+            expected_result = dict(actual_result_observation)
+            for geometry_key in (
+                "bubble_rect",
+                "bounds",
+                "geometry_evidence",
+                "frame_visual_id",
+            ):
+                if geometry_key in pre_selected:
+                    expected_result[geometry_key] = copy.deepcopy(
+                        pre_selected[geometry_key]
+                    )
+            expected_observations[replacement_indexes[0]] = expected_result
+            # Persist the already-validated actual action result before the
+            # continuity decision.  A crash in this window is recovered with
+            # zero UI actions; it must never repeat the voice click.
+            pending_terminal_payload = _voice_terminal_payload(
+                executed,
+                anchor_keys=physical_anchor_keys,
+                result="completed",
+                error_code=None,
+                identity_confirmed=False,
                 confirmed_action_mapping=mapping,
             )
-            record_action_sequence_alignment(journal, alignment_evidence)
-            if alignment_evidence.get("alignment_status") != "unique":
-                terminate_created_voice_action(
-                    "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                )
-                current_payload = {
-                    **executed,
-                    "ok": True,
-                    "state": "messages_ocr",
-                    "observations": post_observations,
-                    "sequence_alignment_evidence": alignment_evidence,
-                    "voice_transcription": executed,
-                    "authoritative_frame_source": "final_read",
-                    "ui_frame_invalidated": True,
+            pending_terminal_payload.update(
+                {
+                    "state": "confirmed_result_pending_continuity",
+                    "media_action_terminal": None,
+                    "continuity_state": (
+                        "confirmed_result_pending_continuity"
+                    ),
                 }
-                quarantine_voice_identity(
-                    action_id=action_id,
-                    action_error_code=(
-                        "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+            )
+            update_action_journal_item(
+                journal,
+                journal_item_id=action_id,
+                action_phase=action_phase,
+                business_state="confirmed_result_pending_continuity",
+                business_result_confirmed=False,
+                error_code="",
+                terminal_payload=pending_terminal_payload,
+            )
+            continuity_payload = {
+                **prepared,
+                "observations": expected_observations,
+            }
+            continuity = compare_business_viewport_continuity(
+                _business_projection_for_payload(continuity_payload),
+                _business_projection_for_payload(
+                    executed,
+                    post_observations,
+                ),
+                old_boundary_tokens=(
+                    _business_boundary_tokens_for_payload(
+                        continuity_payload,
+                        committed_only=True,
+                    )
+                ),
+                new_boundary_tokens=(
+                    _business_boundary_tokens_for_payload(
+                        executed,
+                        post_observations,
+                        committed_only=False,
+                    )
+                ),
+            )
+            authoritative_post_observations = list(post_observations)
+            authoritative_payload = dict(executed)
+            if (
+                continuity.get("relation")
+                == "continuity_context_expansion_required"
+            ):
+                expansion = self._expand_media_continuity_context_once(
+                    target=target,
+                    target_label=target_label,
+                    pre_payload=continuity_payload,
+                    cancel_check=action_cancel_requested,
+                    operation_phase=operation_phase,
+                )
+                if expansion.get("ok") is True:
+                    authoritative_payload = dict(
+                        expansion.get("payload") or {}
+                    )
+                    authoritative_post_observations = list(
+                        authoritative_payload.get("observations") or []
+                    )
+                    expanded_observations = list(
+                        authoritative_payload.get(
+                            "continuity_expanded_observations"
+                        )
+                        or []
+                    )
+                    continuity = compare_business_viewport_continuity(
+                        _business_projection_for_payload(
+                            continuity_payload
+                        ),
+                        _business_projection_for_payload(
+                            authoritative_payload,
+                            authoritative_post_observations,
+                        ),
+                        old_boundary_tokens=(
+                            _business_boundary_tokens_for_payload(
+                                continuity_payload,
+                                committed_only=True,
+                            )
+                        ),
+                        new_boundary_tokens=(
+                            _business_boundary_tokens_for_payload(
+                                authoritative_payload,
+                                authoritative_post_observations,
+                                committed_only=False,
+                            )
+                        ),
+                        context_expansion_used=True,
+                        expanded_context_sequence=(
+                            _business_projection_for_payload(
+                                authoritative_payload,
+                                expanded_observations,
+                            )
+                        ),
+                        expanded_context_boundary_tokens=(
+                            _business_boundary_tokens_for_payload(
+                                authoritative_payload,
+                                expanded_observations,
+                                committed_only=False,
+                            )
+                        ),
+                    )
+                else:
+                    continuity = {
+                        **continuity,
+                        "relation": "business_sequence_not_continuous",
+                        "reason": str(
+                            expansion.get("reason")
+                            or "continuity_context_expansion_failed"
+                        ),
+                    }
+            try:
+                record_action_business_continuity(journal, continuity)
+            except (OSError, ValueError) as exc:
+                return voice_technical_failure(
+                    "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                    reason=(
+                        "voice_continuity_journal_persist_failed:"
+                        f"{type(exc).__name__}"
                     ),
                 )
-                return result()
+            if str(continuity.get("relation") or "") not in {
+                "business_sequence_equal",
+                "unique_tail_append",
+                "unique_viewport_slide_with_tail_append",
+            }:
+                return voice_technical_failure(
+                    "C2_VOICE_RESULT_AMBIGUOUS",
+                    reason=str(
+                        continuity.get("reason")
+                        or "voice_actual_result_continuity_failed"
+                    ),
+                )
+            mapped_result_indexes = [
+                int(pair.get("new_index"))
+                for pair in (continuity.get("matched_pairs") or [])
+                if isinstance(pair, dict)
+                and pair.get("old_index") == selected_ordinal
+                and isinstance(pair.get("new_index"), int)
+            ]
+            if len(mapped_result_indexes) != 1:
+                return voice_technical_failure(
+                    "C2_VOICE_RESULT_AMBIGUOUS",
+                    reason="voice_actual_result_mapping_missing",
+                )
+            aligned = _apply_worker_identity_from_continuity(
+                expected_observations,
+                authoritative_post_observations,
+                continuity,
+                current_flow_read_run_id=(
+                    flow_outcomes.origin_read_run_id
+                ),
+            )
+            ordered_aligned = ordered_message_viewport_observations(
+                [item for item in aligned if isinstance(item, dict)]
+            )
+            mapped_result_index = mapped_result_indexes[0]
+            if (
+                mapped_result_index < 0
+                or mapped_result_index >= len(ordered_aligned)
+            ):
+                return voice_technical_failure(
+                    "C2_VOICE_RESULT_AMBIGUOUS",
+                    reason="voice_actual_result_mapping_out_of_range",
+                )
+            current_result_id = str(
+                ordered_aligned[mapped_result_index].get("observation_id")
+                or ""
+            ).strip()
+            current_result_matches = [
+                index
+                for index, observation in enumerate(aligned)
+                if isinstance(observation, dict)
+                and str(observation.get("observation_id") or "").strip()
+                == current_result_id
+            ]
+            if not current_result_id or len(current_result_matches) != 1:
+                return voice_technical_failure(
+                    "C2_VOICE_RESULT_AMBIGUOUS",
+                    reason="voice_actual_result_current_row_missing",
+                )
+            committed_voice_observation = dict(actual_result_observation)
+            committed_voice_observation.pop(
+                "_worker_media_result_pending_continuity", None
+            )
+            committed_voice_observation["_worker_stable_id"] = reserved_id
+            committed_voice_observation["_worker_identity_scope"] = (
+                "committed"
+            )
+            committed_voice_observation[
+                "_worker_voice_action_summary"
+            ] = {
+                **dict(executed),
+                "confirmed_action_mapping": dict(mapping),
+                "origin_read_run_id": flow_outcomes.origin_read_run_id,
+            }
+            committed_voice_observation[
+                "_worker_committed_message"
+            ] = committed_identity_record(
+                worker_stable_id=reserved_id,
+                commit_basis=MessageCommitBasis.CONFIRMED_VOICE_ACTION,
+                observation_id=confirmed_post_observation_id,
+                sender_role=str(
+                    committed_voice_observation.get("sender_role") or ""
+                ),
+                message_type="voice",
+                proof=dict(mapping),
+            )
+            committed_voice = commit_message_identity(
+                conversation_id=target.conversation_id,
+                observation=committed_voice_observation,
+            )
+            if isinstance(committed_voice, IdentityCommitRejection):
+                return voice_technical_failure(
+                    "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+                    reason=(
+                        "voice_worker_identity_commit_rejected:"
+                        f"{committed_voice.reason}"
+                    ),
+                )
+            durable_source_key = committed_voice.source_message_key
+            current_geometry = aligned[current_result_matches[0]]
+            for geometry_key in (
+                "bubble_rect",
+                "bounds",
+                "geometry_evidence",
+                "frame_visual_id",
+            ):
+                if geometry_key in current_geometry:
+                    committed_voice_observation[geometry_key] = (
+                        copy.deepcopy(current_geometry[geometry_key])
+                    )
+            aligned[current_result_matches[0]] = (
+                committed_voice_observation
+            )
+            alignment_evidence = (
+                _continuity_alignment_evidence_for_suffix(
+                    pre_observations,
+                    aligned,
+                    continuity,
+                    pre_sequence_source="action_frame",
+                    pre_frame_id=prepare_fields["pre_frame_id"],
+                    post_frame_id=str(
+                        executed.get("post_frame_id") or ""
+                    ),
+                    selected_action_mapping=mapping,
+                )
+            )
             aligned = self._assign_sequence_new_suffix_identities(
                 target=target,
                 observations=aligned,
                 evidence=alignment_evidence,
                 read_run_id=flow_outcomes.origin_read_run_id,
             )
-            confirmed_post_observation_id = str(
-                mapping.get("post_observation_id") or ""
-            ).strip()
-            committed_voice_observation: dict[str, Any] | None = None
-            for observation in aligned:
-                if (
-                    isinstance(observation, dict)
-                    and str(observation.get("observation_id") or "").strip()
-                    == confirmed_post_observation_id
-                ):
-                    observation["_worker_voice_action_summary"] = {
-                        **dict(executed),
-                        "confirmed_action_mapping": dict(mapping),
-                    }
-                    committed_voice_observation = observation
-            if committed_voice_observation is None:
-                terminate_created_voice_action(
-                    "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                )
-                return {
-                    "ok": False,
-                    "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                    "payload": current_payload,
-                }
-            committed_voice = commit_message_identity(
-                conversation_id=target.conversation_id,
-                observation=committed_voice_observation,
-            )
-            if isinstance(committed_voice, IdentityCommitRejection):
-                terminate_created_voice_action(
-                    "C2_VOICE_IDENTITY_CONTRACT_INVALID"
-                )
-                return {
-                    "ok": False,
-                    "error_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-                    "identity_rejection_reason": committed_voice.reason,
-                    "payload": current_payload,
-                }
-            durable_source_key = committed_voice.source_message_key
             commit_action_journal_item_identity(
                 journal,
                 journal_item_id=action_id,
                 source_message_key=durable_source_key,
             )
-            outcome = classify_action_result("voice", executed, source_message_key=durable_source_key)
+            # Sidecar truthfully returns ``confirmed_result_pending_continuity``:
+            # the physical transcription exists, but only Worker may settle
+            # it after the post-action full-frame continuity and identity
+            # commit above both succeed.  Classifying the raw Sidecar state as
+            # terminal here used to record ``failed`` while the ActionJournal
+            # was subsequently committed as ``completed``.  That created two
+            # terminal truths for one source key and crashed Flow cleanup.
+            settled_execution = {
+                **executed,
+                "business_state": "completed",
+                "business_result_confirmed": True,
+            }
+            outcome = classify_action_result(
+                "voice",
+                settled_execution,
+                source_message_key=durable_source_key,
+            )
             evidence = dict(outcome.get("evidence") or {})
             evidence.update({"action_kind": "voice", "sender_role": sender_role})
             outcome["evidence"] = evidence
@@ -11954,7 +18520,17 @@ class TaskRunner:
                 result="completed",
                 error_code=None,
                 identity_confirmed=True,
+                confirmed_action_mapping=mapping,
             )
+            replayable_voice = _replayable_voice_observation(
+                committed=committed_voice,
+                terminal_payload=outcome["terminal_payload"],
+                anchor_keys=physical_anchor_keys,
+            )
+            if replayable_voice is not None:
+                outcome["terminal_payload"][
+                    "replayable_observation"
+                ] = replayable_voice
             update_action_journal_item(
                 journal,
                 journal_item_id=action_id,
@@ -11967,11 +18543,12 @@ class TaskRunner:
             flow_outcomes.record(outcome)
             item_outcomes = merge_item_outcomes(item_outcomes, [outcome])
             current_payload = {
-                **executed,
+                **authoritative_payload,
                 "ok": True,
                 "state": "messages_ocr",
                 "observations": aligned,
                 "sequence_alignment_evidence": alignment_evidence,
+                "business_continuity_evidence": continuity,
                 "voice_transcription": executed,
                 "authoritative_frame_source": "final_read",
                 "ui_frame_invalidated": True,
@@ -11994,6 +18571,8 @@ class TaskRunner:
         action_cancel_requested: Callable[[], bool],
         enforce_read_targets: bool,
         flow_outcomes: FlowOutcomeAccumulator,
+        reidentification_already_used: bool = False,
+        operation_phase: C2ReadOperationPhase = C2_AUTHORIZED_READ_PHASE,
     ) -> dict[str, Any]:
         """Finish media that arrived while Vision held the current chat.
 
@@ -12011,6 +18590,18 @@ class TaskRunner:
         failed_voice_source_keys: set[str] = set()
         failed_voice_roles: dict[str, str] = {}
         seen_pending_image_sets: set[tuple[str, ...]] = set()
+        image_reidentification_used = bool(
+            operation_phase == C2_PRE_SEND_REFRESH_PHASE
+            and (
+                reidentification_already_used
+                or int(
+                current_payload.get(
+                    "pre_send_reidentification_attempts"
+                )
+                or 0
+            )
+            )
+        )
 
         def add_image_stats(values: dict[str, Any]) -> None:
             merge_image_phase_results(aggregate_image_stats, values)
@@ -12032,6 +18623,10 @@ class TaskRunner:
                 target_mode="current",
                 expected_confirmed_self_text=(
                     self._confirmed_ai_reply_text_for_read(target)
+                ),
+                chat_fact_roi_ocr=(
+                    operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                    and CONFIG.c3_pre_send_roi_reuse_enabled
                 ),
                 max_duration_seconds=20,
                 cancel_check=action_cancel_requested,
@@ -12056,55 +18651,188 @@ class TaskRunner:
                     "image_stats": aggregate_image_stats,
                 }
 
-            observations, sequence_alignment_evidence = (
-                align_post_action_observations(
-                    list(current_payload.get("observations") or []),
-                    list(refreshed.get("observations") or []),
+            raw_refreshed_observations = list(
+                refreshed.get("observations") or []
+            )
+            image_finalization = (
+                self._finalize_pending_image_action_after_reread(
+                    target=target,
+                    target_label=target_label,
+                    pre_payload=current_payload,
+                    post_observations=raw_refreshed_observations,
+                    flow_outcomes=flow_outcomes,
+                    stats=aggregate_image_stats,
+                    cancel_check=action_cancel_requested,
+                    operation_phase=operation_phase,
                 )
             )
+            if image_finalization.get("ok") is not True:
+                return {
+                    **image_finalization,
+                    "image_stats": aggregate_image_stats,
+                }
+            current_payload = dict(
+                image_finalization.get("payload") or current_payload
+            )
+            continuity = image_finalization.get("continuity_evidence")
+            refreshed_observations = list(
+                current_payload.get("observations")
+                if isinstance(current_payload.get("observations"), list)
+                else raw_refreshed_observations
+            )
+            if not isinstance(continuity, dict):
+                continuity = compare_business_viewport_continuity(
+                    _business_projection_for_payload(current_payload),
+                    _business_projection_for_payload(
+                        refreshed,
+                        raw_refreshed_observations,
+                    ),
+                    old_boundary_tokens=(
+                        _business_boundary_tokens_for_payload(
+                            current_payload,
+                            committed_only=True,
+                        )
+                    ),
+                    new_boundary_tokens=(
+                        _business_boundary_tokens_for_payload(
+                            refreshed,
+                            raw_refreshed_observations,
+                            committed_only=False,
+                        )
+                    ),
+                )
+                if (
+                    continuity.get("relation")
+                    == "continuity_context_expansion_required"
+                ):
+                    expansion = self._expand_media_continuity_context_once(
+                        target=target,
+                        target_label=target_label,
+                        pre_payload=current_payload,
+                        cancel_check=action_cancel_requested,
+                        operation_phase=operation_phase,
+                    )
+                    if expansion.get("ok") is True:
+                        expansion_payload = dict(
+                            expansion.get("payload") or {}
+                        )
+                        raw_refreshed_observations = list(
+                            expansion_payload.get("observations") or []
+                        )
+                        refreshed = expansion_payload
+                        continuity = compare_business_viewport_continuity(
+                            _business_projection_for_payload(
+                                current_payload
+                            ),
+                            _business_projection_for_payload(
+                                refreshed,
+                                raw_refreshed_observations,
+                            ),
+                            old_boundary_tokens=(
+                                _business_boundary_tokens_for_payload(
+                                    current_payload,
+                                    committed_only=True,
+                                )
+                            ),
+                            new_boundary_tokens=(
+                                _business_boundary_tokens_for_payload(
+                                    refreshed,
+                                    raw_refreshed_observations,
+                                    committed_only=False,
+                                )
+                            ),
+                            context_expansion_used=True,
+                            expanded_context_sequence=(
+                                _business_projection_for_payload(
+                                    refreshed,
+                                    list(
+                                        refreshed.get(
+                                            "continuity_expanded_observations"
+                                        )
+                                        or []
+                                    ),
+                                )
+                            ),
+                            expanded_context_boundary_tokens=(
+                                _business_boundary_tokens_for_payload(
+                                    refreshed,
+                                    list(
+                                        refreshed.get(
+                                            "continuity_expanded_observations"
+                                        )
+                                        or []
+                                    ),
+                                    committed_only=False,
+                                )
+                            ),
+                        )
+                    else:
+                        continuity = {
+                            **continuity,
+                            "relation": "business_sequence_not_continuous",
+                            "reason": str(
+                                expansion.get("reason")
+                                or "continuity_context_expansion_failed"
+                            ),
+                        }
+                if str(continuity.get("relation") or "") not in {
+                    "business_sequence_equal",
+                    "unique_tail_append",
+                    "unique_viewport_slide_with_tail_append",
+                }:
+                    error_code = (
+                        "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                        if operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                        else "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": error_code,
+                        "terminal_gate": {
+                            "state": "technical_failed",
+                            "error_code": error_code,
+                            "technical_failure": True,
+                            "reason": str(
+                                continuity.get("reason") or ""
+                            ),
+                            "retry_allowed": False,
+                            "handoff_required": False,
+                        },
+                        "payload": current_payload,
+                        "image_stats": aggregate_image_stats,
+                        "continuity_evidence": continuity,
+                    }
+                refreshed_observations = _apply_worker_identity_from_continuity(
+                    list(current_payload.get("observations") or []),
+                    raw_refreshed_observations,
+                    continuity,
+                    current_flow_read_run_id=(
+                        flow_outcomes.origin_read_run_id
+                    ),
+                )
+            sequence_alignment_evidence = (
+                _continuity_alignment_evidence_for_suffix(
+                    list(current_payload.get("observations") or []),
+                    refreshed_observations,
+                    continuity,
+                    pre_sequence_source="action_frame",
+                    pre_frame_id=_payload_frame_id(current_payload),
+                    post_frame_id=_payload_frame_id(refreshed),
+                )
+            )
+            refreshed_observations = (
+                self._assign_sequence_new_suffix_identities(
+                    target=target,
+                    observations=refreshed_observations,
+                    evidence=sequence_alignment_evidence,
+                    read_run_id=flow_outcomes.origin_read_run_id,
+                )
+            )
+            refreshed["observations"] = refreshed_observations
+            refreshed["business_continuity_evidence"] = dict(continuity)
             refreshed["sequence_alignment_evidence"] = (
                 sequence_alignment_evidence
             )
-            identity_errors = (
-                []
-                if sequence_alignment_evidence.get("alignment_status")
-                == "unique"
-                else [
-                    {
-                        "error_code": "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
-                        "reason": sequence_alignment_evidence.get(
-                            "alignment_status"
-                        ),
-                    }
-                ]
-            )
-            if not identity_errors:
-                for journal_path, journal_payload in list_action_journals(
-                    conversation_id=target.conversation_id,
-                    action_kinds=("image",),
-                ):
-                    if journal_payload.get("sequence_alignment_evidence") is None:
-                        record_action_sequence_alignment(
-                            journal_path,
-                            sequence_alignment_evidence,
-                        )
-            if identity_errors:
-                return {
-                    "ok": False,
-                    "error_code": "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
-                    "payload": current_payload,
-                    "image_stats": aggregate_image_stats,
-                    "sequence_alignment_evidence": (
-                        sequence_alignment_evidence
-                    ),
-                }
-            observations = self._assign_sequence_new_suffix_identities(
-                target=target,
-                observations=observations,
-                evidence=sequence_alignment_evidence,
-                read_run_id=flow_outcomes.origin_read_run_id,
-            )
-            refreshed["observations"] = observations
             refreshed = self._merge_waiting_image_facts(
                 target=target,
                 sidecar_payload=refreshed,
@@ -12122,6 +18850,10 @@ class TaskRunner:
             refreshed["ui_frame_invalidated"] = bool(
                 current_payload.get("ui_frame_invalidated")
             )
+            if image_reidentification_used:
+                refreshed[
+                    "pre_send_reidentification_attempts"
+                ] = 1
             current_payload = refreshed
 
             failed_ledger_groups: dict[str, set[str]] = {}
@@ -12192,8 +18924,28 @@ class TaskRunner:
                         read_run_id=flow_outcomes.origin_read_run_id,
                         excluded_voice_anchor_keys=set(),
                         flow_outcomes=flow_outcomes,
+                        operation_phase=operation_phase,
                     )
                 )
+                terminal_gate = voice_result.get("terminal_gate")
+                if isinstance(terminal_gate, dict):
+                    return {
+                        "ok": False,
+                        "error_code": str(
+                            terminal_gate.get("error_code")
+                            or "C2_VOICE_RESULT_AMBIGUOUS"
+                        ),
+                        "terminal_gate": dict(terminal_gate),
+                        "payload": dict(
+                            voice_result.get("payload")
+                            or current_payload
+                        ),
+                        "image_stats": aggregate_image_stats,
+                        "failed_voice_source_keys": sorted(
+                            failed_voice_source_keys
+                        ),
+                        "failed_voice_roles": failed_voice_roles,
+                    }
                 if not voice_result.get("ok"):
                     return {
                         **voice_result,
@@ -12202,22 +18954,6 @@ class TaskRunner:
                 current_payload = dict(
                     voice_result.get("payload") or current_payload
                 )
-                terminal_gate = voice_result.get("terminal_gate")
-                if isinstance(terminal_gate, dict):
-                    return {
-                        "ok": False,
-                        "error_code": str(
-                            terminal_gate.get("error_code")
-                            or "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                        ),
-                        "terminal_gate": dict(terminal_gate),
-                        "payload": current_payload,
-                        "image_stats": aggregate_image_stats,
-                        "failed_voice_source_keys": sorted(
-                            failed_voice_source_keys
-                        ),
-                        "failed_voice_roles": failed_voice_roles,
-                    }
                 new_failed_keys = {
                     str(value)
                     for value in (
@@ -12271,13 +19007,15 @@ class TaskRunner:
                     "image_stats": aggregate_image_stats,
                 }
             pending_image_observation_ids = tuple(
-                sorted(incremental_plan["new_image_observation_ids"])
+                incremental_plan[
+                    "new_image_observation_ids_in_screen_order"
+                ]
             )
             # One image action per stable frame. The next candidate is chosen
             # only after the loop obtains and aligns a fresh authoritative
             # frame.
             allowed_image_observation_ids = (
-                {pending_image_observation_ids[0]}
+                {pending_image_observation_ids[-1]}
                 if pending_image_observation_ids
                 else set()
             )
@@ -12337,12 +19075,38 @@ class TaskRunner:
                         allowed_image_observation_ids
                     ),
                     flow_outcomes=flow_outcomes,
+                    operation_phase=operation_phase,
                 )
             )
+            if (
+                operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                and int(
+                    image_stats.get("reidentification_required") or 0
+                )
+                > 0
+            ):
+                if image_reidentification_used:
+                    return {
+                        "ok": False,
+                        "error_code": (
+                            "C2_PRE_SEND_MESSAGE_VIEWPORT_CHANGED_AGAIN"
+                        ),
+                        "payload": current_payload,
+                        "image_stats": aggregate_image_stats,
+                        "failed_voice_source_keys": sorted(
+                            failed_voice_source_keys
+                        ),
+                        "failed_voice_roles": failed_voice_roles,
+                    }
+                image_reidentification_used = True
             if isinstance(image_stats.get("terminal_gate"), dict):
+                gate_error = str(
+                    image_stats["terminal_gate"].get("error_code")
+                    or "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                )
                 return {
                     "ok": False,
-                    "error_code": "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                    "error_code": gate_error,
                     "terminal_gate": dict(image_stats["terminal_gate"]),
                     "payload": current_payload,
                     "image_stats": aggregate_image_stats,
@@ -12373,6 +19137,13 @@ class TaskRunner:
                     "payload": current_payload,
                     "image_stats": aggregate_image_stats,
                 }
+            if isinstance(current_payload.get("_pending_image_action"), dict):
+                # A successful physical image action is deliberately not a
+                # formal message yet. Obtain one new authoritative full frame
+                # so continuity can be proven before Journal/Ledger/Outbox
+                # formalization. The old immediate-terminalization guard must
+                # not short-circuit that mandatory reread.
+                continue
             if pending_image_observation_ids and not any(
                 image_stats.get(key)
                 for key in (
@@ -12428,9 +19199,17 @@ class TaskRunner:
         target: WechatReadTarget,
         *,
         image_identity_commit_only: bool = False,
+        legacy_proven_identity_migration: bool = False,
+        restart_journal_entries: list[
+            tuple[Path, dict[str, Any]]
+        ] | None = None,
     ) -> list[dict[str, Any]]:
-        journal_entries = list_action_journals(
-            conversation_id=target.conversation_id,
+        journal_entries = (
+            list(restart_journal_entries)
+            if restart_journal_entries is not None
+            else list_action_journals(
+                conversation_id=target.conversation_id,
+            )
         )
         unresolved: list[dict[str, Any]] = []
         recovered_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -12451,6 +19230,101 @@ class TaskRunner:
             action_kind = str(payload.get("action_kind") or "").strip()
             if image_identity_commit_only and action_kind != "image":
                 continue
+            if (
+                legacy_proven_identity_migration
+                and action_kind == "voice"
+                and action_id
+                and reserved_id
+                and not committed_id
+            ):
+                legacy_item = (
+                    dict(items.get(action_id) or {})
+                    if isinstance(items.get(action_id), dict)
+                    else {}
+                )
+                legacy_terminal = (
+                    dict(legacy_item.get("terminal_payload") or {})
+                    if isinstance(legacy_item.get("terminal_payload"), dict)
+                    else {}
+                )
+                if action_journal_item_has_formed_fact(legacy_item):
+                    replayable, rejection = _legacy_proven_voice_observation(
+                        target=target,
+                        payload=payload,
+                        terminal_payload=legacy_terminal,
+                    )
+                    if rejection is not None or replayable is None:
+                        unresolved.append(
+                            {
+                                "error_code": (
+                                    rejection.error_code
+                                    if rejection is not None
+                                    else "C2_VOICE_IDENTITY_CONTRACT_INVALID"
+                                ),
+                                "reason": (
+                                    rejection.reason
+                                    if rejection is not None
+                                    else "legacy_voice_migration_failed"
+                                ),
+                                "row_kind": "voice_bubble",
+                                "signature": action_id,
+                                "transaction_id": str(
+                                    payload.get("transaction_id") or ""
+                                ),
+                                "origin_read_run_id": str(
+                                    payload.get("origin_read_run_id") or ""
+                                ),
+                                "sequence_alignment_evidence": (
+                                    payload.get("sequence_alignment_evidence")
+                                    if isinstance(
+                                        payload.get(
+                                            "sequence_alignment_evidence"
+                                        ),
+                                        dict,
+                                    )
+                                    else {}
+                                ),
+                            }
+                        )
+                        continue
+                    committed = require_committed_message(
+                        conversation_id=target.conversation_id,
+                        observation=replayable,
+                    )
+                    payload = update_action_journal_item(
+                        path,
+                        journal_item_id=action_id,
+                        action_phase=str(
+                            legacy_item.get("action_phase") or "confirmed"
+                        ),
+                        business_state=str(
+                            legacy_item.get("business_state") or "completed"
+                        ),
+                        business_result_confirmed=(
+                            legacy_item.get("business_result_confirmed") is True
+                        ),
+                        error_code=str(
+                            legacy_item.get("error_code") or ""
+                        ),
+                        terminal_payload={
+                            **legacy_terminal,
+                            "replayable_observation": replayable,
+                            "legacy_record_migration": True,
+                        },
+                    )
+                    payload = commit_action_journal_item_identity(
+                        path,
+                        journal_item_id=action_id,
+                        source_message_key=committed.source_message_key,
+                    )
+                    committed_id = str(
+                        payload.get("committed_worker_stable_id") or ""
+                    ).strip()
+                    items = (
+                        payload.get("items")
+                        if isinstance(payload.get("items"), dict)
+                        else {}
+                    )
             action_item = (
                 dict(items.get(action_id) or {})
                 if action_id and isinstance(items.get(action_id), dict)
@@ -12462,6 +19336,11 @@ class TaskRunner:
                     payload.get("sequence_alignment_evidence"), dict
                 )
                 else {}
+            )
+            continuity_selected_confirmed = (
+                _journal_business_continuity_selected_occurrence_confirmed(
+                    payload
+                )
             )
             unresolved_voice_item_ids = [
                 str(item_id or "").strip()
@@ -12490,9 +19369,11 @@ class TaskRunner:
                             path,
                             journal_item_id=item_id,
                             action_phase="quarantined",
+                            business_state="technical_failed",
+                            business_result_confirmed=False,
                             error_code="C2_VOICE_RESULT_AMBIGUOUS",
                             terminal_payload={
-                                "state": "quarantined",
+                                "state": "technical_failed",
                                 "media_action_terminal": (
                                     MediaActionTerminal.IDENTITY_UNRESOLVED.value
                                 ),
@@ -12504,9 +19385,7 @@ class TaskRunner:
                         )
                 unresolved.append(
                     {
-                        "error_code": (
-                            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                        ),
+                        "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
                         "reason": (
                             "action_triggered_without_confirmed_post_alignment"
                         ),
@@ -12531,6 +19410,88 @@ class TaskRunner:
                 and action_journal_item_has_formed_fact(item)
                 for item in items.values()
             )
+            if action_kind == "image" and formed_fact:
+                prepare_evidence = (
+                    payload.get("prepare_evidence")
+                    if isinstance(payload.get("prepare_evidence"), dict)
+                    else {}
+                )
+                image_slot = (
+                    prepare_evidence.get("image_flow_action_slot")
+                    if isinstance(
+                        prepare_evidence.get("image_flow_action_slot"), dict
+                    )
+                    else None
+                )
+                image_slot_status = str(
+                    (
+                        action_item.get("terminal_payload")
+                        if isinstance(
+                            action_item.get("terminal_payload"), dict
+                        )
+                        else {}
+                    ).get("image_flow_action_slot_status")
+                    or ""
+                ).strip()
+                if (
+                    image_slot is not None
+                    and image_slot_status != "processed"
+                    and not continuity_selected_confirmed
+                ):
+                    terminal_payload = (
+                        dict(action_item.get("terminal_payload") or {})
+                        if isinstance(
+                            action_item.get("terminal_payload"), dict
+                        )
+                        else {}
+                    )
+                    if action_id:
+                        update_action_journal_item(
+                            path,
+                            journal_item_id=action_id,
+                            action_phase=str(
+                                action_item.get("action_phase") or "confirmed"
+                            ),
+                            business_state="technical_failed",
+                            business_result_confirmed=False,
+                            error_code="C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                            terminal_payload={
+                                **terminal_payload,
+                                "state": "technical_failed",
+                                "media_action_terminal": (
+                                    MediaActionTerminal.TECHNICAL_FAILED.value
+                                ),
+                                "error_code": (
+                                    "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                                ),
+                                "identity_gate_reason": (
+                                    "post_image_full_reread_not_settled"
+                                ),
+                                "image_flow_action_slot": dict(image_slot),
+                                "image_flow_action_slot_status": (
+                                    "technical_failed"
+                                ),
+                            },
+                        )
+                    unresolved.append(
+                        {
+                            "error_code": (
+                                "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                            ),
+                            "reason": "post_image_full_reread_not_settled",
+                            "row_kind": "image_bubble",
+                            "signature": action_id,
+                            "transaction_id": str(
+                                payload.get("transaction_id") or ""
+                            ),
+                            "origin_read_run_id": str(
+                                payload.get("origin_read_run_id") or ""
+                            ),
+                            "action_journal_path": str(path),
+                            "prepare_evidence": dict(prepare_evidence),
+                        }
+                    )
+                    continue
             if action_id and reserved_id and not committed_id and formed_fact:
                 evidence = (
                     payload.get("sequence_alignment_evidence")
@@ -12539,12 +19500,46 @@ class TaskRunner:
                     )
                     else {}
                 )
-                if action_kind == "voice" and not evidence:
+                if (
+                    action_kind == "voice"
+                    and not evidence
+                    and not continuity_selected_confirmed
+                ):
+                    pending_item = (
+                        items.get(action_id)
+                        if isinstance(items.get(action_id), dict)
+                        else {}
+                    )
+                    pending_terminal = (
+                        dict(pending_item.get("terminal_payload") or {})
+                        if isinstance(
+                            pending_item.get("terminal_payload"), dict
+                        )
+                        else {}
+                    )
+                    if action_id and pending_item:
+                        update_action_journal_item(
+                            path,
+                            journal_item_id=action_id,
+                            action_phase=str(
+                                pending_item.get("action_phase") or "confirmed"
+                            ),
+                            business_state="technical_failed",
+                            business_result_confirmed=False,
+                            error_code="C2_VOICE_RESULT_AMBIGUOUS",
+                            terminal_payload={
+                                **pending_terminal,
+                                "state": "technical_failed",
+                                "media_action_terminal": (
+                                    MediaActionTerminal.TECHNICAL_FAILED.value
+                                ),
+                                "continuity_state": "technical_failed",
+                                "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
+                            },
+                        )
                     unresolved.append(
                         {
-                            "error_code": (
-                                "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
-                            ),
+                            "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
                             "reason": (
                                 "action_triggered_without_confirmed_post_alignment"
                             ),
@@ -12573,6 +19568,10 @@ class TaskRunner:
                         )
                     )
                     for pair in (evidence.get("matched_pairs") or [])
+                )
+                selected_pair_confirmed = bool(
+                    selected_pair_confirmed
+                    or continuity_selected_confirmed
                 )
                 image_receipt, image_receipt_item_id = (
                     _confirmed_image_receipt_from_journal(payload)
@@ -12704,6 +19703,44 @@ class TaskRunner:
                     )
                     and journal_item_id
                 ):
+                    if continuity_selected_confirmed:
+                        settled_item = (
+                            items.get(journal_item_id)
+                            if isinstance(items.get(journal_item_id), dict)
+                            else {}
+                        )
+                        settled_terminal = (
+                            dict(settled_item.get("terminal_payload") or {})
+                            if isinstance(
+                                settled_item.get("terminal_payload"), dict
+                            )
+                            else {}
+                        )
+                        settled_terminal.update(
+                            {
+                                "state": "completed",
+                                "media_action_terminal": (
+                                    MediaActionTerminal.COMMITTED_COMPLETED.value
+                                ),
+                                "continuity_state": "committed",
+                                "error_code": None,
+                            }
+                        )
+                        if action_kind == "image":
+                            settled_terminal[
+                                "image_flow_action_slot_status"
+                            ] = "processed"
+                        payload = update_action_journal_item(
+                            path,
+                            journal_item_id=journal_item_id,
+                            action_phase=str(
+                                settled_item.get("action_phase") or "confirmed"
+                            ),
+                            business_state="completed",
+                            business_result_confirmed=True,
+                            error_code="",
+                            terminal_payload=settled_terminal,
+                        )
                     payload = commit_action_journal_item_identity(
                         path,
                         journal_item_id=journal_item_id,
@@ -12715,7 +19752,7 @@ class TaskRunner:
                             "error_code": (
                                 "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
                                 if action_kind == "image"
-                                else "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                                else "C2_VOICE_RESULT_AMBIGUOUS"
                             ),
                             "reason": (
                                 "confirmed_image_identity_receipt_missing_or_invalid"
@@ -12745,7 +19782,11 @@ class TaskRunner:
             recovered_entries,
         )
         if recovered_outcomes:
-            self._persist_c2_flow_outcomes(target, recovered_outcomes)
+            self._persist_c2_flow_outcomes(
+                target,
+                recovered_outcomes,
+                confirmed_physical_journal_recovery=True,
+            )
             append_log(
                 "WARN",
                 "c2_physical_action_journal_recovered",
@@ -12758,8 +19799,43 @@ class TaskRunner:
             )
         for path, payload in journal_entries:
             if self._action_journal_can_be_removed(payload):
-                remove_action_journal(path)
+                self._remove_confirmed_action_journal_or_defer(
+                    path,
+                    payload=payload,
+                )
         return unresolved
+
+    @staticmethod
+    def _remove_confirmed_action_journal_or_defer(
+        path: Path,
+        *,
+        payload: dict[str, Any],
+    ) -> bool:
+        """Delete confirmed local evidence, retrying Windows file locks."""
+
+        try:
+            remove_action_journal(path)
+            return True
+        except OSError as exc:
+            append_log(
+                "WARN",
+                "confirmed_action_journal_archive_retrying",
+                "媒体动作事实已经确认，但本地 Journal 暂时无法删除；保留旧 Flow 并在下一轮重试。",
+                error_code="C2_ACTION_JOURNAL_ARCHIVE_RETRYABLE",
+                metadata={
+                    "journal_path": str(path),
+                    "conversation_id": str(
+                        payload.get("conversation_id") or ""
+                    ).strip(),
+                    "origin_read_run_id": str(
+                        payload.get("origin_read_run_id") or ""
+                    ).strip(),
+                    "error_type": type(exc).__name__,
+                    "error_detail": str(exc),
+                    "action_fact_confirmed": True,
+                },
+            )
+            return False
 
     @staticmethod
     def _action_journal_can_be_removed(payload: dict[str, Any]) -> bool:
@@ -12897,12 +19973,10 @@ class TaskRunner:
                     recovered_receipt = (
                         {
                             **confirmed_mapping,
-                            "image_visual_fingerprint": str(
-                                terminal_payload.get(
-                                    "image_visual_fingerprint"
-                                )
+                            "image_sha256": str(
+                                terminal_payload.get("image_sha256")
                                 or ""
-                            ).strip(),
+                            ).strip().lower(),
                         }
                         if confirmed_mapping
                         else None
@@ -12932,6 +20006,39 @@ class TaskRunner:
                         terminal_observation,
                         source_message_key=str(source_key),
                     )
+                elif action_kind == "voice":
+                    committed_voice = (
+                        _committed_action_identity_from_journal(
+                            target=WechatReadTarget(
+                                conversation_id=str(
+                                    payload.get("conversation_id") or ""
+                                ).strip(),
+                                rpa_session_key="",
+                                display_name="",
+                            ),
+                            payload=payload,
+                            action_kind="voice",
+                            evidence=(
+                                payload.get("sequence_alignment_evidence")
+                                if isinstance(
+                                    payload.get("sequence_alignment_evidence"),
+                                    dict,
+                                )
+                                else {}
+                            ),
+                        )
+                    )
+                    replayable_voice = _replayable_voice_observation(
+                        committed=committed_voice,
+                        terminal_payload=terminal_payload,
+                        anchor_keys=list(
+                            item.get("physical_anchor_keys") or []
+                        ),
+                    )
+                    if replayable_voice is not None:
+                        terminal_payload["replayable_observation"] = (
+                            replayable_voice
+                        )
                 outcome = classify_action_result(
                     action_kind,
                     {
@@ -12995,17 +20102,28 @@ class TaskRunner:
                 unresolved_action_journals[0].get("error_code")
                 or "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
             ).strip()
-            self._report_identity_failure_gate(
-                binding=binding,
-                target=target,
-                read_run_id=read_run_id,
+            self.set_run_status("faulted")
+            append_log(
+                "ERROR",
+                "c2_media_action_recovery_technical_failed",
+                "发现动作已触发但结果无法唯一恢复；未转人工、未重试动作，客户端已停止接单并保留现场。",
                 error_code=recovery_error_code,
-                identity_errors=unresolved_action_journals,
+                metadata={
+                    "conversation_id": target.conversation_id,
+                    "remark_code": target.remark_code,
+                    "read_run_id": read_run_id,
+                    "identity_errors": unresolved_action_journals,
+                    "handoff_created": False,
+                },
+                force_incident=True,
             )
             return {
                 "ok": False,
                 "error_code": recovery_error_code,
                 "identity_errors": unresolved_action_journals,
+                "flow_terminal_kind": "technical_failed",
+                "worker_faulted": True,
+                "handoff_created": False,
             }
         self._recover_c2_action_journal(target)
         existing_runtime_flow_id = str(
@@ -13122,25 +20240,54 @@ class TaskRunner:
                 )
             return result
         finally:
-            current_journal_entries = [
-                (path, payload)
-                for path in flow_outcomes.action_journal_paths()
-                if (payload := read_action_journal(path))
-            ]
-            flow_outcomes.extend(
-                self._physical_action_journal_outcomes(
-                    current_journal_entries,
+            # Flow cleanup is itself fallible.  A journal/ledger collision must
+            # never skip the inflight-flow finish call and leave the worker in
+            # a permanent draining state.  Preserve the evidence on cleanup
+            # failure, finish the flow as technical_failed, then re-raise.
+            current_journal_entries: list[tuple[Any, dict[str, Any]]] = []
+            finalization_error: Exception | None = None
+            try:
+                current_journal_entries = [
+                    (path, payload)
+                    for path in flow_outcomes.action_journal_paths()
+                    if (payload := read_action_journal(path))
+                ]
+                flow_outcomes.extend(
+                    self._physical_action_journal_outcomes(
+                        current_journal_entries,
+                    )
                 )
-            )
-            self._finalize_c2_flow_outcomes(target, flow_outcomes)
-            clear_c2_action_journal(flow_id)
-            for path, payload in current_journal_entries:
-                if self._action_journal_can_be_removed(payload):
-                    remove_action_journal(path)
-            self._runtime_process_context = previous_runtime_context
+                self._finalize_c2_flow_outcomes(target, flow_outcomes)
+                clear_c2_action_journal(flow_id)
+                for path, payload in current_journal_entries:
+                    if self._action_journal_can_be_removed(payload):
+                        remove_action_journal(path)
+            except Exception as exc:
+                finalization_error = exc
+                append_log(
+                    "ERROR",
+                    "c2_flow_outcome_finalize_failed",
+                    "C2 动作事实结算失败，保留 Journal 并按技术故障结束在途流程。",
+                    error_code="C2_FLOW_OUTCOME_FINALIZE_FAILED",
+                    metadata={"flow_id": read_run_id, "error": str(exc)},
+                )
+            finally:
+                self._runtime_process_context = previous_runtime_context
+
             if owns_inflight_flow:
+                permanent_outbox_error = (
+                    c2_outbox_capability_error_for_read_run_id(
+                        read_run_id
+                    )
+                )
                 error_code = str(
-                    flow_result.get("error_code") or "C2_READ_STOPPED"
+                    (
+                        "C2_FLOW_OUTCOME_FINALIZE_FAILED"
+                        if finalization_error is not None
+                        else permanent_outbox_error
+                        or flow_result.get("error_code")
+                    )
+                    or "C2_READ_STOPPED"
                 ).strip()
                 durable_read_artifact_exists = bool(
                     has_c2_outbox_for_read_run_id(read_run_id)
@@ -13158,7 +20305,17 @@ class TaskRunner:
                     and str(read_completion.get("result") or "")
                     in {"new_facts", "no_change"}
                 )
-                if backend_read_confirmed or durable_read_artifact_exists:
+                if (
+                    finalization_error is not None
+                    or permanent_outbox_error
+                ):
+                    terminal_kind = "technical_failed"
+                elif (
+                    flow_result.get("flow_terminal_kind")
+                    == "technical_failed"
+                ):
+                    terminal_kind = "technical_failed"
+                elif backend_read_confirmed or durable_read_artifact_exists:
                     terminal_kind = "read_confirmed"
                 elif inflight_activity.get("message_read_attempted") is True:
                     terminal_kind = "read_failed_no_fact"
@@ -13173,13 +20330,23 @@ class TaskRunner:
                         in {
                             "failed_before_message_action",
                             "read_failed_no_fact",
+                            "technical_failed",
                         }
                         else None
                     ),
                 }
-                save_c2_state(
-                    self._inflight_finish_receipt_key(read_run_id), receipt
-                )
+                try:
+                    save_c2_state(
+                        self._inflight_finish_receipt_key(read_run_id), receipt
+                    )
+                except Exception as exc:
+                    append_log(
+                        "ERROR",
+                        "inflight_flow_finish_receipt_failed",
+                        "C2 在途流程结束回执保存失败，仍继续请求结束流程。",
+                        error_code="RUNTIME_INFLIGHT_FINISH_RECEIPT_FAILED",
+                        metadata={"flow_id": read_run_id, "error": str(exc)},
+                    )
                 try:
                     self._finish_inflight_flow(
                         binding,
@@ -13196,6 +20363,8 @@ class TaskRunner:
                         error_code="RUNTIME_INFLIGHT_FINISH_FAILED",
                         metadata={"flow_id": read_run_id, "error": str(exc)},
                     )
+            if finalization_error is not None:
+                raise finalization_error
 
     def _recover_c2_action_journal(
         self,
@@ -13247,6 +20416,7 @@ class TaskRunner:
         outcomes: list[dict[str, Any]],
         *,
         origin_read_run_id: str | None = None,
+        confirmed_physical_journal_recovery: bool = False,
     ) -> None:
         for outcome in outcomes:
             source_key = str(outcome.get("source_message_key") or "").strip()
@@ -13274,18 +20444,107 @@ class TaskRunner:
                 target.conversation_id,
                 source_key,
             )
-            if (
-                existing
-                and str(existing.get("terminal_state") or "") != result
-            ):
-                raise ValueError(
-                    f"C2_LEDGER_TERMINAL_CONFLICT:{source_key}"
-                )
             existing_result = (
                 dict(existing.get("result") or {})
                 if isinstance((existing or {}).get("result"), dict)
                 else {}
             )
+            terminal_mismatch = bool(
+                existing
+                and str(existing.get("terminal_state") or "") != result
+            )
+            if (
+                confirmed_physical_journal_recovery
+                and terminal_mismatch
+                and isinstance(outcome.get("terminal_payload"), dict)
+                and not isinstance(
+                    outcome["terminal_payload"].get(
+                        "replayable_observation"
+                    ),
+                    dict,
+                )
+            ):
+                replayable = (
+                    TaskRunner._confirmed_action_replayable_from_failed_ledger(
+                        conversation_id=target.conversation_id,
+                        source_key=source_key,
+                        message_type=message_type,
+                        outcome=outcome,
+                        existing_result=existing_result,
+                    )
+                )
+                if replayable is not None:
+                    recovered_terminal_payload = {
+                        **dict(outcome["terminal_payload"]),
+                        "replayable_observation": replayable,
+                    }
+                    outcome = {
+                        **dict(outcome),
+                        "terminal_payload": recovered_terminal_payload,
+                    }
+            if terminal_mismatch:
+                authorization_revision = str(
+                    existing_result.get("authorization_revision") or ""
+                ).strip()
+                existing_success_envelope = (
+                    {"authorization_revision": authorization_revision}
+                    if authorization_revision
+                    else {}
+                )
+            else:
+                existing_success_envelope = existing_result
+            completed_result = {
+                **existing_success_envelope,
+                **(
+                    dict(outcome.get("terminal_payload") or {})
+                    if isinstance(outcome.get("terminal_payload"), dict)
+                    else {}
+                ),
+                "state": result,
+                "action_outcome": outcome,
+            }
+            if (
+                existing
+                and str(existing.get("terminal_state") or "") != result
+            ):
+                if (
+                    confirmed_physical_journal_recovery
+                    and str(existing.get("ingest_state") or "")
+                    == "waiting"
+                    and TaskRunner._confirmed_action_ledger_recovery_is_safe(
+                        source_key=source_key,
+                        message_type=message_type,
+                        outcome=outcome,
+                        completed_result=completed_result,
+                    )
+                    and reconcile_waiting_c2_ledger_from_confirmed_action(
+                        conversation_id=target.conversation_id,
+                        source_message_key=source_key,
+                        origin_read_run_id=outcome_origin_read_run_id,
+                        message_type=message_type,
+                        completed_result=completed_result,
+                    )
+                ):
+                    append_log(
+                        "WARN",
+                        "c2_ledger_terminal_reconciled_from_confirmed_action",
+                        "已确认的物理动作日志与未入库失败账本冲突；按同一动作的完整回执原子恢复成功事实。",
+                        metadata={
+                            "conversation_id": target.conversation_id,
+                            "source_message_key": source_key,
+                            "origin_read_run_id": outcome_origin_read_run_id,
+                            "message_type": message_type,
+                            "previous_terminal_state": str(
+                                existing.get("terminal_state") or ""
+                            ),
+                            "recovered_terminal_state": result,
+                            "backend_fact_previously_confirmed": False,
+                        },
+                    )
+                    continue
+                raise ValueError(
+                    f"C2_LEDGER_TERMINAL_CONFLICT:{source_key}"
+                )
             save_c2_ledger_terminal(
                 conversation_id=target.conversation_id,
                 source_message_key=source_key,
@@ -13302,17 +20561,257 @@ class TaskRunner:
                 ingest_state=str(
                     (existing or {}).get("ingest_state") or "waiting"
                 ),
-                result={
-                    **existing_result,
-                    **(
-                        dict(outcome.get("terminal_payload") or {})
-                        if isinstance(outcome.get("terminal_payload"), dict)
-                        else {}
-                    ),
-                    "state": result,
-                    "action_outcome": outcome,
-                },
+                result=completed_result,
             )
+
+    @staticmethod
+    def _confirmed_action_replayable_from_failed_ledger(
+        *,
+        conversation_id: str,
+        source_key: str,
+        message_type: str,
+        outcome: dict[str, Any],
+        existing_result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Join one committed Journal receipt to its exact Ledger fact.
+
+        Some 0.9.45 Journals persisted the unique action receipt and formal
+        message identity, while the transcript itself was already stored in
+        the waiting Ledger.  Neither record alone is enough.  This gate only
+        accepts their exact action/stable/source/content intersection; it
+        never rebuilds evidence from screen position or performs UI work.
+        """
+
+        replayable = (
+            dict(existing_result.get("replayable_observation") or {})
+            if isinstance(
+                existing_result.get("replayable_observation"), dict
+            )
+            else {}
+        )
+        terminal_payload = (
+            outcome.get("terminal_payload")
+            if isinstance(outcome.get("terminal_payload"), dict)
+            else {}
+        )
+        journal_mapping = (
+            terminal_payload.get("confirmed_action_mapping")
+            if isinstance(
+                terminal_payload.get("confirmed_action_mapping"), dict
+            )
+            else {}
+        )
+        if not replayable or not journal_mapping:
+            return None
+        try:
+            committed = require_committed_message(
+                conversation_id=conversation_id,
+                observation=replayable,
+            )
+        except ValueError:
+            return None
+        clean_message_type = str(message_type or "").strip().lower()
+        if (
+            committed.source_message_key != str(source_key or "").strip()
+            or committed.message_type != clean_message_type
+            or str(replayable.get("item_state") or "").strip()
+            != "completed"
+        ):
+            return None
+        summary_key = (
+            "_worker_voice_action_summary"
+            if clean_message_type == "voice"
+            else "_worker_image_action_summary"
+            if clean_message_type == "image"
+            else ""
+        )
+        summary = (
+            replayable.get(summary_key)
+            if summary_key
+            and isinstance(replayable.get(summary_key), dict)
+            else {}
+        )
+        ledger_mapping = (
+            summary.get("confirmed_action_mapping")
+            if isinstance(
+                summary.get("confirmed_action_mapping"), dict
+            )
+            else {}
+        )
+        if not ledger_mapping:
+            return None
+        exact_mapping_fields = (
+            "canonical_action_id",
+            "reserved_worker_stable_id",
+            "post_observation_id",
+        )
+        if any(
+            not str(journal_mapping.get(field) or "").strip()
+            or str(journal_mapping.get(field) or "").strip()
+            != str(ledger_mapping.get(field) or "").strip()
+            for field in exact_mapping_fields
+        ):
+            return None
+        if (
+            journal_mapping.get("binding_confirmed") is not True
+            or ledger_mapping.get("binding_confirmed") is not True
+            or str(
+                journal_mapping.get("reserved_worker_stable_id") or ""
+            ).strip()
+            != committed.worker_stable_id
+            or str(
+                journal_mapping.get("post_observation_id") or ""
+            ).strip()
+            != str(replayable.get("observation_id") or "").strip()
+        ):
+            return None
+        if clean_message_type == "voice":
+            content = str(replayable.get("content_clean") or "").strip()
+            journal_signature = str(
+                journal_mapping.get(
+                    "stable_business_content_signature"
+                )
+                or ""
+            ).strip()
+            ledger_signature = str(
+                ledger_mapping.get(
+                    "stable_business_content_signature"
+                )
+                or ""
+            ).strip()
+            expected_signature = stable_business_content_signature(
+                replayable
+            )
+            if not (
+                content
+                and str(replayable.get("voice_state") or "")
+                == "transcribed"
+                and int(
+                    journal_mapping.get("physical_action_count") or 0
+                )
+                == 1
+                and int(
+                    journal_mapping.get("result_candidate_count") or 0
+                )
+                == 1
+                and int(
+                    ledger_mapping.get("physical_action_count") or 0
+                )
+                == 1
+                and int(
+                    ledger_mapping.get("result_candidate_count") or 0
+                )
+                == 1
+                and journal_signature
+                and journal_signature == ledger_signature
+                and journal_signature == expected_signature
+            ):
+                return None
+        elif clean_message_type == "image":
+            journal_sha = str(
+                terminal_payload.get("image_sha256") or ""
+            ).strip().lower()
+            ledger_sha = str(
+                ledger_mapping.get("image_sha256")
+                or summary.get("image_sha256")
+                or ""
+            ).strip().lower()
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", journal_sha) is None
+                or ledger_sha != journal_sha
+            ):
+                return None
+        else:
+            return None
+        return replayable
+
+    @staticmethod
+    def _confirmed_action_ledger_recovery_is_safe(
+        *,
+        source_key: str,
+        message_type: str,
+        outcome: dict[str, Any],
+        completed_result: dict[str, Any],
+    ) -> bool:
+        """Accept only a complete, uniquely bound physical action receipt."""
+
+        action_outcome = (
+            completed_result.get("action_outcome")
+            if isinstance(completed_result.get("action_outcome"), dict)
+            else outcome
+        )
+        evidence = (
+            action_outcome.get("evidence")
+            if isinstance(action_outcome.get("evidence"), dict)
+            else {}
+        )
+        terminal_payload = (
+            outcome.get("terminal_payload")
+            if isinstance(outcome.get("terminal_payload"), dict)
+            else {}
+        )
+        mapping = (
+            terminal_payload.get("confirmed_action_mapping")
+            if isinstance(
+                terminal_payload.get("confirmed_action_mapping"), dict
+            )
+            else {}
+        )
+        replayable = (
+            terminal_payload.get("replayable_observation")
+            if isinstance(
+                terminal_payload.get("replayable_observation"), dict
+            )
+            else {}
+        )
+        replayable_source = (
+            replayable.get("source_message")
+            if isinstance(replayable.get("source_message"), dict)
+            else {}
+        )
+        reserved_id = str(
+            mapping.get("reserved_worker_stable_id") or ""
+        ).strip()
+        common_valid = bool(
+            str(action_outcome.get("result") or "").strip() == "completed"
+            and str(action_outcome.get("action_phase") or "").strip()
+            == "confirmed"
+            and action_outcome.get("business_result_confirmed") is True
+            and action_outcome.get("evidence_sufficient") is True
+            and action_outcome.get("contract_valid") is True
+            and evidence.get("recovered_from_action_journal") is True
+            and str(terminal_payload.get("state") or "").strip()
+            == "completed"
+            and mapping.get("binding_confirmed") is True
+            and str(mapping.get("canonical_action_id") or "").strip()
+            and reserved_id
+            and replayable
+            and str(replayable.get("_worker_stable_id") or "").strip()
+            == reserved_id
+            and str(
+                replayable_source.get("source_message_key") or ""
+            ).strip()
+            == str(source_key or "").strip()
+            and str(replayable.get("message_type") or "").strip().lower()
+            == str(message_type or "").strip().lower()
+        )
+        if not common_valid:
+            return False
+        if message_type == "voice":
+            return bool(
+                int(mapping.get("physical_action_count") or 0) == 1
+                and int(mapping.get("result_candidate_count") or 0) == 1
+                and str(replayable.get("content_clean") or "").strip()
+            )
+        if message_type == "image":
+            image_sha256 = str(
+                terminal_payload.get("image_sha256") or ""
+            ).strip().lower()
+            return bool(
+                re.fullmatch(r"[0-9a-f]{64}", image_sha256)
+                and terminal_payload.get("clipboard_image_valid") is not False
+            )
+        return False
 
     def _read_one_wechat_target_impl(
         self,
@@ -13426,6 +20925,45 @@ class TaskRunner:
                 for item in (terminal_gate.get("identity_errors") or [])
                 if isinstance(item, dict)
             ]
+            if terminal_gate.get("technical_failure") is True:
+                action_journal_path_value = str(
+                    terminal_gate.get("action_journal_path") or ""
+                ).strip()
+                # A broken media action invariant is a client incident, not
+                # a customer handoff. Preserve every journal/evidence file,
+                # fault the Worker and let the wrapper close only this flow.
+                self.set_run_status("faulted")
+                self.c2_stats["last_error"] = gate_error_code
+                append_log(
+                    "ERROR",
+                    "c2_media_action_technical_failed",
+                    "媒体动作未形成唯一可信结果；未入库、未调用 Brain、未转人工，客户端已停止接单。",
+                    error_code=gate_error_code,
+                    metadata={
+                        "conversation_id": target.conversation_id,
+                        "remark_code": target.remark_code,
+                        "read_run_id": read_run_id,
+                        "reason": str(
+                            terminal_gate.get("reason") or ""
+                        ),
+                        "action_journal_path": action_journal_path_value,
+                        "identity_errors": identity_errors,
+                    },
+                    force_incident=True,
+                )
+                return {
+                    "ok": False,
+                    "error_code": gate_error_code,
+                    "flow_terminal_kind": "technical_failed",
+                    "worker_faulted": True,
+                    "handoff_created": False,
+                    "brain_called": False,
+                    "identity_errors": identity_errors,
+                    "target_confirmation": target_confirmation,
+                    "initial_observations": initial_observations,
+                    "final_messages": final_payload,
+                    "action_journal_path": action_journal_path_value,
+                }
             gate_reported = self._report_identity_failure_gate(
                 binding=binding,
                 target=target,
@@ -13524,6 +21062,17 @@ class TaskRunner:
                     self.current_ui_lock = lease
             if lease is None:
                 return {"ok": False, "error_code": "UI_LOCK_NOT_HELD"}
+            if owns_lease:
+                calibration = self.bridge.prepare_startup_layout_for_new_transaction()
+                if not calibration.get("ok"):
+                    return {
+                        "ok": False,
+                        "error_code": str(
+                            calibration.get("error_code")
+                            or "WECHAT_UI_STARTUP_CALIBRATION_FAILED"
+                        ),
+                        "startup_layout_calibration": calibration,
+                    }
             self.current_step = current_step
             if enforce_read_targets and not self._backend_still_allows_read_target(binding, target):
                 return {"ok": False, "error_code": "C2_TARGET_NOT_ALLOWED_BY_READ_TARGETS"}
@@ -13609,17 +21158,32 @@ class TaskRunner:
                     expected_confirmed_self_text=(
                         expected_confirmed_self_text
                     ),
+                    chat_fact_roi_ocr=(
+                        operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                        and CONFIG.c3_pre_send_roi_reuse_enabled
+                    ),
                     max_duration_seconds=20 if locate_mode == "current" else 30 if visible_target else 90,
                     cancel_check=action_cancel_requested,
                 )
+                attempt_ok = bool(locate_payload.get("ok"))
                 record_phase(
                     "target_chat_locate",
                     phase_started_at,
                     target_mode=locate_mode,
                     state=locate_payload.get("state"),
                     sidecar_run_id=locate_payload.get("sidecar_run_id"),
+                    completed=attempt_ok,
+                    failed=not attempt_ok,
+                    error_code=(
+                        None
+                        if attempt_ok
+                        else str(
+                            locate_payload.get("error_code")
+                            or locate_payload.get("state")
+                            or "TARGET_NOT_CONFIRMED"
+                        )
+                    ),
                 )
-                attempt_ok = bool(locate_payload.get("ok"))
                 append_log(
                     "INFO" if attempt_ok else "WARN",
                     "c2_target_chat_locate_attempt",
@@ -13646,6 +21210,26 @@ class TaskRunner:
                 locate_error_code = str(
                     locate_payload.get("error_code") or ""
                 )
+                open_chat_timing = (
+                    locate_payload.get("open_chat_timing")
+                    if isinstance(
+                        locate_payload.get("open_chat_timing"), dict
+                    )
+                    else {}
+                )
+                if (
+                    locate_mode == "visible"
+                    and open_chat_timing.get(
+                        "open_chat_merged_remark_search_attempted"
+                    )
+                    is True
+                ):
+                    # The visible Sidecar transaction already reused its
+                    # baseline and completed the one allowed short-code
+                    # search. Starting a second Sidecar would repeat the
+                    # baseline OCR and could act on a newer, unrelated frame.
+                    locate_payload["search_fallback_already_consumed"] = True
+                    break
                 location_recovery_contract = (
                     target_location_recovery_contract()
                 )
@@ -13870,6 +21454,10 @@ class TaskRunner:
                     expected_confirmed_self_text=(
                         expected_confirmed_self_text
                     ),
+                    chat_fact_roi_ocr=(
+                        operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                        and CONFIG.c3_pre_send_roi_reuse_enabled
+                    ),
                     max_duration_seconds=20,
                     cancel_check=action_cancel_requested,
                 )
@@ -13909,8 +21497,139 @@ class TaskRunner:
                     force_incident=True,
                 )
                 return {"ok": False, "error_code": code}
+            same_frame_full_ocr_attempted: set[str] = set()
+
+            def replay_same_frame_with_full_ocr(
+                candidate: dict[str, Any],
+                *,
+                fallback_reason: str,
+            ) -> dict[str, Any] | None:
+                """Resolve insufficient ROI evidence before any recapture."""
+
+                if (
+                    operation_phase != C2_PRE_SEND_REFRESH_PHASE
+                    or not CONFIG.c3_pre_send_roi_reuse_enabled
+                ):
+                    return None
+                reuse = (
+                    candidate.get("pre_send_frame_reuse")
+                    if isinstance(
+                        candidate.get("pre_send_frame_reuse"), dict
+                    )
+                    else {}
+                )
+                ocr_plan = (
+                    reuse.get("ocr_plan")
+                    if isinstance(reuse.get("ocr_plan"), dict)
+                    else {}
+                )
+                if str(ocr_plan.get("source") or "") != "chat_fact_roi":
+                    return None
+                evidence = (
+                    dict(candidate.get("frame_observation") or {})
+                    if isinstance(candidate.get("frame_observation"), dict)
+                    else {}
+                )
+                frame_id = str(evidence.get("frame_id") or "").strip()
+                if (
+                    not frame_id
+                    or frame_id in same_frame_full_ocr_attempted
+                    or not str(evidence.get("screenshot_path") or "").strip()
+                ):
+                    return None
+                same_frame_full_ocr_attempted.add(frame_id)
+                evidence["fallback_reason"] = str(fallback_reason or "")
+                replay = self.bridge.get_messages(
+                    display_name=target_label,
+                    rpa_session_key="",
+                    remark_code=effective_target.remark_code or "",
+                    target_mode="current",
+                    expected_confirmed_self_text=(
+                        expected_confirmed_self_text
+                    ),
+                    chat_fact_roi_ocr=False,
+                    same_frame_full_ocr_evidence=evidence,
+                    max_duration_seconds=20,
+                    cancel_check=action_cancel_requested,
+                )
+                replay["target_confirmation"] = locate_payload
+                replay["authoritative_frame_source"] = "initial_read"
+                replay["ui_frame_invalidated"] = False
+                replay["same_frame_full_ocr_fallback_attempted"] = True
+                replay["same_frame_full_ocr_fallback_reason"] = str(
+                    fallback_reason or ""
+                )
+                replay["same_frame_full_ocr_source_frame_id"] = frame_id
+                return replay
+
             initial_contract_error = sidecar_contract_error(sidecar_payload)
             if initial_contract_error:
+                replay = replay_same_frame_with_full_ocr(
+                    sidecar_payload,
+                    fallback_reason=f"contract:{initial_contract_error}",
+                )
+                if replay is not None:
+                    sidecar_payload = replay
+                    if not sidecar_payload.get("ok"):
+                        code = str(
+                            sidecar_payload.get("error_code")
+                            or sidecar_payload.get("state")
+                            or initial_contract_error
+                        )
+                        settle_message_read_phase(
+                            succeeded=False,
+                            error_code=code,
+                        )
+                        return {
+                            "ok": False,
+                            "error_code": code,
+                            "pre_send_error_evidence": {
+                                "same_frame_full_ocr_replay": sidecar_payload,
+                                "initial_contract_error": initial_contract_error,
+                            },
+                            "target_confirmation": locate_payload,
+                            "initial_messages": sidecar_payload,
+                        }
+                    initial_contract_error = sidecar_contract_error(
+                        sidecar_payload
+                    )
+            if initial_contract_error:
+                if operation_phase == C2_PRE_SEND_REFRESH_PHASE:
+                    contract_observations = list(
+                        sidecar_payload.get("observations") or []
+                    )
+                    contract_validation = (
+                        pre_send_new_suffix_validation(
+                            contract_observations,
+                            {
+                                "new_suffix_observation_ids": [
+                                    str(
+                                        item.get("observation_id") or ""
+                                    )
+                                    for item in contract_observations
+                                    if isinstance(item, dict)
+                                ]
+                            },
+                        )
+                    )
+                    if contract_validation.get("ok") is not True:
+                        code = str(
+                            contract_validation.get("error_code")
+                            or initial_contract_error
+                        )
+                        settle_message_read_phase(
+                            succeeded=False,
+                            error_code=code,
+                        )
+                        return {
+                            "ok": False,
+                            "error_code": code,
+                            "pre_send_error_evidence": (
+                                contract_validation
+                            ),
+                            "target_confirmation": locate_payload,
+                            "initial_messages": sidecar_payload,
+                        }
                 settle_message_read_phase(
                     succeeded=False,
                     error_code=initial_contract_error,
@@ -13942,17 +21661,627 @@ class TaskRunner:
                     error_code="C2_TARGET_NOT_ALLOWED_BY_READ_TARGETS",
                 )
                 return {"ok": False, "error_code": "C2_TARGET_NOT_ALLOWED_BY_READ_TARGETS", "target_confirmation": locate_payload, "initial_messages": sidecar_payload}
-            sidecar_payload, initial_identity_errors = (
-                self._align_initial_identity_frame(
-                    target=target,
-                    sidecar_payload=sidecar_payload,
-                    read_run_id=read_run_id,
+            initial_identity_errors: list[dict[str, Any]] = []
+            if operation_phase == C2_PRE_SEND_REFRESH_PHASE:
+                sidecar_payload, checkpoint_comparison = (
+                    self._compare_pre_send_fact_checkpoint_frame(
+                        target=target,
+                        sidecar_payload=sidecar_payload,
+                        read_run_id=read_run_id,
+                    )
                 )
-            )
+                guard_validation = (
+                    checkpoint_comparison.get(
+                        "send_context_guard_validation"
+                    )
+                    if isinstance(
+                        checkpoint_comparison.get(
+                            "send_context_guard_validation"
+                        ),
+                        dict,
+                    )
+                    else {}
+                )
+                if guard_validation.get("ok") is not True:
+                    replay = replay_same_frame_with_full_ocr(
+                        sidecar_payload,
+                        fallback_reason="send_context_guard_invalid",
+                    )
+                    if replay is not None and replay.get("ok") is True:
+                        replay_contract_error = sidecar_contract_error(replay)
+                        if replay_contract_error:
+                            settle_message_read_phase(
+                                succeeded=False,
+                                error_code=replay_contract_error,
+                            )
+                            return {
+                                "ok": False,
+                                "error_code": replay_contract_error,
+                                "pre_send_error_evidence": {
+                                    "same_frame_full_ocr_replay": replay,
+                                },
+                                "target_confirmation": locate_payload,
+                                "initial_messages": replay,
+                            }
+                        sidecar_payload, checkpoint_comparison = (
+                            self._compare_pre_send_fact_checkpoint_frame(
+                                target=target,
+                                sidecar_payload=replay,
+                                read_run_id=read_run_id,
+                            )
+                        )
+                        guard_validation = dict(
+                            checkpoint_comparison.get(
+                                "send_context_guard_validation"
+                            )
+                            or {}
+                        )
+                if guard_validation.get("ok") is not True:
+                    settle_message_read_phase(
+                        succeeded=False,
+                        error_code=PRE_SEND_LAYOUT_ERROR,
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": PRE_SEND_LAYOUT_ERROR,
+                        "pre_send_error_evidence": {
+                            "checkpoint_comparison": (
+                                checkpoint_comparison
+                            ),
+                            "send_context_guard_validation": (
+                                guard_validation
+                            ),
+                        },
+                        "target_confirmation": locate_payload,
+                        "initial_messages": sidecar_payload,
+                    }
+                if checkpoint_comparison.get("comparison_result") in {
+                    "checkpoint_not_continuous",
+                    "checkpoint_continuity_context_expansion_required",
+                }:
+                    replay = replay_same_frame_with_full_ocr(
+                        sidecar_payload,
+                        fallback_reason=(
+                            "checkpoint_not_continuous:"
+                            + str(checkpoint_comparison.get("reason") or "")
+                        ),
+                    )
+                    if replay is not None:
+                        if not replay.get("ok"):
+                            code = str(
+                                replay.get("error_code")
+                                or replay.get("state")
+                                or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                            )
+                            settle_message_read_phase(
+                                succeeded=False,
+                                error_code=code,
+                            )
+                            return {
+                                "ok": False,
+                                "error_code": code,
+                                "pre_send_error_evidence": {
+                                    "checkpoint_comparison": checkpoint_comparison,
+                                    "same_frame_full_ocr_replay": replay,
+                                },
+                                "target_confirmation": locate_payload,
+                                "initial_messages": replay,
+                            }
+                        replay_contract_error = sidecar_contract_error(replay)
+                        if replay_contract_error:
+                            settle_message_read_phase(
+                                succeeded=False,
+                                error_code=replay_contract_error,
+                            )
+                            return {
+                                "ok": False,
+                                "error_code": replay_contract_error,
+                                "pre_send_error_evidence": {
+                                    "checkpoint_comparison": checkpoint_comparison,
+                                    "same_frame_full_ocr_replay": replay,
+                                },
+                                "target_confirmation": locate_payload,
+                                "initial_messages": replay,
+                            }
+                        sidecar_payload, checkpoint_comparison = (
+                            self._compare_pre_send_fact_checkpoint_frame(
+                                target=target,
+                                sidecar_payload=replay,
+                                read_run_id=read_run_id,
+                            )
+                        )
+                        replay_guard_validation = dict(
+                            checkpoint_comparison.get(
+                                "send_context_guard_validation"
+                            )
+                            or {}
+                        )
+                        if replay_guard_validation.get("ok") is not True:
+                            settle_message_read_phase(
+                                succeeded=False,
+                                error_code=PRE_SEND_LAYOUT_ERROR,
+                            )
+                            return {
+                                "ok": False,
+                                "error_code": PRE_SEND_LAYOUT_ERROR,
+                                "pre_send_error_evidence": {
+                                    "checkpoint_comparison": checkpoint_comparison,
+                                    "same_frame_full_ocr_replay": replay,
+                                },
+                                "target_confirmation": locate_payload,
+                                "initial_messages": replay,
+                            }
+                if checkpoint_comparison.get("comparison_result") == (
+                    "checkpoint_continuity_context_expansion_required"
+                ):
+                    expansion = (
+                        self._expand_pre_send_continuity_context_once(
+                            target=target,
+                            target_label=target_label,
+                            locate_payload=locate_payload,
+                            expected_confirmed_self_text=(
+                                expected_confirmed_self_text
+                            ),
+                            cancel_check=action_cancel_requested,
+                        )
+                    )
+                    expanded_payload = (
+                        expansion.get("payload")
+                        if isinstance(expansion.get("payload"), dict)
+                        else {}
+                    )
+                    if expansion.get("ok") is not True:
+                        checkpoint_comparison = {
+                            **checkpoint_comparison,
+                            "comparison_result": (
+                                "checkpoint_not_continuous"
+                            ),
+                            "reason": str(
+                                expansion.get("reason")
+                                or "continuity_context_expansion_failed"
+                            ),
+                            "context_expansion_evidence": expansion,
+                        }
+                    else:
+                        expansion_contract_error = sidecar_contract_error(
+                            expanded_payload
+                        )
+                        if expansion_contract_error:
+                            checkpoint_comparison = {
+                                **checkpoint_comparison,
+                                "comparison_result": (
+                                    "checkpoint_not_continuous"
+                                ),
+                                "reason": expansion_contract_error,
+                                "context_expansion_evidence": expansion,
+                            }
+                        else:
+                            (
+                                sidecar_payload,
+                                checkpoint_comparison,
+                            ) = self._compare_pre_send_fact_checkpoint_frame(
+                                target=target,
+                                sidecar_payload=expanded_payload,
+                                read_run_id=read_run_id,
+                            )
+                            checkpoint_comparison[
+                                "context_expansion_evidence"
+                            ] = expansion.get("expanded")
+                            expanded_guard_validation = dict(
+                                checkpoint_comparison.get(
+                                    "send_context_guard_validation"
+                                )
+                                or {}
+                            )
+                            if (
+                                expanded_guard_validation.get("ok")
+                                is not True
+                            ):
+                                settle_message_read_phase(
+                                    succeeded=False,
+                                    error_code=PRE_SEND_LAYOUT_ERROR,
+                                )
+                                return {
+                                    "ok": False,
+                                    "error_code": PRE_SEND_LAYOUT_ERROR,
+                                    "pre_send_error_evidence": {
+                                        "checkpoint_comparison": (
+                                            checkpoint_comparison
+                                        ),
+                                        "send_context_guard_validation": (
+                                            expanded_guard_validation
+                                        ),
+                                        "context_expansion_evidence": (
+                                            expansion
+                                        ),
+                                    },
+                                    "target_confirmation": locate_payload,
+                                    "initial_messages": expanded_payload,
+                                }
+                checkpoint_context_for_revision = (
+                    target.raw.get("pre_send_fact_checkpoint_context")
+                    if isinstance(target.raw, dict)
+                    and isinstance(
+                        target.raw.get(
+                            "pre_send_fact_checkpoint_context"
+                        ),
+                        dict,
+                    )
+                    else {}
+                )
+                checkpoint_for_revision = (
+                    checkpoint_context_for_revision.get("checkpoint")
+                    if isinstance(
+                        checkpoint_context_for_revision.get("checkpoint"),
+                        dict,
+                    )
+                    else {}
+                )
+                legacy_checkpoint_reread_allowed = bool(
+                    int(
+                        checkpoint_for_revision.get(
+                            "checkpoint_revision"
+                        )
+                        or 0
+                    )
+                    < 5
+                )
+                if (
+                    legacy_checkpoint_reread_allowed
+                    and checkpoint_comparison.get("comparison_result")
+                    == "checkpoint_not_continuous"
+                ):
+                    initial_checkpoint_comparison = dict(
+                        checkpoint_comparison
+                    )
+                    # v0.9.37 permits exactly one passive reread.  This call
+                    # only captures/OCRs the current chat; it cannot execute a
+                    # media action or allocate a durable message identity.
+                    reread = self.bridge.get_messages(
+                        display_name=target_label,
+                        rpa_session_key="",
+                        remark_code=effective_target.remark_code or "",
+                        target_mode="current",
+                        expected_confirmed_self_text=(
+                            expected_confirmed_self_text
+                        ),
+                        chat_fact_roi_ocr=(
+                            CONFIG.c3_pre_send_roi_reuse_enabled
+                        ),
+                        max_duration_seconds=20,
+                        cancel_check=action_cancel_requested,
+                    )
+                    reread["target_confirmation"] = locate_payload
+                    reread["authoritative_frame_source"] = "initial_read"
+                    reread["ui_frame_invalidated"] = False
+                    reread["pre_send_checkpoint_reread_count"] = 1
+                    if not reread.get("ok"):
+                        code = str(
+                            reread.get("error_code")
+                            or reread.get("state")
+                            or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                        )
+                        settle_message_read_phase(
+                            succeeded=False,
+                            error_code=code,
+                        )
+                        return {
+                            "ok": False,
+                            "error_code": code,
+                            "pre_send_error_evidence": {
+                                "checkpoint_comparison": checkpoint_comparison,
+                                "reread": reread,
+                            },
+                            "target_confirmation": locate_payload,
+                            "initial_messages": sidecar_payload,
+                        }
+                    reread_contract_error = sidecar_contract_error(reread)
+                    if reread_contract_error:
+                        replay = replay_same_frame_with_full_ocr(
+                            reread,
+                            fallback_reason=(
+                                f"passive_reread_contract:"
+                                f"{reread_contract_error}"
+                            ),
+                        )
+                        if replay is not None:
+                            reread = replay
+                            reread["pre_send_checkpoint_reread_count"] = 1
+                            if not reread.get("ok"):
+                                code = str(
+                                    reread.get("error_code")
+                                    or reread.get("state")
+                                    or reread_contract_error
+                                )
+                                settle_message_read_phase(
+                                    succeeded=False,
+                                    error_code=code,
+                                )
+                                return {
+                                    "ok": False,
+                                    "error_code": code,
+                                    "pre_send_error_evidence": {
+                                        "checkpoint_comparison": checkpoint_comparison,
+                                        "same_frame_full_ocr_replay": reread,
+                                    },
+                                    "target_confirmation": locate_payload,
+                                    "initial_messages": reread,
+                                }
+                            reread_contract_error = sidecar_contract_error(
+                                reread
+                            )
+                    if reread_contract_error:
+                        settle_message_read_phase(
+                            succeeded=False,
+                            error_code=reread_contract_error,
+                        )
+                        return {
+                            "ok": False,
+                            "error_code": reread_contract_error,
+                            "pre_send_error_evidence": {
+                                "checkpoint_comparison": checkpoint_comparison,
+                                "reread_contract_error": reread_contract_error,
+                            },
+                            "target_confirmation": locate_payload,
+                            "initial_messages": sidecar_payload,
+                        }
+                    sidecar_payload, checkpoint_comparison = (
+                        self._compare_pre_send_fact_checkpoint_frame(
+                            target=target,
+                            sidecar_payload=reread,
+                            read_run_id=read_run_id,
+                        )
+                    )
+                    sidecar_payload[
+                        "pre_send_checkpoint_reread_count"
+                    ] = 1
+                    reread_guard_validation = (
+                        checkpoint_comparison.get(
+                            "send_context_guard_validation"
+                        )
+                        if isinstance(
+                            checkpoint_comparison.get(
+                                "send_context_guard_validation"
+                            ),
+                            dict,
+                        )
+                        else {}
+                    )
+                    if (
+                        reread_guard_validation.get("ok") is not True
+                        or checkpoint_comparison.get("comparison_result")
+                        == "checkpoint_not_continuous"
+                    ):
+                        fallback_reason = (
+                            "passive_reread_guard_invalid"
+                            if reread_guard_validation.get("ok") is not True
+                            else (
+                                "passive_reread_checkpoint_not_continuous:"
+                                + str(
+                                    checkpoint_comparison.get("reason") or ""
+                                )
+                            )
+                        )
+                        replay = replay_same_frame_with_full_ocr(
+                            sidecar_payload,
+                            fallback_reason=fallback_reason,
+                        )
+                        if replay is not None:
+                            replay["pre_send_checkpoint_reread_count"] = 1
+                            if not replay.get("ok"):
+                                code = str(
+                                    replay.get("error_code")
+                                    or replay.get("state")
+                                    or PRE_SEND_LAYOUT_ERROR
+                                )
+                                settle_message_read_phase(
+                                    succeeded=False,
+                                    error_code=code,
+                                )
+                                return {
+                                    "ok": False,
+                                    "error_code": code,
+                                    "pre_send_error_evidence": {
+                                        "checkpoint_comparison": checkpoint_comparison,
+                                        "same_frame_full_ocr_replay": replay,
+                                        "initial_checkpoint_comparison": initial_checkpoint_comparison,
+                                    },
+                                    "target_confirmation": locate_payload,
+                                    "initial_messages": replay,
+                                }
+                            replay_contract_error = sidecar_contract_error(
+                                replay
+                            )
+                            if replay_contract_error:
+                                settle_message_read_phase(
+                                    succeeded=False,
+                                    error_code=replay_contract_error,
+                                )
+                                return {
+                                    "ok": False,
+                                    "error_code": replay_contract_error,
+                                    "pre_send_error_evidence": {
+                                        "checkpoint_comparison": checkpoint_comparison,
+                                        "same_frame_full_ocr_replay": replay,
+                                    },
+                                    "target_confirmation": locate_payload,
+                                    "initial_messages": replay,
+                                }
+                            sidecar_payload, checkpoint_comparison = (
+                                self._compare_pre_send_fact_checkpoint_frame(
+                                    target=target,
+                                    sidecar_payload=replay,
+                                    read_run_id=read_run_id,
+                                )
+                            )
+                            sidecar_payload[
+                                "pre_send_checkpoint_reread_count"
+                            ] = 1
+                            reread_guard_validation = dict(
+                                checkpoint_comparison.get(
+                                    "send_context_guard_validation"
+                                )
+                                or {}
+                            )
+                    if reread_guard_validation.get("ok") is not True:
+                        settle_message_read_phase(
+                            succeeded=False,
+                            error_code=PRE_SEND_LAYOUT_ERROR,
+                        )
+                        return {
+                            "ok": False,
+                            "error_code": PRE_SEND_LAYOUT_ERROR,
+                            "pre_send_error_evidence": {
+                                "checkpoint_comparison": (
+                                    checkpoint_comparison
+                                ),
+                                "send_context_guard_validation": (
+                                    reread_guard_validation
+                                ),
+                                "initial_checkpoint_comparison": (
+                                    initial_checkpoint_comparison
+                                ),
+                            },
+                            "target_confirmation": locate_payload,
+                            "initial_messages": sidecar_payload,
+                        }
+                if checkpoint_comparison.get("comparison_result") == (
+                    "checkpoint_not_continuous"
+                ):
+                    checkpoint_reason = str(
+                        checkpoint_comparison.get("reason") or ""
+                    )
+                    checkpoint_message_type = str(
+                        checkpoint_comparison.get("source_message_type")
+                        or ""
+                    ).strip().lower()
+                    code = (
+                        "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED"
+                        if checkpoint_reason == "sender_role_unconfirmed"
+                        else "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS"
+                        if checkpoint_message_type == "image"
+                        and checkpoint_reason
+                        in {
+                            "checkpoint_image_identity_ambiguous",
+                            "continuity_expansion_strong_boundary_missing",
+                        }
+                        else "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                    )
+                    initial_identity_errors = [
+                        {
+                            "error_code": code,
+                            "reason": str(
+                                checkpoint_comparison.get("reason") or ""
+                            ),
+                            "pre_send_fact_checkpoint_comparison": (
+                                checkpoint_comparison
+                            ),
+                        }
+                    ]
+                elif checkpoint_comparison.get("comparison_result") == (
+                    "checkpoint_equal"
+                ):
+                    checkpoint_context = (
+                        target.raw.get(
+                            "pre_send_fact_checkpoint_context"
+                        )
+                        if isinstance(target.raw, dict)
+                        and isinstance(
+                            target.raw.get(
+                                "pre_send_fact_checkpoint_context"
+                            ),
+                            dict,
+                        )
+                        else {}
+                    )
+                    bound_checkpoint = (
+                        checkpoint_context.get("checkpoint")
+                        if isinstance(
+                            checkpoint_context.get("checkpoint"), dict
+                        )
+                        else {}
+                    )
+                    empty_welcome_baseline = bool(
+                        bound_checkpoint.get("baseline_kind")
+                        == "friend_welcome_empty"
+                        and bound_checkpoint.get("committed_tail") == []
+                    )
+                    settle_message_read_phase(succeeded=True)
+                    return {
+                        "ok": True,
+                        "result": {
+                            "ingested_count": 0,
+                            "ignored_count": 0,
+                            "results": [],
+                        },
+                        "payload": {
+                            "messages": [],
+                            "pre_send_fact_checkpoint_comparison": (
+                                checkpoint_comparison
+                            ),
+                        },
+                        "new_customer_message_count": 0,
+                        "new_self_message_count": 0,
+                        "brain_result": None,
+                        "fact_ingest_ok": True,
+                        "conversation_flow_ok": True,
+                        "conversation_terminal_state": (
+                            "unchanged_sendable"
+                        ),
+                        "pre_send_fact_checkpoint_result": (
+                            "checkpoint_equal"
+                        ),
+                        "pre_send_empty_welcome_baseline": (
+                            empty_welcome_baseline
+                        ),
+                        "send_context_guard": (
+                            sidecar_payload.get("send_context_guard")
+                            if isinstance(
+                                sidecar_payload.get("send_context_guard"),
+                                dict,
+                            )
+                            else {}
+                        ),
+                        "send_identity_frame": self._send_identity_frame(
+                            sidecar_payload,
+                            allow_empty=empty_welcome_baseline,
+                        ),
+                    }
+            else:
+                sidecar_payload, initial_identity_errors = (
+                    self._align_initial_identity_frame(
+                        target=target,
+                        sidecar_payload=sidecar_payload,
+                        read_run_id=read_run_id,
+                    )
+                )
             if initial_identity_errors:
-                code = str(
+                checkpoint_error_evidence = initial_identity_errors[0].get(
+                    "pre_send_fact_checkpoint_comparison"
+                )
+                checkpoint_error_evidence = (
+                    checkpoint_error_evidence
+                    if isinstance(checkpoint_error_evidence, dict)
+                    else {}
+                )
+                error_source_message_type = str(
+                    checkpoint_error_evidence.get("source_message_type")
+                    or "unknown"
+                ).strip().lower()
+                original_code = str(
                     initial_identity_errors[0].get("error_code")
                     or "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"
+                )
+                code = (
+                    "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED"
+                    if operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                    and original_code == "MESSAGE_IDENTITY_UNCONFIRMED"
+                    else original_code
+                    if operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                    and original_code in PRE_SEND_REIDENTIFICATION_ERRORS
+                    else "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                    if operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                    else original_code
                 )
                 self.c2_stats["last_error"] = code
                 settle_message_read_phase(succeeded=False, error_code=code)
@@ -13970,18 +22299,72 @@ class TaskRunner:
                     },
                     force_incident=True,
                 )
-                self._report_identity_failure_gate(
-                    binding=binding,
-                    target=target,
-                    read_run_id=read_run_id,
-                    error_code=code,
-                    identity_errors=initial_identity_errors,
-                )
+                if operation_phase != C2_PRE_SEND_REFRESH_PHASE:
+                    self._report_identity_failure_gate(
+                        binding=binding,
+                        target=target,
+                        read_run_id=read_run_id,
+                        error_code=code,
+                        identity_errors=initial_identity_errors,
+                    )
                 return {
                     "ok": False,
                     "error_code": code,
+                    "pre_send_error_evidence": {
+                        "source_message_type": error_source_message_type,
+                        "candidate_count": len(initial_identity_errors),
+                        "before_frame_id": str(
+                            (
+                                sidecar_payload.get(
+                                    "sequence_alignment_evidence"
+                                )
+                                or {}
+                            ).get("pre_frame_id")
+                            or ""
+                        ),
+                        "after_frame_id": str(
+                            (
+                                sidecar_payload.get(
+                                    "sequence_alignment_evidence"
+                                )
+                                or {}
+                            ).get("post_frame_id")
+                            or ""
+                        ),
+                        "identity_errors": initial_identity_errors,
+                    },
                     "initial_messages": sidecar_payload,
                 }
+            if operation_phase == C2_PRE_SEND_REFRESH_PHASE:
+                pre_send_validation = pre_send_new_suffix_validation(
+                    list(sidecar_payload.get("observations") or []),
+                    (
+                        sidecar_payload.get("sequence_alignment_evidence")
+                        if isinstance(
+                            sidecar_payload.get(
+                                "sequence_alignment_evidence"
+                            ),
+                            dict,
+                        )
+                        else {}
+                    ),
+                )
+                if pre_send_validation.get("ok") is not True:
+                    code = str(
+                        pre_send_validation.get("error_code")
+                        or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                    )
+                    settle_message_read_phase(
+                        succeeded=False,
+                        error_code=code,
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": code,
+                        "pre_send_error_evidence": pre_send_validation,
+                        "target_confirmation": locate_payload,
+                        "initial_messages": sidecar_payload,
+                    }
             settle_message_read_phase(succeeded=True)
             voice_binding_guard_key = (
                 f"{target_cache_key}:{str(target.authorization_revision).strip()}"
@@ -14030,14 +22413,45 @@ class TaskRunner:
                     read_run_id=read_run_id,
                     excluded_voice_anchor_keys=excluded_voice_anchor_keys,
                     flow_outcomes=flow_outcomes,
+                    operation_phase=operation_phase,
+                )
+                voice_phase_error_code = str(
+                    voice_result.get("failure_code")
+                    or voice_result.get("error_code")
+                    or ""
+                ).strip()
+                voice_phase_succeeded = bool(
+                    voice_result.get("ok")
+                    and not voice_phase_error_code
+                    and not isinstance(
+                        voice_result.get("terminal_gate"),
+                        dict,
+                    )
                 )
                 record_phase(
                     "voice_transcribe",
                     phase_started_at,
-                    completed=bool(voice_result.get("ok")),
-                    failure_code=voice_result.get("failure_code"),
+                    completed=voice_phase_succeeded,
+                    failed=not voice_phase_succeeded,
+                    error_code=(
+                        None
+                        if voice_phase_succeeded
+                        else voice_phase_error_code
+                        or "C2_VOICE_TRANSCRIPTION_FAILED"
+                    ),
                     item_count=len(voice_result.get("item_outcomes") or []),
                 )
+                terminal_gate = voice_result.get("terminal_gate")
+                if isinstance(terminal_gate, dict):
+                    sidecar_payload = dict(
+                        voice_result.get("payload") or sidecar_payload
+                    )
+                    return settle_identity_terminal_gate(
+                        terminal_gate,
+                        final_payload=sidecar_payload,
+                        target_confirmation=locate_payload,
+                        initial_observations=initial_read_observations,
+                    )
                 if not voice_result.get("ok"):
                     code = str(voice_result.get("error_code") or "C2_VOICE_ORCHESTRATION_FAILED")
                     self.c2_stats["last_error"] = code
@@ -14051,14 +22465,6 @@ class TaskRunner:
                 voice_action_failure_code = str(
                     voice_result.get("failure_code") or ""
                 )
-                terminal_gate = voice_result.get("terminal_gate")
-                if isinstance(terminal_gate, dict):
-                    return settle_identity_terminal_gate(
-                        terminal_gate,
-                        final_payload=sidecar_payload,
-                        target_confirmation=locate_payload,
-                        initial_observations=initial_read_observations,
-                    )
             partial_failed_voice_source_keys = sorted({
                 *restored_failed_voice_source_keys,
                 *{
@@ -14117,6 +22523,28 @@ class TaskRunner:
                     cancel_check=action_cancel_requested,
                 )
             )
+            if operation_phase == C2_PRE_SEND_REFRESH_PHASE:
+                incremental_validation = (
+                    pre_send_incremental_validation(
+                        sidecar_payload,
+                        incremental_plan,
+                    )
+                )
+                if incremental_validation.get("ok") is not True:
+                    code = str(
+                        incremental_validation.get("error_code")
+                        or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": code,
+                        "pre_send_error_evidence": (
+                            incremental_validation
+                        ),
+                        "target_confirmation": locate_payload,
+                        "initial_observations": initial_read_observations,
+                        "final_messages": sidecar_payload,
+                    }
             gate_projection = project_final_slot_flow_gates(
                 incremental_plan,
                 failed_voice_source_roles=partial_failed_voice_roles,
@@ -14163,9 +22591,26 @@ class TaskRunner:
                         allowed_new_image_observation_ids
                     ),
                     flow_outcomes=flow_outcomes,
+                    operation_phase=operation_phase,
                 )
                 image_terminal_gate = image_stats.get("terminal_gate")
                 if isinstance(image_terminal_gate, dict):
+                    image_gate_error = str(
+                        image_terminal_gate.get("error_code")
+                        or "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                    )
+                    if image_gate_error in {
+                        *PRE_SEND_REIDENTIFICATION_ERRORS,
+                        PRE_SEND_LAYOUT_ERROR,
+                    }:
+                        return {
+                            "ok": False,
+                            "error_code": image_gate_error,
+                            "terminal_gate": dict(image_terminal_gate),
+                            "target_confirmation": locate_payload,
+                            "initial_observations": initial_read_observations,
+                            "final_messages": sidecar_payload,
+                        }
                     return settle_identity_terminal_gate(
                         image_terminal_gate,
                         final_payload=sidecar_payload,
@@ -14174,7 +22619,19 @@ class TaskRunner:
                     )
                 if image_stats.get("ui_frame_invalidated"):
                     sidecar_payload["ui_frame_invalidated"] = True
-                record_phase("image_understanding", phase_started_at, **image_stats)
+                image_phase_failed = int(
+                    image_stats.get("failed") or 0
+                ) > 0
+                record_phase(
+                    "image_understanding",
+                    phase_started_at,
+                    **image_stats,
+                    error_code=(
+                        "C2_IMAGE_SLOT_FAILED"
+                        if image_phase_failed
+                        else None
+                    ),
+                )
                 append_log(
                     "INFO" if not image_stats.get("failed") else "WARN",
                     "c2_image_slots_finished",
@@ -14208,6 +22665,10 @@ class TaskRunner:
                         action_cancel_requested=action_cancel_requested,
                         enforce_read_targets=enforce_read_targets,
                         flow_outcomes=flow_outcomes,
+                        operation_phase=operation_phase,
+                        reidentification_already_used=bool(
+                            image_stats.get("reidentification_required")
+                        ),
                     )
                     if image_actions_completed
                     else {
@@ -14222,6 +22683,29 @@ class TaskRunner:
                     "terminal_gate"
                 )
                 if isinstance(convergence_terminal_gate, dict):
+                    convergence_gate_error = str(
+                        convergence_terminal_gate.get("error_code")
+                        or "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                    )
+                    if convergence_gate_error in {
+                        *PRE_SEND_REIDENTIFICATION_ERRORS,
+                        PRE_SEND_LAYOUT_ERROR,
+                    }:
+                        return {
+                            "ok": False,
+                            "error_code": convergence_gate_error,
+                            "terminal_gate": dict(
+                                convergence_terminal_gate
+                            ),
+                            "target_confirmation": locate_payload,
+                            "initial_observations": (
+                                initial_read_observations
+                            ),
+                            "final_messages": dict(
+                                convergence.get("payload")
+                                or sidecar_payload
+                            ),
+                        }
                     return settle_identity_terminal_gate(
                         convergence_terminal_gate,
                         final_payload=dict(
@@ -14315,11 +22799,38 @@ class TaskRunner:
                 sidecar_payload["failed_voice_source_keys"] = (
                     partial_failed_voice_source_keys
                 )
+            if operation_phase == C2_PRE_SEND_REFRESH_PHASE:
+                final_incremental_validation = (
+                    pre_send_incremental_validation(
+                        sidecar_payload,
+                        incremental_plan,
+                    )
+                )
+                if final_incremental_validation.get("ok") is not True:
+                    code = str(
+                        final_incremental_validation.get("error_code")
+                        or "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED"
+                    )
+                    return {
+                        "ok": False,
+                        "error_code": code,
+                        "pre_send_error_evidence": (
+                            final_incremental_validation
+                        ),
+                        "target_confirmation": locate_payload,
+                        "initial_observations": initial_read_observations,
+                        "final_messages": sidecar_payload,
+                    }
             phase_started_at = time.perf_counter()
             try:
+                ingest_sidecar_payload = (
+                    _pre_send_suffix_only_payload(sidecar_payload)
+                    if operation_phase == C2_PRE_SEND_REFRESH_PHASE
+                    else sidecar_payload
+                )
                 payload = build_message_ingest_payload(
                     target,
-                    sidecar_payload,
+                    ingest_sidecar_payload,
                     read_run_id=read_run_id,
                 )
             except ValueError as exc:
@@ -14433,7 +22944,7 @@ class TaskRunner:
                 }
             self._stage_payload_ledger(payload)
             phase_started_at = time.perf_counter()
-            outbox_id = f"c2-outbox:{payload.get('read_run_id')}"
+            outbox_id = c2_outbox_id(payload)
             for image_message in _c2_image_messages(payload):
                 append_log(
                     "INFO",

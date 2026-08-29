@@ -23,9 +23,19 @@ from .c2_contract import (
     contract_sha256,
     contract_values,
     observation_role_is_trusted,
+    validate_sequence_alignment_evidence,
     validate_slot_ledger_states,
 )
 from .storage import save_c2_state
+from .pre_send_checkpoint import (
+    canonical_sha256 as pre_send_canonical_sha256,
+    reply_fact_evidence_for_observation,
+)
+from .message_viewport_projection import (
+    boundary_tokens_for_observations,
+    normalized_business_message_sequence,
+    ordered_message_viewport_observations,
+)
 
 
 IMAGE_PERSISTENCE_POLICY = dict(c2_contract_v3().get("image_persistence_policy") or {})
@@ -39,6 +49,96 @@ IMAGE_RUNTIME_FIELD_PREFIXES = (
 )
 
 FORMAL_C2_REMARK_CODE_RE = re.compile(r"CJ[A-Z0-9]{6}")
+
+
+def _is_sha256(value: object) -> bool:
+    text = str(value or "").strip().lower()
+    return len(text) == 64 and all(
+        character in "0123456789abcdef" for character in text
+    )
+
+
+def _media_message_commit_evidence(
+    committed: CommittedMessage,
+    observation: dict[str, Any],
+    *,
+    item_state: str,
+) -> dict[str, Any]:
+    """Project the already-validated action receipt without leaking identity."""
+
+    if committed.commit_basis not in {
+        MessageCommitBasis.CONFIRMED_VOICE_ACTION,
+        MessageCommitBasis.CONFIRMED_IMAGE_ACTION,
+    }:
+        return {}
+    proof = dict(committed.proof or {})
+    action_receipt = {
+        "canonical_action_id": str(
+            proof.get("canonical_action_id") or ""
+        ).strip(),
+        "reserved_worker_stable_id": str(
+            proof.get("reserved_worker_stable_id") or ""
+        ).strip(),
+        "pre_observation_id": str(
+            proof.get("pre_observation_id") or ""
+        ).strip(),
+        "post_observation_id": str(
+            proof.get("post_observation_id") or ""
+        ).strip(),
+        "binding_confirmed": proof.get("binding_confirmed") is True,
+        "selected_action_token_sha256": (
+            hashlib.sha256(
+                str(proof.get("selected_action_token") or "").encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+            if str(proof.get("selected_action_token") or "").strip()
+            else ""
+        ),
+    }
+    if committed.message_type == "image":
+        action_receipt["image_sha256"] = str(
+            proof.get("image_sha256") or ""
+        ).strip().lower()
+    required_values = [
+        action_receipt["canonical_action_id"],
+        action_receipt["reserved_worker_stable_id"],
+        action_receipt["pre_observation_id"],
+        action_receipt["post_observation_id"],
+    ]
+    if (
+        not all(required_values)
+        or action_receipt["binding_confirmed"] is not True
+        or action_receipt["reserved_worker_stable_id"]
+        != committed.worker_stable_id
+        or action_receipt["post_observation_id"]
+        != committed.observation_id
+        or (
+            committed.message_type == "voice"
+            and not action_receipt["selected_action_token_sha256"]
+        )
+        or (
+            committed.message_type == "image"
+            and not _is_sha256(action_receipt.get("image_sha256"))
+        )
+    ):
+        raise ValueError("MESSAGE_ACTION_RECEIPT_INCOMPLETE")
+    reply_fact_evidence = reply_fact_evidence_for_observation(
+        observation,
+        item_state=item_state,
+    )
+    return {
+        "schema_version": 1,
+        "commit_basis": committed.commit_basis.value,
+        "action_receipt": action_receipt,
+        "action_receipt_digest": pre_send_canonical_sha256(
+            action_receipt
+        ),
+        "reply_fact_evidence": reply_fact_evidence,
+        "reply_fact_digest": pre_send_canonical_sha256(
+            reply_fact_evidence
+        ),
+    }
 
 
 def project_final_slot_flow_gates(
@@ -577,23 +677,16 @@ def validate_committed_image_identity(
         return normalized
 
     observation_id = str(observation.get("observation_id") or "").strip()
-    image_anchor = (
-        observation.get("image_physical_anchor")
-        if isinstance(observation.get("image_physical_anchor"), dict)
-        else {}
-    )
-    fingerprint = str(
-        image_anchor.get("bubble_visual_fingerprint") or ""
-    ).strip()
-    summary = observation.get("_worker_image_action_summary")
+    raw_summary = observation.get("_worker_image_action_summary")
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
     mapping = (
         summary.get("confirmed_action_mapping")
-        if isinstance(summary, dict)
-        and isinstance(summary.get("confirmed_action_mapping"), dict)
+        if isinstance(summary.get("confirmed_action_mapping"), dict)
         else {}
     )
     action_id = str(mapping.get("canonical_action_id") or "").strip()
-    if not all((observation_id, fingerprint, action_id)):
+    image_sha256 = str(summary.get("image_sha256") or "").strip().lower()
+    if not all((observation_id, action_id)) or not _is_sha256(image_sha256):
         raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
     if (
         str(mapping.get("reserved_worker_stable_id") or "").strip()
@@ -602,8 +695,17 @@ def validate_committed_image_identity(
         or str(mapping.get("post_observation_id") or "").strip()
         != observation_id
         or mapping.get("binding_confirmed") is not True
-        or str(summary.get("image_visual_fingerprint") or "").strip()
-        != fingerprint
+        or mapping.get("physical_identity_inherited_from_prepare") is not False
+        or str(mapping.get("trigger_observation_id") or "").strip()
+        != observation_id
+        or not isinstance(mapping.get("result_screen_order"), int)
+        or int(mapping.get("result_screen_order")) < 0
+        or int(
+            summary.get("result_screen_order", -1)
+            if isinstance(summary, dict)
+            else -1
+        )
+        != int(mapping.get("result_screen_order"))
     ):
         raise ValueError("C2_IMAGE_IDENTITY_CONTRACT_INVALID")
     normalized["formalization_proof"] = {
@@ -613,8 +715,11 @@ def validate_committed_image_identity(
             mapping.get("pre_observation_id") or ""
         ).strip(),
         "post_observation_id": observation_id,
+        "trigger_observation_id": observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "result_screen_order": int(mapping["result_screen_order"]),
         "binding_confirmed": True,
-        "image_visual_fingerprint": fingerprint,
+        "image_sha256": image_sha256,
     }
     return normalized
 
@@ -638,9 +743,10 @@ def confirmed_image_identity_receipt(
 ) -> dict[str, Any] | None:
     """Validate the sole provisional-to-committed image transition.
 
-    A Vision success is only business content.  It cannot commit the message
-    identity unless the exact selected action, reservation, observation and
-    stable image fingerprint are all confirmed by the same action receipt.
+    A Vision success is only business content. It can commit the reserved
+    identity only when the current-frame target, real copied bytes and exact
+    Journal action are confirmed by one receipt. The prepare-frame bubble
+    crop and observation id remain audit evidence, never identity proof.
     """
 
     if str(
@@ -652,16 +758,14 @@ def confirmed_image_identity_receipt(
         return None
     stable_id = str(observation.get("_worker_stable_id") or "").strip()
     observation_id = str(observation.get("observation_id") or "").strip()
-    image_anchor = (
-        observation.get("image_physical_anchor")
-        if isinstance(observation.get("image_physical_anchor"), dict)
-        else {}
-    )
-    fingerprint = str(
-        image_anchor.get("bubble_visual_fingerprint") or ""
-    ).strip()
     action_id = str(receipt.get("canonical_action_id") or "").strip()
-    if not all((stable_id, observation_id, fingerprint, action_id)):
+    trigger_observation_id = str(
+        receipt.get("trigger_observation_id")
+        or receipt.get("post_observation_id")
+        or ""
+    ).strip()
+    image_sha256 = str(receipt.get("image_sha256") or "").strip().lower()
+    if not all((stable_id, observation_id, action_id, trigger_observation_id)):
         return None
     if (
         str(receipt.get("reserved_worker_stable_id") or "").strip()
@@ -669,20 +773,37 @@ def confirmed_image_identity_receipt(
         or not str(receipt.get("pre_observation_id") or "").strip()
         or str(receipt.get("post_observation_id") or "").strip()
         != observation_id
+        or trigger_observation_id != observation_id
         or receipt.get("binding_confirmed") is not True
-        or str(receipt.get("image_visual_fingerprint") or "").strip()
-        != fingerprint
+        or receipt.get("physical_identity_inherited_from_prepare") is not False
+        or not isinstance(receipt.get("result_screen_order"), int)
+        or int(receipt.get("result_screen_order")) < 0
+        or not _is_sha256(image_sha256)
     ):
         return None
     return {
         "canonical_action_id": action_id,
         "reserved_worker_stable_id": stable_id,
+        **(
+            {
+                "selected_action_token": str(
+                    receipt.get("selected_action_token") or ""
+                ).strip()
+            }
+            if str(
+                receipt.get("selected_action_token") or ""
+            ).strip()
+            else {}
+        ),
         "pre_observation_id": str(
             receipt.get("pre_observation_id") or ""
         ).strip(),
-        "post_observation_id": observation_id,
+        "post_observation_id": trigger_observation_id,
+        "trigger_observation_id": trigger_observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "result_screen_order": int(receipt["result_screen_order"]),
         "binding_confirmed": True,
-        "image_visual_fingerprint": fingerprint,
+        "image_sha256": image_sha256,
     }
 
 
@@ -729,21 +850,37 @@ def apply_image_terminal_result(observation: dict[str, Any], result: dict[str, A
                 "reason_detail": "confirmed_image_identity_receipt_missing_or_invalid",
             }
         else:
+            # The committed observation is the target actually selected in
+            # the execute frame, not the prepare-frame audit row.
+            enriched["observation_id"] = str(
+                receipt["post_observation_id"]
+            )
             enriched["_worker_identity_scope"] = "committed"
+            confirmed_mapping = {
+                key: receipt[key]
+                for key in (
+                    "canonical_action_id",
+                    "reserved_worker_stable_id",
+                    "pre_observation_id",
+                    "post_observation_id",
+                    "trigger_observation_id",
+                    "physical_identity_inherited_from_prepare",
+                    "result_screen_order",
+                    "binding_confirmed",
+                )
+            }
+            if str(
+                receipt.get("selected_action_token") or ""
+            ).strip():
+                confirmed_mapping["selected_action_token"] = str(
+                    receipt["selected_action_token"]
+                )
             enriched["_worker_image_action_summary"] = {
-                "confirmed_action_mapping": {
-                    key: receipt[key]
-                    for key in (
-                        "canonical_action_id",
-                        "reserved_worker_stable_id",
-                        "pre_observation_id",
-                        "post_observation_id",
-                        "binding_confirmed",
-                    )
-                },
-                "image_visual_fingerprint": receipt[
-                    "image_visual_fingerprint"
-                ],
+                "confirmed_action_mapping": confirmed_mapping,
+                "image_sha256": receipt["image_sha256"],
+                "result_screen_order": int(
+                    receipt["result_screen_order"]
+                ),
             }
             enriched["_worker_committed_message"] = (
                 committed_identity_record(
@@ -949,6 +1086,9 @@ def voice_transcription_meta(
         "selected_target_fingerprint": voice_transcription_summary.get(
             "selected_target_fingerprint"
         ),
+        "message_viewport_change_digest": voice_transcription_summary.get(
+            "message_viewport_change_digest"
+        ),
         "reserved_worker_stable_id": voice_transcription_summary.get(
             "reserved_worker_stable_id"
         ),
@@ -985,6 +1125,17 @@ def voice_transcription_meta(
         "confirmed_action_mapping": dict(
             voice_transcription_summary.get("confirmed_action_mapping") or {}
         ),
+        # Transport the exact Sidecar receipt that proved the physical action
+        # result.  The Worker must not rebuild this from text, coordinates or
+        # tracking evidence because doing so would create a second identity
+        # decision outside the Sidecar -> Worker hand-off.
+        "action_result_receipt": dict(
+            voice_transcription_summary.get("action_result_receipt") or {}
+        )
+        if isinstance(
+            voice_transcription_summary.get("action_result_receipt"), dict
+        )
+        else None,
     }
     if isinstance(message, dict):
         meta["message"] = {
@@ -1027,6 +1178,27 @@ def _build_message_ingest_payload_v3(
     observations = sidecar_payload.get("observations")
     if not isinstance(observations, list):
         raise ValueError("C2 V3 payload is missing observations")
+    authoritative_evidence_observations = sidecar_payload.get(
+        "authoritative_evidence_observations"
+    )
+    if authoritative_evidence_observations is not None and not isinstance(
+        authoritative_evidence_observations, list
+    ):
+        raise ValueError("C2_AUTHORITATIVE_OBSERVATIONS_INVALID")
+    original_ordered_observations = ordered_message_viewport_observations(
+        [item for item in observations if isinstance(item, dict)]
+    )
+    committed_boundary_tokens_by_index = boundary_tokens_for_observations(
+        original_ordered_observations,
+        committed_only=True,
+    )
+    committed_boundary_tokens_by_observation_id = {
+        str(observation.get("observation_id") or "").strip(): sorted(
+            committed_boundary_tokens_by_index.get(index, set())
+        )
+        for index, observation in enumerate(original_ordered_observations)
+        if str(observation.get("observation_id") or "").strip()
+    }
     worker_stable_ids: dict[str, str] = {}
     worker_committed_messages: dict[str, dict[str, Any]] = {}
     worker_ai_reply_receipts: dict[str, dict[str, Any]] = {}
@@ -1197,6 +1369,80 @@ def _build_message_ingest_payload_v3(
                 )
         sanitized_observations.append(observation)
     observations = sanitized_observations
+    sanitized_by_observation_id = {
+        str(item.get("observation_id") or "").strip(): dict(item)
+        for item in observations
+        if isinstance(item, dict)
+        and str(item.get("observation_id") or "").strip()
+    }
+    evidence_observations: list[Any] = []
+    for raw_item in (
+        authoritative_evidence_observations
+        if isinstance(authoritative_evidence_observations, list)
+        else observations
+    ):
+        if not isinstance(raw_item, dict):
+            evidence_observations.append(raw_item)
+            continue
+        observation_id = str(
+            raw_item.get("observation_id") or ""
+        ).strip()
+        if observation_id in sanitized_by_observation_id:
+            evidence_observations.append(
+                dict(sanitized_by_observation_id[observation_id])
+            )
+            continue
+        evidence_observation = _drop_image_runtime_fields(dict(raw_item))
+        for worker_key in (
+            "_worker_stable_id",
+            "_worker_identity_scope",
+            "_worker_image_action_summary",
+            "_worker_committed_message",
+            "_worker_ai_reply_receipt",
+            "_worker_voice_action_summary",
+        ):
+            evidence_observation.pop(worker_key, None)
+        if "_worker_legacy_dedupe_key" in evidence_observation:
+            raise ValueError("C2_LEGACY_IDENTITY_FIELD_FORBIDDEN")
+        if str(
+            evidence_observation.get("row_kind") or ""
+        ).strip().lower() == "image_bubble":
+            if isinstance(
+                evidence_observation.get("customer_image_understanding"),
+                dict,
+            ):
+                evidence_observation["customer_image_understanding"] = (
+                    _project_customer_image_understanding(
+                        evidence_observation.get(
+                            "customer_image_understanding"
+                        )
+                    )
+                )
+            if isinstance(
+                evidence_observation.get("visual_bridge_input"), dict
+            ):
+                evidence_observation["visual_bridge_input"] = (
+                    _project_visual_bridge_input(
+                        evidence_observation.get("visual_bridge_input")
+                    )
+                )
+        evidence_observations.append(evidence_observation)
+
+    ordered_business_observations = ordered_message_viewport_observations(
+        [item for item in evidence_observations if isinstance(item, dict)]
+    )
+    full_business_projection = normalized_business_message_sequence(
+        ordered_business_observations,
+        message_viewport_bounds=None,
+    )
+    business_projection_by_observation_id = {
+        str(observation.get("observation_id") or "").strip(): dict(fact)
+        for observation, fact in zip(
+            ordered_business_observations,
+            full_business_projection,
+        )
+        if str(observation.get("observation_id") or "").strip()
+    }
     allowed_roles = contract_values("sender_roles")
     allowed_types = contract_values("message_types")
     row_rules = contract_row_rules()
@@ -1300,7 +1546,98 @@ def _build_message_ingest_payload_v3(
             # Position is attached only after identity generation. Screen
             # coordinates must never change dedupe or source identity.
             "message_position": message_position,
+            # Produced by the one shared five-field projection.  Backend may
+            # freeze this value into a checkpoint, but must not recalculate a
+            # visual/identity rule of its own.
+            "business_projection": dict(
+                business_projection_by_observation_id.get(
+                    str(source_observation.get("observation_id") or "")
+                    .strip(),
+                    {},
+                )
+            ),
+            "strong_boundary_tokens": list(
+                committed_boundary_tokens_by_observation_id.get(
+                    str(source_observation.get("observation_id") or "")
+                    .strip(),
+                    [],
+                )
+            ),
+            # Persist the exact Worker-created committed identity object.
+            # Backend may return it in a later identity checkpoint, but must
+            # neither recreate nor reinterpret this proof.
+            "message_identity_commit_record": (
+                dict(source.get("_worker_committed_message") or {})
+                if isinstance(
+                    source.get("_worker_committed_message"), dict
+                )
+                else {}
+            ),
+            "message_identity_runtime_evidence": {
+                key: dict(source.get(key) or {})
+                for key in (
+                    "_worker_voice_action_summary",
+                    "_worker_image_action_summary",
+                    "_worker_ai_reply_receipt",
+                )
+                if isinstance(source.get(key), dict)
+                and source.get(key)
+            },
+            "strong_boundary_anchor": (
+                {
+                    "native_source_message_id": str(
+                        source_observation.get(
+                            "native_source_message_id"
+                        )
+                        or (
+                            source_observation.get("source_message")
+                            if isinstance(
+                                source_observation.get("source_message"),
+                                dict,
+                            )
+                            else {}
+                        ).get("native_source_message_id")
+                        or ""
+                    ).strip(),
+                    "normalized_content": str(
+                        source_observation.get("content_clean")
+                        or source_observation.get("content")
+                        or ""
+                    ).strip(),
+                    "sender_role": role,
+                    "message_type": msg_type,
+                }
+                if committed_boundary_tokens_by_observation_id.get(
+                    str(source_observation.get("observation_id") or "")
+                    .strip()
+                )
+                else {}
+            ),
         }
+        if msg_type in {"voice", "image"}:
+            commit_evidence = _media_message_commit_evidence(
+                committed,
+                identity_observation,
+                item_state=item_state,
+            )
+            if commit_evidence:
+                raw_payload["message_commit_evidence"] = commit_evidence
+                if msg_type == "image":
+                    # Persist the exact bytes digest produced by the current
+                    # image action.  Runtime bubble fingerprints are removed
+                    # above on purpose; the backend must validate the formal
+                    # clipboard receipt, not reconstruct image identity from
+                    # pixels or coordinates.
+                    raw_payload["image_sha256"] = str(
+                        (
+                            commit_evidence.get("action_receipt")
+                            if isinstance(
+                                commit_evidence.get("action_receipt"), dict
+                            )
+                            else {}
+                        ).get("image_sha256")
+                        or ""
+                    ).strip().lower()
         if voice_meta:
             raw_payload["voice_transcription"] = content
             raw_payload["voice_transcription_meta"] = voice_meta
@@ -1633,23 +1970,13 @@ def _build_message_ingest_payload_v3(
         list(sidecar_payload.get("slot_ledger_states") or []),
         read_run_id=clean_read_run_id,
     )
-    sequence_alignment_evidence = sidecar_payload.get(
-        "sequence_alignment_evidence"
+    sequence_alignment_evidence = validate_sequence_alignment_evidence(
+        sidecar_payload.get("sequence_alignment_evidence"),
+        post_observation_ids=[
+            str(item.get("observation_id") or "").strip()
+            for item in ordered_business_observations
+        ],
     )
-    if not isinstance(sequence_alignment_evidence, dict):
-        raise ValueError("C2_SEQUENCE_ALIGNMENT_EVIDENCE_MISSING")
-    required_alignment_fields = {
-        "pre_sequence_source",
-        "pre_frame_id",
-        "post_frame_id",
-        "alignment_status",
-        "candidate_alignment_count",
-        "matched_pairs",
-        "old_tail_fully_consumed",
-        "new_suffix_observation_ids",
-    }
-    if not required_alignment_fields.issubset(sequence_alignment_evidence):
-        raise ValueError("C2_SEQUENCE_ALIGNMENT_EVIDENCE_INVALID")
     return {
         "contract_version": 3,
         "contract_revision": contract_revision(),
@@ -1671,7 +1998,13 @@ def _build_message_ingest_payload_v3(
             "ui_frame_invalidated": bool(
                 sidecar_payload.get("ui_frame_invalidated")
             ),
-            "observations": [dict(item) if isinstance(item, dict) else item for item in observations],
+            "observations": [
+                dict(item) if isinstance(item, dict) else item
+                for item in evidence_observations
+            ],
+            "business_projection": [
+                dict(item) for item in full_business_projection
+            ],
             "sidecar_run_id": message_sidecar_id,
             "artifact_dir": sidecar_payload.get("artifact_dir"),
             "review_path": sidecar_payload.get("review_path"),

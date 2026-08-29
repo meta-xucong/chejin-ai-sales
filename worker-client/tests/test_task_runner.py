@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import ast
+import base64
 import copy
+import gzip
 import inspect
+import importlib.util
 import json
 import hashlib
 import os
+import shutil
+import sys
 import tempfile
 import textwrap
 import threading
@@ -32,13 +37,30 @@ from chejin_worker_client.action_journal import (
     remove_action_journal,
     update_action_journal_item,
 )
-from chejin_worker_client.c2_contract import contract_revision, contract_sha256
+from chejin_worker_client.c2_contract import (
+    contract_revision,
+    contract_sha256,
+    sidecar_contract_error,
+    validate_sequence_alignment_evidence,
+)
 from chejin_worker_client.config import CONFIG
 from chejin_worker_client.models import Binding, RpaResult, RpaStep, Task, WechatReadTarget, WorkerProfile
 from chejin_worker_client.incident_evidence import wait_for_incident
 from chejin_worker_client.message_identity_commit import (
     MessageCommitBasis,
     committed_identity_record,
+    require_committed_message,
+)
+from chejin_worker_client.message_viewport_projection import (
+    boundary_tokens_for_observations,
+    compare_business_viewport_continuity,
+    normalized_business_message_sequence,
+    stable_business_content_signature,
+)
+from chejin_worker_client.pre_send_checkpoint import (
+    canonical_sha256 as pre_send_checkpoint_sha256,
+    reply_fact_evidence_for_observation,
+    stable_fact_signature,
 )
 from chejin_worker_client.rpa_bridge import RpaBridge
 from chejin_worker_client.sequence_alignment import (
@@ -48,6 +70,7 @@ from chejin_worker_client.sequence_alignment import (
 from chejin_worker_client.storage import (
     begin_runtime_flow,
     checkpoint_c2_action_outcomes,
+    c2_outbox_id,
     db_connection,
     enqueue_c2_outbox,
     finish_runtime_flow,
@@ -55,7 +78,9 @@ from chejin_worker_client.storage import (
     list_c2_action_journal,
     list_c2_ledger_entries,
     list_c2_outbox_waiting,
+    load_binding,
     load_c2_state,
+    load_legacy_media_recovery,
     load_runtime_control,
     load_c2_ledger_entry,
     load_c2_outbox_entry,
@@ -72,10 +97,12 @@ from chejin_worker_client.task_runner import (
     C2_RECENT_VISIBLE_CACHE_TTL_SECONDS,
     TaskLeaseGuard,
     TaskRunner,
+    _apply_worker_identity_from_continuity,
     _executable_untranscribed_voice_observations,
-    align_post_action_observations,
-    collapse_same_frame_voice_aliases,
     _freeze_phase_metadata,
+    _validate_pre_send_context_guard,
+    pre_send_new_suffix_validation,
+    voice_action_journal_anchor_keys,
 )
 from chejin_worker_client.transaction_outcomes import (
     FlowOutcomeAccumulator,
@@ -89,6 +116,201 @@ from chejin_worker_client.wechat_c2 import (
     project_final_slot_flow_gates,
     voice_observation_source_key,
 )
+
+
+LEGACY_FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures"
+OMNIAUTO_ROOT = Path(__file__).resolve().parents[1] / "omniauto-rpa"
+PRODUCTION_SIDECAR_PATH = (
+    OMNIAUTO_ROOT
+    / "apps"
+    / "wechat_ai_customer_service"
+    / "adapters"
+    / "wechat_win32_ocr_sidecar.py"
+)
+_PRODUCTION_SIDECAR = None
+
+
+def production_sidecar_module():
+    global _PRODUCTION_SIDECAR
+    if _PRODUCTION_SIDECAR is None:
+        if str(OMNIAUTO_ROOT) not in sys.path:
+            sys.path.insert(0, str(OMNIAUTO_ROOT))
+        module_name = "task_runner_production_wechat_win32_sidecar"
+        spec = importlib.util.spec_from_file_location(
+            module_name,
+            PRODUCTION_SIDECAR_PATH,
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        _PRODUCTION_SIDECAR = module
+    return _PRODUCTION_SIDECAR
+
+
+def production_send_context_guard(
+    observations: list[dict],
+    *,
+    layout_ok: bool,
+) -> dict:
+    """Call the real Sidecar builder; do not fabricate its final result."""
+
+    sidecar = production_sidecar_module()
+    layout_evidence = (
+        {
+            "ok": True,
+            "layout_snapshot_id": "production-layout-fixture",
+            "chat_header_bounds": [0, 0, 1000, 100],
+            "message_viewport_bounds": [0, 100, 1000, 800],
+            "input_bounds": [0, 800, 1000, 1000],
+        }
+        if layout_ok
+        else {
+            "ok": False,
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "reason": "layout_snapshot_missing_or_invalid",
+            "layout_snapshot": {"valid": False},
+        }
+    )
+    return sidecar.build_send_context_guard(
+        observations,
+        layout_evidence=layout_evidence,
+    )
+
+
+def with_valid_outbox_sequence_evidence(
+    payload: dict,
+) -> dict:
+    """Attach a production-shaped empty-checkpoint alignment to unit facts.
+
+    Outbox behavior tests often exercise persistence/retry concerns with a
+    compact message fixture.  They must still cross the same mandatory
+    sequence-proof boundary as production instead of relying on FakeApi to
+    accept an HTTP-invalid payload.
+    """
+
+    result = copy.deepcopy(payload)
+    read_run_id = str(result.get("read_run_id") or "test-read")
+    observations: list[dict] = []
+    slot_states: list[dict] = []
+    row_kind_by_type = {
+        "text": "text_bubble",
+        "voice": "voice_transcript",
+        "image": "image_bubble",
+        "system": "system_message",
+    }
+    for index, message in enumerate(result.get("messages") or []):
+        if not isinstance(message, dict):
+            continue
+        source_key = str(
+            message.get("source_message_key") or f"source-{index}"
+        )
+        raw_payload = (
+            message.get("raw_payload")
+            if isinstance(message.get("raw_payload"), dict)
+            else {}
+        )
+        raw_observation = (
+            raw_payload.get("observation")
+            if isinstance(raw_payload.get("observation"), dict)
+            else {}
+        )
+        observation_id = str(
+            raw_observation.get("observation_id")
+            or "test-outbox-observation-"
+            + hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:16]
+        )
+        message_type = str(message.get("message_type") or "text")
+        observation = {
+            **raw_observation,
+            "observation_id": observation_id,
+            "row_kind": str(
+                raw_observation.get("row_kind")
+                or row_kind_by_type.get(message_type, "text_bubble")
+            ),
+            "sender_role": str(
+                raw_observation.get("sender_role")
+                or message.get("sender_role_hint")
+                or "customer"
+            ),
+            "message_type": message_type,
+            "source_message": {
+                **(
+                    raw_observation.get("source_message")
+                    if isinstance(
+                        raw_observation.get("source_message"), dict
+                    )
+                    else {}
+                ),
+                "source_message_key": source_key,
+            },
+        }
+        observations.append(observation)
+        slot_states.append(
+            {
+                "observation_id": observation_id,
+                "screen_order": index + 1,
+                "order_source": "observation_index_fallback",
+                "row_kind": observation["row_kind"],
+                "source_message_key": source_key,
+                "origin_read_run_id": read_run_id,
+                "fact_scope": "current_read_run",
+                "delivery_state": "outbox_waiting",
+                "item_state": str(message.get("item_state") or "completed"),
+            }
+        )
+    evidence = (
+        copy.deepcopy(result.get("evidence"))
+        if isinstance(result.get("evidence"), dict)
+        else {}
+    )
+    evidence["observations"] = observations
+    evidence["slot_ledger_states"] = slot_states
+    evidence["sequence_alignment_evidence"] = {
+        "pre_sequence_source": "empty_checkpoint",
+        "pre_frame_id": f"checkpoint:none:{read_run_id}",
+        "post_frame_id": f"frame:{read_run_id}",
+        "alignment_status": "not_required",
+        "candidate_alignment_count": 0,
+        "matched_pairs": [],
+        "old_tail_fully_consumed": True,
+        "new_suffix_observation_ids": [
+            item["observation_id"] for item in observations
+        ],
+    }
+    result["evidence"] = evidence
+    return result
+
+
+def confirmed_private_target_payload(remark_code: str) -> dict:
+    """Return the complete private-chat proof required by empty viewports."""
+
+    normalized_code = str(remark_code or "").strip().upper()
+    return {
+        "ok": True,
+        "state": "chat_target_confirmed",
+        "conversation_type": "private",
+        "conversation_type_evidence": {
+            "matched": True,
+            "short_code_confirmed": True,
+            "admission_allowed": True,
+            "conversation_type": "private",
+            "raw_title": normalized_code,
+        },
+    }
+
+
+def install_legacy_action_journal(
+    fixture_path: Path,
+) -> tuple[Path, dict]:
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    destination = action_journal_path(
+        str(payload["action_kind"]),
+        str(payload["transaction_id"]),
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(fixture_path, destination)
+    return destination, payload
 
 
 def worker_source_message_key(target, *, identity_kind, identity):
@@ -140,10 +362,961 @@ def identity_checkpoint(
     *, next_sequence_floor: int = 1,
 ) -> dict:
     return {
-        "version": 2,
+        "version": 3,
         "next_sequence_floor": next_sequence_floor,
         "recent_messages": [],
     }
+
+
+def identity_checkpoint_for_facts(
+    conversation_id: str,
+    facts: list[dict],
+    *,
+    next_sequence_floor: int | None = None,
+) -> dict:
+    """Build the production v3 checkpoint from exact Worker commit records."""
+
+    observations: list[dict] = []
+    recent_messages: list[dict] = []
+    for index, fact in enumerate(facts):
+        stable_id = str(
+            fact.get("stable_id") or f"worker-message-{index + 1}"
+        )
+        role = str(fact.get("sender_role") or "customer")
+        message_type = str(fact.get("message_type") or "text")
+        observation_id = str(
+            fact.get("observation_id") or f"checkpoint:{stable_id}"
+        )
+        native_id = str(
+            fact.get("native_source_message_id")
+            or f"checkpoint-native:{stable_id}"
+        )
+        observation = {
+            "observation_id": observation_id,
+            "row_kind": {
+                "text": "text_bubble",
+                "system": "system_message",
+                "voice": (
+                    "voice_transcript"
+                    if str(fact.get("voice_state") or "transcribed")
+                    == "transcribed"
+                    else "voice_bubble"
+                ),
+                "image": "image_bubble",
+            }[message_type],
+            "sender_role": role,
+            "message_type": message_type,
+            "content_clean": str(fact.get("content") or ""),
+            "voice_state": (
+                str(fact.get("voice_state") or "transcribed")
+                if message_type == "voice"
+                else "not_voice"
+            ),
+            "voice_duration": fact.get("voice_duration"),
+            "native_source_message_id": native_id,
+            "_worker_stable_id": stable_id,
+            "_worker_identity_scope": "committed",
+        }
+        record = committed_identity_record(
+            worker_stable_id=stable_id,
+            commit_basis=MessageCommitBasis.NATIVE_SOURCE_MESSAGE_ID,
+            observation_id=observation_id,
+            sender_role=role,
+            message_type=message_type,
+            proof={
+                "native_source_message_id": native_id,
+                "sender_role": role,
+                "message_type": message_type,
+            },
+        )
+        observation["_worker_committed_message"] = record
+        observations.append(observation)
+        committed = require_committed_message(
+            conversation_id=conversation_id,
+            observation=observation,
+        )
+        recent_messages.append(
+            {
+                "stable_id": stable_id,
+                "source_message_key": committed.source_message_key,
+                "origin_read_run_id": str(
+                    fact.get("origin_read_run_id")
+                    or f"checkpoint-read-{index + 1}"
+                ),
+                "sender_role": role,
+                "message_type": message_type,
+                "native_source_message_id": native_id,
+                "frame_visual_id": "",
+                "message_identity_commit_record": record,
+                "message_identity_runtime_evidence": {},
+            }
+        )
+    projection = normalized_business_message_sequence(
+        observations,
+        message_viewport_bounds=None,
+    )
+    tokens = boundary_tokens_for_observations(
+        observations,
+        committed_only=True,
+    )
+    for index, item in enumerate(recent_messages):
+        item["business_projection"] = projection[index]
+        item["strong_boundary_tokens"] = sorted(tokens.get(index, set()))
+        if item["strong_boundary_tokens"]:
+            observation = observations[index]
+            item["strong_boundary_anchor"] = {
+                "native_source_message_id": str(
+                    observation.get("native_source_message_id") or ""
+                ).strip(),
+                "normalized_content": str(
+                    observation.get("content_clean") or ""
+                ).strip(),
+                "sender_role": str(
+                    observation.get("sender_role") or ""
+                ).strip(),
+                "message_type": str(
+                    observation.get("message_type") or ""
+                ).strip(),
+            }
+    return {
+        "version": 3,
+        "next_sequence_floor": (
+            int(next_sequence_floor)
+            if next_sequence_floor is not None
+            else len(recent_messages) + 1
+        ),
+        "recent_messages": recent_messages,
+    }
+
+
+def pre_send_fact_checkpoint_response(
+    *,
+    conversation_id: str,
+    batch_id: str,
+    reply_action_id: str,
+    facts: list[dict] | None = None,
+    baseline_kind: str = "message_tail",
+    authoritative_frame_source: str = "final_read",
+) -> dict:
+    raw_facts = facts if facts is not None else [
+        pre_send_fact(
+            "worker-message-1",
+            sender_role="customer",
+            message_type="text",
+            content="你好",
+        )
+    ]
+    committed_tail: list[dict] = []
+    observations: list[dict] = []
+    for index, raw_fact in enumerate(raw_facts):
+        fact = dict(raw_fact)
+        observation = fact.pop("_business_observation", None)
+        if not isinstance(observation, dict):
+            raise AssertionError(
+                f"checkpoint fact {index} is missing its business observation"
+            )
+        committed_tail.append(fact)
+        observations.append(dict(observation))
+    projection = normalized_business_message_sequence(
+        observations,
+        message_viewport_bounds=None,
+    )
+    boundary_tokens = boundary_tokens_for_observations(
+        observations,
+        committed_only=True,
+    )
+    for index, fact in enumerate(committed_tail):
+        fact["business_projection"] = projection[index]
+        fact["strong_boundary_tokens"] = sorted(
+            boundary_tokens.get(index, set())
+        )
+        observation = observations[index]
+        if fact["strong_boundary_tokens"]:
+            fact["strong_boundary_anchor"] = {
+                "native_source_message_id": str(
+                    observation.get("native_source_message_id") or ""
+                ).strip(),
+                "normalized_content": str(
+                    observation.get("content_clean") or ""
+                ).strip(),
+                "sender_role": str(
+                    observation.get("sender_role") or ""
+                ).strip(),
+                "message_type": str(
+                    observation.get("message_type") or ""
+                ).strip(),
+            }
+        stable_id = str(fact.get("worker_stable_id") or "").strip()
+        observation_id = str(
+            observation.get("observation_id") or ""
+        ).strip()
+        sender_role = str(fact.get("sender_role") or "").strip()
+        message_type = str(fact.get("message_type") or "").strip()
+        native_id = str(
+            observation.get("native_source_message_id") or ""
+        ).strip()
+        declared_basis = str(fact.get("commit_basis") or "").strip()
+        media_summary = (
+            observation.get(
+                "_worker_voice_action_summary"
+                if message_type == "voice"
+                else "_worker_image_action_summary"
+            )
+            if message_type in {"voice", "image"}
+            else None
+        )
+        media_mapping = (
+            media_summary.get("confirmed_action_mapping")
+            if isinstance(media_summary, dict)
+            and isinstance(
+                media_summary.get("confirmed_action_mapping"), dict
+            )
+            else {}
+        )
+        if declared_basis == "confirmed_voice_action":
+            commit_basis = MessageCommitBasis.CONFIRMED_VOICE_ACTION
+            proof = dict(media_mapping)
+        elif declared_basis == "confirmed_image_action":
+            commit_basis = MessageCommitBasis.CONFIRMED_IMAGE_ACTION
+            proof = {
+                **dict(media_mapping),
+                "image_sha256": str(
+                    (media_summary or {}).get("image_sha256") or ""
+                ),
+            }
+        elif native_id:
+            commit_basis = MessageCommitBasis.NATIVE_SOURCE_MESSAGE_ID
+            proof = {
+                "native_source_message_id": native_id,
+                "sender_role": sender_role,
+                "message_type": message_type,
+            }
+        else:
+            commit_basis = MessageCommitBasis.NEW_SUFFIX
+            proof = {
+                "alignment_status": "not_required",
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_id": observation_id,
+            }
+        record = committed_identity_record(
+            worker_stable_id=stable_id,
+            commit_basis=commit_basis,
+            observation_id=observation_id,
+            sender_role=sender_role,
+            message_type=message_type,
+            proof=proof,
+        )
+        observation["_worker_committed_message"] = record
+        fact["commit_basis"] = commit_basis.value
+        fact["message_identity_commit_record"] = record
+        fact["message_identity_runtime_evidence"] = {
+            key: dict(observation[key])
+            for key in (
+                "_worker_voice_action_summary",
+                "_worker_image_action_summary",
+                "_worker_ai_reply_receipt",
+            )
+            if isinstance(observation.get(key), dict)
+            and observation.get(key)
+        }
+        fact["source_message_key"] = f"source:{stable_id}"
+    checkpoint = {
+        "checkpoint_revision": 5,
+        "conversation_id": conversation_id,
+        "batch_id": batch_id,
+        "baseline_kind": baseline_kind,
+        "authoritative_frame_source": authoritative_frame_source,
+        "committed_tail": committed_tail,
+        "tail_complete": True,
+    }
+    return {
+        "pre_send_fact_checkpoint": checkpoint,
+        "pre_send_fact_checkpoint_binding": {
+            "conversation_id": conversation_id,
+            "batch_id": batch_id,
+            "reply_action_id": reply_action_id,
+            "checkpoint_digest": pre_send_checkpoint_sha256(checkpoint),
+        },
+    }
+
+
+def pre_send_fact(
+    stable_id: str,
+    *,
+    sender_role: str,
+    message_type: str,
+    content: str = "",
+    image_fingerprint: str = "",
+    native_source_message_id: str = "",
+    voice_duration: str = "",
+    terminal_action_receipt: bool = False,
+) -> dict:
+    exact_image_sha256 = ""
+    if image_fingerprint.startswith("imagev2:"):
+        candidate = image_fingerprint.rsplit(":", 1)[-1].lower()
+        if len(candidate) == 64:
+            exact_image_sha256 = candidate
+    elif image_fingerprint.startswith("sha256:"):
+        candidate = image_fingerprint.split(":", 1)[1].lower()
+        if len(candidate) == 64:
+            exact_image_sha256 = candidate
+    signature = stable_fact_signature(
+        sender_role=sender_role,
+        message_type=message_type,
+        item_state="completed",
+        content=content,
+        voice_duration=voice_duration,
+        image_content_sha256=image_fingerprint,
+    )
+    media = message_type in {"voice", "image"}
+    continuity_basis = (
+        "native_source_message_id"
+        if media and native_source_message_id
+        else "terminal_committed_fact_equivalence"
+        if message_type == "voice" and terminal_action_receipt
+        else "unproven_media_continuity"
+        if media
+        else "ordered_fact"
+    )
+    continuity_signature = (
+        pre_send_checkpoint_sha256(
+            {
+                "message_type": message_type,
+                "native_source_message_id": native_source_message_id,
+            }
+        )
+        if media and native_source_message_id
+        else pre_send_checkpoint_sha256(
+            reply_fact_evidence_for_observation(
+                {
+                    "row_kind": (
+                        "voice_transcript"
+                        if message_type == "voice"
+                        else "image_bubble"
+                    ),
+                    "sender_role": sender_role,
+                    "message_type": message_type,
+                    "voice_state": "transcribed",
+                    "content_clean": content,
+                    "voice_duration": voice_duration,
+                    "image_physical_anchor": {
+                        "bubble_visual_fingerprint": image_fingerprint,
+                    },
+                    "_worker_image_action_summary": (
+                        {"image_sha256": exact_image_sha256}
+                        if terminal_action_receipt and exact_image_sha256
+                        else {}
+                    ),
+                },
+                item_state="completed",
+            )
+        )
+        if message_type == "voice" and terminal_action_receipt
+        else ""
+        if media
+        else signature
+    )
+    reply_fact_evidence = reply_fact_evidence_for_observation(
+        {
+            "row_kind": (
+                "voice_transcript"
+                if message_type == "voice"
+                else "image_bubble"
+                if message_type == "image"
+                else "text_bubble"
+            ),
+            "sender_role": sender_role,
+            "message_type": message_type,
+            "voice_state": "transcribed",
+            "content_clean": content,
+            "voice_duration": voice_duration,
+            "image_physical_anchor": {
+                "bubble_visual_fingerprint": image_fingerprint,
+            },
+            "_worker_image_action_summary": (
+                {"image_sha256": exact_image_sha256}
+                if terminal_action_receipt and exact_image_sha256
+                else {}
+            ),
+        },
+        item_state="completed",
+    )
+    business_observation = {
+        "observation_id": f"checkpoint:{stable_id}",
+        "row_kind": (
+            "voice_transcript"
+            if message_type == "voice"
+            else "image_bubble"
+            if message_type == "image"
+            else "text_bubble"
+        ),
+        "sender_role": sender_role,
+        "message_type": message_type,
+        "voice_state": "transcribed",
+        "content_clean": content,
+        "voice_duration": voice_duration,
+        "native_source_message_id": native_source_message_id,
+        "source_adapter": "win32_ocr",
+        "image_physical_anchor": {
+            "bubble_visual_fingerprint": image_fingerprint,
+        },
+        "_worker_stable_id": stable_id,
+        "_worker_identity_scope": "committed",
+        "_worker_committed_message": {
+            "worker_stable_id": stable_id,
+        },
+        "_worker_voice_action_summary": (
+            {"canonical_action_id": f"voice-action:{stable_id}"}
+            if message_type == "voice" and terminal_action_receipt
+            else {}
+        ),
+        "_worker_image_action_summary": (
+            {"image_sha256": exact_image_sha256}
+            if terminal_action_receipt and exact_image_sha256
+            else {}
+        ),
+    }
+    if terminal_action_receipt and message_type == "image":
+        image_mapping = {
+            "canonical_action_id": f"image-action:{stable_id}",
+            "reserved_worker_stable_id": stable_id,
+            "pre_observation_id": business_observation[
+                "observation_id"
+            ],
+            "post_observation_id": business_observation[
+                "observation_id"
+            ],
+            "trigger_observation_id": business_observation[
+                "observation_id"
+            ],
+            "physical_identity_inherited_from_prepare": False,
+            "result_screen_order": 0,
+            "binding_confirmed": True,
+        }
+        business_observation["_worker_image_action_summary"] = {
+            "confirmed_action_mapping": image_mapping,
+            "image_sha256": exact_image_sha256,
+            "result_screen_order": 0,
+        }
+    if terminal_action_receipt and message_type == "voice":
+        voice_mapping = {
+            "canonical_action_id": f"voice-action:{stable_id}",
+            "reserved_worker_stable_id": stable_id,
+            "selected_action_token": f"voice-token:{stable_id}",
+            "pre_observation_id": f"pre:{stable_id}",
+            "post_observation_id": business_observation[
+                "observation_id"
+            ],
+            "trigger_observation_id": f"trigger:{stable_id}",
+            "physical_identity_inherited_from_prepare": False,
+            "physical_action_count": 1,
+            "result_candidate_count": 1,
+            "stable_business_content_signature": (
+                stable_business_content_signature(
+                    business_observation
+                )
+            ),
+            "result_screen_order": 0,
+            "binding_confirmed": True,
+        }
+        business_observation["_worker_voice_action_summary"] = {
+            "confirmed_action_mapping": voice_mapping,
+        }
+    return {
+        "worker_stable_id": stable_id,
+        "sender_role": sender_role,
+        "message_type": message_type,
+        "item_state": "completed",
+        "stable_fact_signature": signature,
+        "continuity_basis": continuity_basis,
+        "continuity_signature": continuity_signature,
+        "commit_basis": (
+            f"confirmed_{message_type}_action"
+            if terminal_action_receipt
+            else ""
+        ),
+        "action_receipt_digest": (
+            "a" * 64 if terminal_action_receipt else ""
+        ),
+        "reply_fact_evidence": reply_fact_evidence,
+        "physical_identity_confirmed": bool(
+            not media or native_source_message_id
+        ),
+        "_business_observation": business_observation,
+    }
+def committed_voice_recovery_observation(
+    conversation_id: str,
+    *,
+    stable_id: str,
+    observation_id: str,
+    action_id: str,
+    content: str,
+    sender_role: str = "customer",
+) -> tuple[dict, str]:
+    mapping = {
+        "canonical_action_id": action_id,
+        "reserved_worker_stable_id": stable_id,
+        "selected_action_token": f"token:{action_id}",
+        "pre_observation_id": f"pre:{observation_id}",
+        "trigger_observation_id": f"trigger:{observation_id}",
+        "post_observation_id": observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": 1,
+        "result_candidate_count": 1,
+        "stable_business_content_signature": (
+            stable_business_content_signature(
+                {
+                    "row_kind": "voice_transcript",
+                    "sender_role": sender_role,
+                    "message_type": "voice",
+                    "voice_state": "transcribed",
+                    "content_clean": content,
+                }
+            )
+        ),
+        "result_screen_order": 0,
+        "binding_confirmed": True,
+    }
+    observation = {
+        "schema_version": 3,
+        "observation_id": observation_id,
+        "row_kind": "voice_transcript",
+        "sender_role": sender_role,
+        "sender_role_source": "parent_voice",
+        "message_type": "voice",
+        "voice_state": "transcribed",
+        "item_state": "completed",
+        "content_clean": content,
+        "parent_voice_anchor_key": f"anchor:{action_id}",
+        "_worker_stable_id": stable_id,
+        "_worker_identity_scope": "committed",
+        "_worker_voice_action_summary": {
+            "confirmed_action_mapping": dict(mapping),
+        },
+        "_worker_committed_message": committed_identity_record(
+            worker_stable_id=stable_id,
+            commit_basis=MessageCommitBasis.CONFIRMED_VOICE_ACTION,
+            observation_id=observation_id,
+            sender_role=sender_role,
+            message_type="voice",
+            proof=mapping,
+        ),
+        "source_message": {
+            "type": "voice",
+            "sender_role": sender_role,
+        },
+    }
+    committed = require_committed_message(
+        conversation_id=conversation_id,
+        observation=observation,
+    )
+    observation["source_message"]["source_message_key"] = (
+        committed.source_message_key
+    )
+    return observation, committed.source_message_key
+
+
+def committed_image_observation(
+    *,
+    conversation_id: str,
+    observation_id: str,
+    stable_id: str,
+    action_id: str,
+    result_screen_order: int = 0,
+    content: str = "客户图片已识别",
+    top: int = 220,
+) -> tuple[dict[str, Any], str]:
+    image_sha256 = hashlib.sha256(
+        f"image-bytes:{action_id}".encode("utf-8")
+    ).hexdigest()
+    provisional = {
+        "schema_version": 3,
+        "observation_id": observation_id,
+        "row_kind": "image_bubble",
+        "sender_role": "customer",
+        "sender_role_source": "same_row_avatar",
+        "message_type": "image",
+        "voice_state": "not_voice",
+        "item_state": "discovered",
+        "_worker_stable_id": stable_id,
+        "_worker_identity_scope": "current_read_provisional",
+        "bubble_rect": [420, top, 650, top + 100],
+        "image_physical_anchor": {
+            "sender_role": "customer",
+            "occurrence_index": 0,
+            "audit_observation_id": observation_id,
+        },
+        "source_message": {
+            "id": observation_id,
+            "type": "image",
+            "sender_role": "customer",
+        },
+    }
+    receipt = {
+        "canonical_action_id": action_id,
+        "reserved_worker_stable_id": stable_id,
+        "selected_action_token": f"token:{action_id}",
+        "pre_observation_id": observation_id,
+        "post_observation_id": observation_id,
+        "trigger_observation_id": observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "result_screen_order": result_screen_order,
+        "binding_confirmed": True,
+        "image_sha256": image_sha256,
+    }
+    observation = apply_image_terminal_result(
+        provisional,
+        {
+            "state": "completed",
+            "reason": "vision_ready",
+            "action_phase": "confirmed",
+            "customer_image_understanding": {
+                "schema_version": 1,
+                "vision_summary": content,
+            },
+            "visual_bridge_input": {"summary": content},
+            "_confirmed_image_action_receipt": receipt,
+        },
+    )
+    mapping = dict(
+        observation["_worker_image_action_summary"][
+            "confirmed_action_mapping"
+        ]
+    )
+    observation["_worker_committed_message"] = committed_identity_record(
+        worker_stable_id=stable_id,
+        commit_basis=MessageCommitBasis.CONFIRMED_IMAGE_ACTION,
+        observation_id=observation_id,
+        sender_role="customer",
+        message_type="image",
+        proof={**mapping, "image_sha256": image_sha256},
+    )
+    committed = require_committed_message(
+        conversation_id=conversation_id,
+        observation=observation,
+    )
+    source_message = dict(observation.get("source_message") or {})
+    observation["source_message"] = {
+        **source_message,
+        "source_message_key": committed.source_message_key,
+    }
+    return observation, committed.source_message_key
+
+
+def completed_image_process_result(
+    *,
+    content: str,
+    image_sha256: str,
+    action_frame_observations: list[dict] | None = None,
+):
+    """Return a Vision side effect that persists the production receipt."""
+
+    def _complete(**kwargs):
+        journal_path = Path(kwargs["action_journal_path"])
+        journal = read_action_journal(journal_path)
+        action_id = str(journal["canonical_action_id"])
+        reserved_id = str(journal["reserved_worker_stable_id"])
+        binding_payload = kwargs["frame_action_binding"]
+        observation_id = str(kwargs["observation"]["observation_id"])
+        action_observation = copy.deepcopy(kwargs["observation"])
+        for key in (
+            "_worker_stable_id",
+            "_worker_identity_scope",
+            "_worker_committed_message",
+        ):
+            action_observation.pop(key, None)
+        action_order = int(
+            binding_payload["selected_business_screen_order"]
+        )
+        actual_action_frame = copy.deepcopy(
+            action_frame_observations
+            if action_frame_observations is not None
+            else [action_observation]
+        )
+        confirmed_mapping = {
+            "canonical_action_id": action_id,
+            "reserved_worker_stable_id": reserved_id,
+            "selected_action_token": binding_payload[
+                "selected_action_token"
+            ],
+            "pre_observation_id": observation_id,
+            "post_observation_id": observation_id,
+            "trigger_observation_id": observation_id,
+            "physical_identity_inherited_from_prepare": False,
+            "result_screen_order": binding_payload[
+                "selected_business_screen_order"
+            ],
+            "binding_confirmed": True,
+            "image_sha256": image_sha256,
+        }
+        update_action_journal_item(
+            journal_path,
+            journal_item_id=action_id,
+            action_phase="confirmed",
+            business_state="completed",
+            business_result_confirmed=True,
+            terminal_payload={
+                "state": "completed",
+                "customer_image_understanding": {
+                    "schema_version": 1,
+                    "vision_summary": content,
+                },
+                "visual_bridge_input": {"summary": content},
+                "confirmed_action_mapping": confirmed_mapping,
+                "image_sha256": image_sha256,
+                "action_frame_observations": actual_action_frame,
+                "action_frame_layout_snapshot_id": (
+                    f"layout:{observation_id}"
+                ),
+            },
+        )
+        return {
+            "state": "completed",
+            "action_phase": "confirmed",
+            "business_state": "completed",
+            "business_result_confirmed": True,
+            "reason": "vision_ready",
+            "customer_image_understanding": {
+                "schema_version": 1,
+                "vision_summary": content,
+            },
+            "visual_bridge_input": {"summary": content},
+            "transaction": {
+                "action_phase": "confirmed",
+                "ui_action_performed": True,
+                "current_frame_target_selected": True,
+                "physical_identity_inherited_from_prepare": False,
+                "trigger_observation_id": observation_id,
+                "trigger_business_screen_order": action_order,
+                "action_frame_observations": actual_action_frame,
+                "action_frame_layout_snapshot_id": (
+                    f"layout:{observation_id}"
+                ),
+                "right_click_ok": True,
+                "menu_opened": True,
+                "copy_click_ok": True,
+                "clipboard_content_read": True,
+                "clipboard_image_valid": True,
+                "image_sha256": image_sha256,
+            },
+            "diagnostics": {
+                "events": [],
+                "image_persisted": False,
+            },
+        }
+
+    return _complete
+
+
+def initialize_confirmed_voice_recovery_journal(
+    *,
+    conversation_id: str,
+    flow_id: str,
+    action_id: str,
+    stable_id: str,
+    observation_id: str,
+    content: str,
+) -> Path:
+    pre_observation_id = f"pre:{observation_id}"
+    pre_frame_id = f"frame:{pre_observation_id}"
+    mapping = {
+        "canonical_action_id": action_id,
+        "reserved_worker_stable_id": stable_id,
+        "selected_action_token": f"token:{action_id}",
+        "pre_observation_id": pre_observation_id,
+        "trigger_observation_id": f"trigger:{observation_id}",
+        "post_observation_id": observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": 1,
+        "result_candidate_count": 1,
+        "stable_business_content_signature": (
+            stable_business_content_signature(
+                {
+                    "row_kind": "voice_transcript",
+                    "sender_role": "customer",
+                    "message_type": "voice",
+                    "voice_state": "transcribed",
+                    "content_clean": content,
+                }
+            )
+        ),
+        "result_screen_order": 0,
+        "binding_confirmed": True,
+    }
+    path = action_journal_path("voice", action_id)
+    initialize_action_journal(
+        path,
+        action_kind="voice",
+        transaction_id=action_id,
+        conversation_id=conversation_id,
+        origin_read_run_id=flow_id,
+        canonical_action_id=action_id,
+        reserved_worker_stable_id=stable_id,
+        pre_frame_id=pre_frame_id,
+        pre_action_identity_sequence=[
+            {
+                "identity_state": "selected_action",
+                "canonical_action_id": action_id,
+                "reserved_worker_stable_id": stable_id,
+                "pre_observation_id": pre_observation_id,
+                "pre_sequence_index": 0,
+                "sender_role": "customer",
+                "message_type": "voice",
+            }
+        ],
+        prepare_evidence={
+            "pre_frame_id": pre_frame_id,
+            "selected_pre_observation_id": pre_observation_id,
+            "selected_action_token": f"token:{action_id}",
+            "selected_target_fingerprint": f"fingerprint:{action_id}",
+            "message_viewport_change_digest": "a" * 64,
+        },
+        items=[
+            {
+                "journal_item_id": action_id,
+                "physical_anchor_keys": [f"anchor:{action_id}"],
+            }
+        ],
+    )
+    record_action_sequence_alignment(
+        path,
+        {
+            "pre_sequence_source": "action_frame",
+            "pre_frame_id": pre_frame_id,
+            "post_frame_id": f"frame:{observation_id}",
+            "alignment_status": "unique",
+            "candidate_alignment_count": 1,
+            "matched_pairs": [
+                {
+                    "identity_state": "selected_action",
+                    "worker_stable_id": stable_id,
+                    "pre_observation_id": pre_observation_id,
+                    "post_observation_id": observation_id,
+                    "pre_index": 0,
+                    "post_index": 0,
+                    "match_basis": "confirmed_action",
+                }
+            ],
+            "old_tail_fully_consumed": True,
+            "new_suffix_observation_ids": [],
+        },
+    )
+    update_action_journal_item(
+        path,
+        journal_item_id=action_id,
+        action_phase="confirmed",
+        business_state="completed",
+        business_result_confirmed=True,
+        terminal_payload={
+            "state": "completed",
+            "confirmed_action_mapping": mapping,
+            "transcribed_message": {
+                "content_clean": content,
+                "sender_role": "customer",
+                "parent_voice_anchor_key": f"anchor:{action_id}",
+            },
+        },
+    )
+    return path
+
+
+def initialize_confirmed_image_recovery_journal(
+    *,
+    conversation_id: str,
+    flow_id: str,
+    action_id: str,
+    stable_id: str,
+    observation_id: str,
+) -> Path:
+    image_sha256 = hashlib.sha256(
+        f"confirmed-image:{action_id}".encode("utf-8")
+    ).hexdigest()
+    mapping = {
+        "canonical_action_id": action_id,
+        "reserved_worker_stable_id": stable_id,
+        "selected_action_token": f"token:{action_id}",
+        "pre_observation_id": observation_id,
+        "post_observation_id": observation_id,
+        "trigger_observation_id": observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "result_screen_order": 0,
+        "binding_confirmed": True,
+    }
+    replayable = {
+        "schema_version": 3,
+        "observation_id": observation_id,
+        "row_kind": "image_bubble",
+        "sender_role": "customer",
+        "sender_role_source": "same_row_avatar",
+        "message_type": "image",
+        "voice_state": "not_voice",
+        "item_state": "discovered",
+        "_worker_stable_id": stable_id,
+        "_worker_identity_scope": "current_read_provisional",
+        "image_physical_anchor": {
+            "sender_role": "customer",
+            "occurrence_index": 0,
+            "audit_observation_id": observation_id,
+        },
+        "source_message": {
+            "sender_role": "customer",
+            "type": "image",
+        },
+    }
+    path = action_journal_path("image", action_id)
+    initialize_action_journal(
+        path,
+        action_kind="image",
+        transaction_id=action_id,
+        conversation_id=conversation_id,
+        origin_read_run_id=flow_id,
+        canonical_action_id=action_id,
+        reserved_worker_stable_id=stable_id,
+        pre_frame_id=f"frame:{observation_id}",
+        pre_action_identity_sequence=[
+            {
+                "identity_state": "selected_action",
+                "canonical_action_id": action_id,
+                "reserved_worker_stable_id": stable_id,
+                "pre_observation_id": observation_id,
+                "pre_sequence_index": 0,
+                "sender_role": "customer",
+                "message_type": "image",
+            }
+        ],
+        prepare_evidence={
+            "authorization_revision": "revision-image-recovery",
+            "remark_code": "CJIMGREC",
+            "frame_action_binding": {
+                "selected_action_token": f"token:{action_id}",
+            },
+        },
+        items=[
+            {
+                "journal_item_id": action_id,
+                "physical_anchor_keys": [observation_id],
+                "replayable_observation": replayable,
+            }
+        ],
+    )
+    update_action_journal_item(
+        path,
+        journal_item_id=action_id,
+        action_phase="confirmed",
+        business_state="completed",
+        business_result_confirmed=True,
+        terminal_payload={
+            "state": "completed",
+            "customer_image_understanding": {
+                "schema_version": 1,
+                "vision_summary": "已恢复的客户图片",
+            },
+            "visual_bridge_input": {"summary": "已恢复的客户图片"},
+            "confirmed_action_mapping": mapping,
+            "image_sha256": image_sha256,
+        },
+    )
+    return path
 
 
 def attach_sequence_identity_fixture(
@@ -270,6 +1443,7 @@ class FakeApi:
         self.evidence_payloads: list[dict] = []
         self.run_status_updates: list[str] = []
         self.run_status_error: Exception | None = None
+        self.finish_inflight_error: Exception | None = None
         self.claim_send_error: Exception | None = None
         self.claim_send_duplicated = False
         self.claim_send_callback = None
@@ -282,6 +1456,9 @@ class FakeApi:
         self.friend_activation_payloads: list[dict] = []
         self.message_batch_statuses: list[dict] = []
         self.message_batch_result: dict | None = None
+        self.pre_send_checkpoint_facts: list[dict] | None = None
+        self.pre_send_checkpoint_baseline_kind = "message_tail"
+        self.pre_send_checkpoint_frame_source = "final_read"
         self.heartbeat_payloads: list[dict] = []
         self.heartbeat_run_status: str | None = None
         self.message_ingest_error: Exception | None = None
@@ -291,6 +1468,9 @@ class FakeApi:
         self.inflight_flow_id: str | None = None
         self.inflight_flow_state: dict = {}
         self.inflight_flow_events: list[str] = []
+        self.legacy_recovery_payloads: list[dict] = []
+        self.legacy_recovery_error: Exception | None = None
+        self.legacy_recovery_result_override: dict | None = None
 
     def start_inflight_flow(self, binding: Binding, *, flow_id: str, flow_kind: str):
         self.inflight_flow_id = flow_id
@@ -316,9 +1496,48 @@ class FakeApi:
         self.inflight_flow_events.append(
             f"finish:{flow_id}:{terminal_kind}:{conversation_id or ''}:{error_code or ''}"
         )
+        if self.finish_inflight_error is not None:
+            raise self.finish_inflight_error
         self.inflight_flow_id = None
         self.inflight_flow_state = {}
         return {"finished": True, "flow_id": flow_id}
+
+    def settle_legacy_media_recovery(
+        self,
+        binding: Binding,
+        **payload,
+    ):
+        self.events.append(
+            f"legacy_media_recovery:{payload.get('resolution')}"
+        )
+        self.legacy_recovery_payloads.append(dict(payload))
+        if self.legacy_recovery_error is not None:
+            raise self.legacy_recovery_error
+        self.inflight_flow_id = None
+        self.inflight_flow_state = {}
+        result = {
+            "confirmed": True,
+            "flow_id": payload.get("flow_id"),
+            "legacy_record_digest": payload.get(
+                "legacy_record_digest"
+            ),
+            "resolution": payload.get("resolution"),
+            "reason_code": {
+                "legacy_cancelled_before_trigger": (
+                    "LEGACY_MEDIA_CANCELLED_BEFORE_TRIGGER"
+                ),
+                "legacy_identity_unresolved_handoff": (
+                    "LEGACY_MEDIA_IDENTITY_UNRESOLVED"
+                ),
+                "legacy_owner_unknown_incident": (
+                    "LEGACY_MEDIA_OWNER_UNKNOWN"
+                ),
+            }.get(str(payload.get("resolution") or "")),
+            "flow_released": True,
+        }
+        if self.legacy_recovery_result_override is not None:
+            result.update(self.legacy_recovery_result_override)
+        return result
 
     def heartbeat(self, binding: Binding, **kwargs):
         self.heartbeat_payloads.append(dict(kwargs))
@@ -375,6 +1594,16 @@ class FakeApi:
             raise self.claim_send_error
         from chejin_worker_client.models import ReplySendClaim
 
+        checkpoint_fields = pre_send_fact_checkpoint_response(
+            conversation_id="conv-1",
+            batch_id="batch-1",
+            reply_action_id=task.reply_action_id or "reply-action-1",
+            facts=self.pre_send_checkpoint_facts,
+            baseline_kind=self.pre_send_checkpoint_baseline_kind,
+            authoritative_frame_source=(
+                self.pre_send_checkpoint_frame_source
+            ),
+        )
         return ReplySendClaim(
             reply_action_id=task.reply_action_id or "reply-action-1",
             task_id=task.id,
@@ -389,6 +1618,7 @@ class FakeApi:
                 "display_name": "CJTEST01 许聪",
                 "authorization_revision": "revision-conv-1",
                 "duplicated": self.claim_send_duplicated,
+                **checkpoint_fields,
             },
         )
 
@@ -462,7 +1692,7 @@ class FakeApi:
                 target.raw.setdefault(
                     "identity_checkpoint",
                     {
-                        "version": 2,
+                        "version": 3,
                         "next_sequence_floor": 1,
                         "recent_messages": [],
                     },
@@ -543,7 +1773,7 @@ class FakeApi:
                     target.raw.get("identity_checkpoint"), dict
                 )
                 else {
-                    "version": 2,
+                    "version": 3,
                     "next_sequence_floor": 1,
                     "recent_messages": [],
                 }
@@ -637,6 +1867,11 @@ class FakeApi:
                 "processing": False,
                 "decision": "send_reply",
                 "updated_at": "ready",
+                "reply_action": (
+                    {"id": task.reply_action_id}
+                    if task and task.reply_action_id
+                    else {"id": "reply-action-1"}
+                ),
                 "task": dict(task.raw) if task else None,
             }
         target = self.read_targets[0] if self.read_targets else None
@@ -663,6 +1898,36 @@ class FakeApi:
                     "sales_id": target.sales_id,
                 },
             )
+        reply_action = (
+            result.get("reply_action")
+            if isinstance(result.get("reply_action"), dict)
+            else {}
+        )
+        reply_action_id = str(
+            reply_action.get("id")
+            or (
+                self.task.reply_action_id
+                if self.task is not None
+                else "reply-action-1"
+            )
+            or "reply-action-1"
+        )
+        conversation_id = str(
+            result.get("conversation_id")
+            or (target.conversation_id if target is not None else "conv-1")
+        )
+        result.update(
+            pre_send_fact_checkpoint_response(
+                conversation_id=conversation_id,
+                batch_id=str(result.get("batch_id") or batch_id),
+                reply_action_id=reply_action_id,
+                facts=self.pre_send_checkpoint_facts,
+                baseline_kind=self.pre_send_checkpoint_baseline_kind,
+                authoritative_frame_source=(
+                    self.pre_send_checkpoint_frame_source
+                ),
+            )
+        )
         return result
 
 
@@ -683,6 +1948,10 @@ class FakeBridge:
         self.c2_operation_order: list[str] = []
         self.add_friend_cancel_check = None
         self.probe_calls = 0
+        self.preflight_calls = 0
+        self.calibration_prepare_calls = 0
+        self.calibration_verify_calls = 0
+        self.preflight_payload = {"ok": True, "state": "mock_preflight"}
         self.send_journal_dir = Path(
             tempfile.mkdtemp(prefix="chejin-send-journal-test-")
         )
@@ -718,6 +1987,22 @@ class FakeBridge:
     def probe(self):
         self.probe_calls += 1
         return "ready", "logged_in"
+
+    def preflight_window_normalization(self):
+        self.preflight_calls += 1
+        return dict(self.preflight_payload)
+
+    def verify_window_readiness(self):
+        self.preflight_calls += 1
+        return dict(self.preflight_payload)
+
+    def prepare_startup_layout_for_new_transaction(self):
+        self.calibration_prepare_calls += 1
+        return dict(self.preflight_payload)
+
+    def verify_startup_layout_for_inflight_transaction(self):
+        self.calibration_verify_calls += 1
+        return dict(self.preflight_payload)
 
     def run_add_friend(self, task: Task, emit_step, cancel_check=None):
         self.tasks.append(task)
@@ -818,6 +2103,7 @@ class FakeBridge:
                 "send_context_guard",
                 self._send_context_guard(payload.get("observations") or []),
             )
+            self._attach_image_frame_action_bindings(payload)
             return payload
 
         observations: list[dict] = []
@@ -869,34 +2155,67 @@ class FakeBridge:
             observations.append(observation)
         payload["observations"] = observations
         payload["send_context_guard"] = self._send_context_guard(observations)
+        self._attach_image_frame_action_bindings(payload)
         return payload
 
     @staticmethod
-    def _send_context_guard(observations: list[dict]) -> dict:
-        context_sequence = [
-            {
-                "row_kind": str(item.get("row_kind") or ""),
-                "sender_role": str(item.get("sender_role") or ""),
-                "content_normalized": "".join(
-                    str(item.get("content_clean") or "").split()
-                ),
-                "voice_anchor": str(
-                    item.get("parent_voice_anchor_key")
-                    or item.get("voice_anchor_key")
-                    or ""
-                ),
-                "image_anchor": "",
-            }
-            for item in observations
-            if str(item.get("row_kind") or "")
-            in {"text_bubble", "voice_transcript", "image_bubble", "system_message"}
+    def _attach_image_frame_action_bindings(payload: dict) -> None:
+        if isinstance(payload.get("image_frame_action_bindings"), dict):
+            return
+        all_observations = [
+            dict(item)
+            for item in (payload.get("observations") or [])
+            if isinstance(item, dict)
         ]
-        return {
-            "schema_version": 1,
-            "sequence": context_sequence,
-            "message_count": len(context_sequence),
-            "bottom": dict(context_sequence[-1]) if context_sequence else None,
-        }
+        if not isinstance(payload.get("send_context_guard"), dict):
+            payload["send_context_guard"] = (
+                FakeBridge._send_context_guard(all_observations)
+            )
+        if not any(
+            str(item.get("row_kind") or "") == "image_bubble"
+            for item in all_observations
+        ):
+            payload["image_frame_action_bindings"] = {}
+            return
+        guard = (
+            payload.get("send_context_guard")
+            if isinstance(payload.get("send_context_guard"), dict)
+            else {}
+        )
+        digest = str(
+            guard.get("message_viewport_change_digest") or ""
+        ).strip()
+        payload.setdefault(
+            "message_viewport_change_evidence",
+            {
+                "schema_version": 2,
+                "sequence": list(guard.get("sequence") or []),
+                "message_count": int(guard.get("message_count") or 0),
+                "message_viewport_change_digest": digest,
+                "raw_rgb_hash_used": False,
+            },
+        )
+        frame_id = str(
+            payload.get("frame_id")
+            or payload.get("sidecar_run_id")
+            or "fixture-image-frame"
+        )
+        payload["image_frame_action_bindings"] = (
+            production_sidecar_module().build_image_frame_action_bindings(
+                all_observations,
+                frame_id=frame_id,
+                business_evidence=payload[
+                    "message_viewport_change_evidence"
+                ],
+            )
+        )
+
+    @staticmethod
+    def _send_context_guard(observations: list[dict]) -> dict:
+        return production_send_context_guard(
+            observations,
+            layout_ok=True,
+        )
 
     def locate_chat(self, *, display_name: str, rpa_session_key: str, **kwargs):
         self.c2_operation_order.append("locate_chat")
@@ -920,8 +2239,11 @@ class FakeBridge:
 
     def prepare_voice_action(self, *, display_name: str, rpa_session_key: str, **kwargs):
         self.c2_operation_order.append("voice_prepare")
-        observations = collapse_same_frame_voice_aliases(
-            list(self.last_message_payload.get("observations") or [])
+        # Production Sidecar must already provide one canonical action target
+        # per physical voice. The test bridge must not hide duplicate-output
+        # bugs by performing a Worker-side merge that production does not own.
+        observations = list(
+            self.last_message_payload.get("observations") or []
         )
         candidates = [
             item for item in observations
@@ -940,36 +2262,55 @@ class FakeBridge:
             not in excluded
         ]
         if not candidates:
+            viewport_digest = str(
+                (self.last_message_payload.get("send_context_guard") or {}).get(
+                    "message_viewport_change_digest"
+                )
+                or ""
+            )
             return self._contractual_message_payload({
                 **self.last_message_payload,
                 "observations": observations,
                 "ok": True,
+                "error_code": "",
                 "state": "voice_action_prepare_empty",
                 "voice_action_stage": "prepare",
                 "pre_frame_id": "fixture-empty-frame",
+                "message_viewport_change_digest": viewport_digest,
                 "ui_action_performed": False,
             })
-        selected = candidates[0]
+        selected = max(
+            candidates,
+            key=lambda item: float(
+                ((item.get("bubble_rect") or [0, 0, 0, 0])[3])
+                if len(item.get("bubble_rect") or []) >= 4
+                else 0
+            ),
+        )
         selected_id = str(selected.get("observation_id") or "")
+        viewport_digest = str(
+            (self.last_message_payload.get("send_context_guard") or {}).get(
+                "message_viewport_change_digest"
+            )
+            or ""
+        )
         return self._contractual_message_payload({
             **self.last_message_payload,
             "observations": observations,
             "ok": True,
+            "error_code": "",
             "state": "voice_action_prepared",
             "voice_action_stage": "prepare",
             "pre_frame_id": f"fixture-pre:{selected_id}",
             "selected_pre_observation_id": selected_id,
             "selected_action_token": f"fixture-token:{selected_id}",
             "selected_target_fingerprint": f"fixture-fingerprint:{selected_id}",
+            "message_viewport_change_digest": viewport_digest,
             "selected_voice_observation": dict(selected),
-            "selected_physical_anchor_keys": sorted({
-                str(value).strip()
-                for value in (
-                    selected.get("_voice_action_anchor_keys")
-                    or [selected.get("voice_anchor_key") or selected_id]
-                )
-                if str(value or "").strip()
-            }),
+            "selected_physical_anchor_keys": (
+                voice_action_journal_anchor_keys(selected)
+                or [selected_id]
+            ),
             "candidate_group_count": len(candidates),
             "ui_action_performed": False,
         })
@@ -986,6 +2327,10 @@ class FakeBridge:
         payload.setdefault("contract_revision", contract_revision())
         payload.setdefault("contract_sha256", contract_sha256())
         payload.setdefault("observation_schema_version", 3)
+        payload.setdefault(
+            "message_viewport_change_digest",
+            str(kwargs.get("message_viewport_change_digest") or ""),
+        )
         action_id = str(
             kwargs.get("canonical_voice_action_id") or ""
         ).strip()
@@ -1165,6 +2510,47 @@ class FakeBridge:
                 )
                 or ""
             ).strip()
+            result_screen_order = next(
+                (
+                    index
+                    for index, item in enumerate(
+                        future_payload.get("observations") or []
+                    )
+                    if isinstance(item, dict)
+                    and str(item.get("observation_id") or "").strip()
+                    == post_observation_id
+                ),
+                -1,
+            )
+            trigger_observation_id = (
+                f"trigger:{post_observation_id}"
+                if post_observation_id
+                else ""
+            )
+            transcript_signature = (
+                stable_business_content_signature(voice_observations[0])
+                if post_observation_id and voice_observations
+                else ""
+            )
+            action_result_receipt = {
+                "schema_version": 1,
+                "canonical_action_id": action_id,
+                "reserved_worker_stable_id": reserved_id,
+                "selected_action_token": str(
+                    kwargs.get("selected_action_token") or ""
+                ),
+                "pre_observation_id": str(
+                    kwargs.get("selected_pre_observation_id") or ""
+                ),
+                "trigger_observation_id": trigger_observation_id,
+                "post_observation_id": post_observation_id,
+                "physical_identity_inherited_from_prepare": False,
+                "physical_action_count": 1,
+                "result_candidate_count": 1,
+                "stable_business_content_signature": transcript_signature,
+                "result_screen_order": result_screen_order,
+                "binding_confirmed": bool(post_observation_id),
+            }
             payload.update(
                 {
                     "canonical_voice_action_id": action_id,
@@ -1173,7 +2559,7 @@ class FakeBridge:
                         "confirmed" if post_observation_id else "failed"
                     ),
                     "transcript_binding_method": (
-                        "continuous_target_tracking"
+                        "actual_action_result"
                         if post_observation_id
                         else "none"
                     ),
@@ -1214,6 +2600,8 @@ class FakeBridge:
                     ] if post_observation_id else []),
                     "matched_neighbor_pairs": [],
                     "native_source_message_id": None,
+                    "trigger_observation_id": trigger_observation_id,
+                    "action_result_receipt": action_result_receipt,
                     "confirmed_action_mapping": {
                         "canonical_action_id": action_id,
                         "reserved_worker_stable_id": reserved_id,
@@ -1223,6 +2611,16 @@ class FakeBridge:
                         "pre_observation_id": str(
                             kwargs.get("selected_pre_observation_id") or ""
                         ),
+                        "trigger_observation_id": (
+                            trigger_observation_id
+                        ),
+                        "physical_identity_inherited_from_prepare": False,
+                        "physical_action_count": 1,
+                        "result_candidate_count": 1,
+                        "stable_business_content_signature": (
+                            transcript_signature
+                        ),
+                        "result_screen_order": result_screen_order,
                         "binding_confirmed": bool(post_observation_id),
                         "post_observation_id": post_observation_id,
                         "derived_observation_ids": [],
@@ -1233,6 +2631,9 @@ class FakeBridge:
                 future_payload.get("observations") or []
             )
             payload["messages"] = list(future_payload.get("messages") or [])
+            payload["send_context_guard"] = dict(
+                future_payload.get("send_context_guard") or {}
+            )
             payload["target_confirmation"] = {"ok": True}
             payload["final_frame_reusable"] = True
             payload.setdefault("action_phase", "confirmed")
@@ -1385,6 +2786,9 @@ class FakeBridge:
                 payload["messages"] = list(
                     future_payload.get("messages") or []
                 )
+                payload["send_context_guard"] = dict(
+                    future_payload.get("send_context_guard") or {}
+                )
                 self.last_message_payload = dict(payload)
             journal_path_value = kwargs.get("action_journal")
             if journal_path_value:
@@ -1486,6 +2890,46 @@ class FakeBridge:
 
 
 class TaskRunnerTest(unittest.TestCase):
+    def test_v0932_new_suffix_system_errors_remain_specific(self):
+        alignment = {
+            "alignment_status": "unique",
+            "new_suffix_observation_ids": ["system-new"],
+        }
+        common = {
+            "observation_id": "system-new",
+            "row_kind": "system_message",
+            "sender_role": "system",
+            "sender_role_source": "system",
+            "message_type": "system",
+        }
+        cases = [
+            (
+                {**common, "content_clean": "", "system_classification": "unreadable"},
+                "C2_PRE_SEND_SYSTEM_CONTENT_UNREADABLE",
+            ),
+            (
+                {**common, "content_clean": "可读系统消息", "system_classification": "unresolved"},
+                "C2_PRE_SEND_SYSTEM_CLASSIFICATION_UNRESOLVED",
+            ),
+            (
+                {
+                    **common,
+                    "sender_role": "unknown",
+                    "sender_role_source": "",
+                    "content_clean": "角色不明",
+                    "system_classification": "ordinary",
+                },
+                "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED",
+            ),
+        ]
+        for observation, error_code in cases:
+            with self.subTest(error_code=error_code):
+                result = pre_send_new_suffix_validation(
+                    [observation], alignment
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error_code"], error_code)
+
     @staticmethod
     def _ai_send_observation(
         observation_id: str,
@@ -1499,6 +2943,7 @@ class TaskRunnerTest(unittest.TestCase):
         observation = {
             "schema_version": 3,
             "observation_id": observation_id,
+            "source_adapter": "win32_ocr",
             "row_kind": "text_bubble",
             "sender_role": sender_role,
             "sender_role_source": "same_row_avatar",
@@ -1509,6 +2954,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "id": observation_id,
                 "type": "text",
                 "sender_role": sender_role,
+                "source_adapter": "win32_ocr",
             },
         }
         if stable_id:
@@ -1672,68 +3118,53 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(frozen["terminal_source_keys"], [source_key])
         self.assertEqual(frozen["cached_source_keys"], [])
 
-    def test_physical_voice_aliases_merge_before_journal_creation(self):
-        observations = [
-            {
-                "observation_id": "voice-alias-a",
-                "row_kind": "voice_bubble",
-                "message_type": "voice",
-                "voice_state": "untranscribed",
-                "sender_role": "customer",
-                "voice_anchor_structural_key": "voice-structural:a",
-                "parent_voice_anchor_key": "voice-parent:shared",
-            },
-            {
-                "observation_id": "voice-alias-b",
-                "row_kind": "voice_bubble",
-                "message_type": "voice",
-                "voice_state": "untranscribed",
-                "sender_role": "customer",
-                "voice_anchor_structural_key": "voice-structural:b",
-                "parent_voice_anchor_key": "voice-parent:shared",
-            },
-        ]
-
-        collapsed = collapse_same_frame_voice_aliases(
-            observations,
-        )
-
-        self.assertEqual(len(collapsed), 1)
-        self.assertEqual(
-            collapsed[0]["_voice_action_anchor_keys"],
-            [
-                "voice-parent:shared",
-                "voice-structural:a",
-                "voice-structural:b",
+    def test_voice_journal_uses_sidecar_canonical_frame_aliases(self):
+        observation = {
+            "observation_id": "voice-canonical",
+            "row_kind": "voice_bubble",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "sender_role": "customer",
+            "voice_anchor_stable_key": "voice-stable:one",
+            "voice_anchor_structural_key": "voice-structural:one",
+            "anchor_aliases": [
+                "voice-ocr:one",
+                "voice-visual:one",
             ],
-        )
-        self.assertEqual(collapsed[0]["sender_role"], "customer")
+        }
 
-    def test_distinct_physical_voices_remain_distinct(self):
-        observations = [
+        self.assertEqual(
+            set(voice_action_journal_anchor_keys(observation)),
             {
-                "observation_id": "voice-distinct-a",
-                "row_kind": "voice_bubble",
-                "message_type": "voice",
-                "voice_state": "untranscribed",
-                "sender_role": "customer",
-                "voice_anchor_structural_key": "voice-structural:a",
+                "voice-ocr:one",
+                "voice-visual:one",
+                "voice-stable:one",
+                "voice-structural:one",
             },
-            {
-                "observation_id": "voice-distinct-b",
-                "row_kind": "voice_bubble",
-                "message_type": "voice",
-                "voice_state": "untranscribed",
-                "sender_role": "customer",
-                "voice_anchor_structural_key": "voice-structural:b",
-            },
-        ]
-
-        collapsed = collapse_same_frame_voice_aliases(
-            observations,
         )
 
-        self.assertEqual(len(collapsed), 2)
+    def test_worker_contract_accepts_distinct_sidecar_frame_targets(self):
+        payload = {
+            "observation_schema_version": 3,
+            "observations": [
+                {
+                    "observation_id": "voice-distinct-a",
+                    "row_kind": "voice_bubble",
+                    "message_type": "voice",
+                    "voice_state": "untranscribed",
+                    "voice_anchor_stable_key": "voice-stable:a",
+                },
+                {
+                    "observation_id": "voice-distinct-b",
+                    "row_kind": "voice_bubble",
+                    "message_type": "voice",
+                    "voice_state": "untranscribed",
+                    "voice_anchor_stable_key": "voice-stable:b",
+                },
+            ],
+        }
+
+        self.assertEqual(sidecar_contract_error(payload), "")
 
     def test_original_and_later_voice_failures_are_merged_not_overwritten(self):
         outcomes = merge_item_outcomes(
@@ -1878,7 +3309,7 @@ class TaskRunnerTest(unittest.TestCase):
         bridge = FakeBridge(
             RpaResult(ok=True, result_code="unused", message="unused")
         )
-        runner, _ = self.make_runner(api, bridge)
+        runner, seen = self.make_runner(api, bridge)
         binding = Binding(
             worker_id="worker-1",
             worker_token="token",
@@ -1934,6 +3365,66 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(
             list_c2_action_journal(target.conversation_id),
             [],
+        )
+
+    def test_c2_flow_finalizer_failure_still_releases_draining_flow(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-finalizer-failure",
+            worker_token="token",
+            client_instance_id="client-finalizer-failure",
+            run_status="running",
+        )
+        target = WechatReadTarget(
+            conversation_id="conv-finalizer-failure",
+            rpa_session_key="wx:rpa:v1:finalizer-failure",
+            display_name="CJFINERR1",
+            remark_code="CJFINERR1",
+            authorization_revision="revision-finalizer-failure",
+        )
+
+        with patch.object(
+            runner,
+            "_read_one_wechat_target_impl",
+            return_value={"ok": False, "error_code": "VALIDATION_ERROR"},
+        ), patch.object(
+            runner,
+            "_finalize_c2_flow_outcomes",
+            side_effect=ValueError(
+                "ITEM_OUTCOME_TERMINAL_CONFLICT:source:uat-voice"
+            ),
+        ), self.assertRaisesRegex(
+            ValueError,
+            "ITEM_OUTCOME_TERMINAL_CONFLICT",
+        ):
+            runner._read_one_wechat_target(binding, target)
+
+        self.assertIn(
+            "finish:",
+            "\n".join(api.inflight_flow_events),
+        )
+        self.assertIn(
+            "technical_failed",
+            "\n".join(api.inflight_flow_events),
+        )
+        self.assertEqual(
+            load_runtime_control().get("inflight_flow_id"),
+            None,
+        )
+        finish_event = next(
+            item
+            for item in api.inflight_flow_events
+            if item.startswith("finish:")
+        )
+        self.assertIn(":technical_failed:", finish_event)
+        self.assertTrue(
+            finish_event.endswith(":C2_FLOW_OUTCOME_FINALIZE_FAILED")
         )
 
     def test_pre_send_refresh_exception_finishes_telemetry_as_failed(self):
@@ -2067,6 +3558,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "selected_target_fingerprint": (
                     "fingerprint-voice-before-crash"
                 ),
+                "message_viewport_change_digest": "a" * 64,
                 "ui_action_performed": False,
             },
             items=[
@@ -2091,11 +3583,26 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertIsNone(ledger)
         self.assertEqual(len(unresolved), 1)
         self.assertEqual(
+            unresolved[0]["error_code"],
+            "C2_VOICE_RESULT_AMBIGUOUS",
+        )
+        self.assertEqual(
             unresolved[0]["reason"],
             "action_triggered_without_confirmed_post_alignment",
         )
         self.assertTrue(path.exists())
         self.assertEqual(action_journal_phase(path), "quarantined")
+        recovered_item = read_action_journal(path)["items"][
+            "voice-triggered-before-crash"
+        ]
+        self.assertEqual(
+            recovered_item["business_state"],
+            "technical_failed",
+        )
+        self.assertEqual(
+            recovered_item["terminal_payload"]["state"],
+            "technical_failed",
+        )
         repeated = runner._recover_physical_action_journals(target)
         self.assertEqual(len(repeated), 1)
         self.assertIsNone(
@@ -2211,6 +3718,7 @@ class TaskRunnerTest(unittest.TestCase):
                     "selected_target_fingerprint": (
                         "fingerprint-before-crash"
                     ),
+                    "message_viewport_change_digest": "a" * 64,
                     "candidate_group_count": 1,
                 },
             )
@@ -2240,6 +3748,10 @@ class TaskRunnerTest(unittest.TestCase):
         )
         unresolved = runner._recover_physical_action_journals(target)
         self.assertEqual(len(unresolved), 1)
+        self.assertEqual(
+            unresolved[0]["error_code"],
+            "C2_VOICE_RESULT_AMBIGUOUS",
+        )
         self.assertEqual(
             unresolved[0]["reason"],
             "action_triggered_without_confirmed_post_alignment",
@@ -2308,7 +3820,7 @@ class TaskRunnerTest(unittest.TestCase):
                 target.raw.setdefault(
                     "identity_checkpoint",
                     {
-                        "version": 2,
+                        "version": 3,
                         "next_sequence_floor": 1,
                         "recent_messages": [],
                     },
@@ -2724,6 +4236,11 @@ class TaskRunnerTest(unittest.TestCase):
             result = runner._run_add_friend_with_ui_lock(binding, task)
 
         self.assertTrue(result.ok)
+        self.assertEqual(
+            bridge.calibration_prepare_calls,
+            1,
+            "C1 must pass one startup calibration transaction gate",
+        )
         self.assertTrue(callable(bridge.add_friend_cancel_check))
         self.assertFalse(bridge.add_friend_cancel_check())
         binding.run_status = "paused"
@@ -2982,6 +4499,27 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertNotIn("paused", api.run_status_updates)
         self.assertEqual(binding.run_status, "running")
 
+    def test_preclick_layout_failure_does_not_pause_worker_after_failed_report(self):
+        task = Task(id="task-layout", task_type="add_friend", status="pending", phone="13800000000")
+        api = FakeApi(task)
+        bridge = FakeBridge(
+            RpaResult(
+                ok=False,
+                error_code="WECHAT_UI_LAYOUT_UNRESOLVED",
+                failure_step="window_layout_calibration",
+                message="当前帧动态布局未解析",
+            )
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
+        runner.binding = binding
+
+        runner.tick_once()
+
+        self.assertIn("fail:WECHAT_UI_LAYOUT_UNRESOLVED:window_layout_calibration", api.events)
+        self.assertNotIn("paused", api.run_status_updates)
+        self.assertEqual(binding.run_status, "running")
+
     def test_paused_worker_only_sends_heartbeat(self):
         task = Task(id="task-3", task_type="add_friend", status="pending", phone="13800000000")
         api = FakeApi(task)
@@ -3062,6 +4600,52 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertIsNone(runner._pending_run_status_sync)
         self.assertIsNone(runner.run_status_sync_error)
         self.assertEqual(api.run_status_updates[-1], "paused")
+
+    def test_faulted_is_persisted_locally_before_backend_sync(self):
+        api = FakeApi(None)
+        api.run_status_error = RuntimeError("offline")
+        runner, seen = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+
+        self.assertFalse(runner.set_run_status("faulted"))
+        self.assertEqual(runner.binding.run_status, "faulted")
+        self.assertEqual(runner._pending_run_status_sync, "faulted")
+        self.assertEqual(load_binding().run_status, "faulted")
+        self.assertTrue(
+            any("客户端故障状态" in item for item in seen["errors"])
+        )
+
+        restarted, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        with patch(
+            "chejin_worker_client.task_runner.threading.Thread"
+        ) as thread_factory:
+            thread_factory.return_value.is_alive.return_value = False
+            restarted.start(load_binding())
+
+        self.assertEqual(
+            restarted._pending_run_status_sync,
+            "faulted",
+        )
+        api.heartbeat_run_status = "running"
+        restarted.tick_once()
+        self.assertEqual(restarted.binding.run_status, "faulted")
+        self.assertNotIn("pull", api.events)
 
     def test_pause_drains_registered_flow_but_emergency_stop_cancels_it(self):
         api = FakeApi(None)
@@ -3159,32 +4743,22 @@ class TaskRunnerTest(unittest.TestCase):
                 }
             ],
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
+
+        complete_image = completed_image_process_result(
+            content="车辆外观图",
+            image_sha256="a" * 64,
+        )
 
         def settle_image(*_args, **kwargs):
             self.assertFalse(kwargs["cancel_check"]())
-            return {
-                "state": "completed",
-                "action_phase": "confirmed",
-                "business_state": "completed",
-                "business_result_confirmed": True,
-                "customer_image_understanding": {
-                    "schema_version": 1,
-                    "vision_summary": "车辆外观图",
-                },
-                "visual_bridge_input": {"summary": "车辆外观图"},
-                "transaction": {
-                    "action_phase": "confirmed",
-                    "slot_identity_confirmed": True,
-                    "image_sha256": "a" * 64,
-                },
-                "diagnostics": {"events": [], "image_persisted": False},
-            }
+            return complete_image(**kwargs)
 
         with patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
             side_effect=settle_image,
         ) as vision:
-            _payload, stats = runner._process_final_image_slots(
+            pending_payload, stats = runner._process_final_image_slots(
                 binding=binding,
                 target=target,
                 sidecar_payload=sidecar_payload,
@@ -3192,13 +4766,28 @@ class TaskRunnerTest(unittest.TestCase):
                 cancel_check=lambda: not runner._can_continue_inflight_flow(
                     read_run_id
                 ),
+                allowed_new_observation_ids={
+                    "image-observation-drain"
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id=read_run_id
                 ),
             )
 
         self.assertEqual(vision.call_count, 1)
-        self.assertEqual(stats["completed"], 1)
+        self.assertEqual(stats["completed"], 0)
+        self.assertTrue(stats["requires_final_refresh"])
+        self.assertIsInstance(
+            pending_payload.get("_pending_image_action"),
+            dict,
+        )
+        self.assertEqual(
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ),
+            [],
+        )
         self.assertFalse(runner._can_start_new_flow(binding))
 
     def test_restart_draining_flow_only_finishes_persisted_settlement(self):
@@ -3249,6 +4838,231 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(bridge.locate_payloads, [])
         self.assertEqual(bridge.sent_replies, [])
 
+    def test_restart_triggered_voice_recovers_gate_finishes_flow_and_pulls(self):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-restart-voice-journal",
+            rpa_session_key="wx:rpa:v1:restart-voice-journal",
+            display_name="CJVOICE09",
+            remark_code="CJVOICE09",
+            read_reason="recoverable_hold",
+            authorization_revision="revision-restart-voice-journal",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-voice-journal",
+            worker_token="token",
+            client_instance_id="client-restart-voice-journal",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-voice-journal"
+        action_id = "voice-restart-triggered"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        api.inflight_flow_id = flow_id
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": flow_id,
+            "flow_kind": "c2_read",
+        }
+        runner._backend_inflight_flow_state = dict(api.inflight_flow_state)
+        save_c2_state(
+            f"inflight_finish_receipt:{flow_id}",
+            {
+                "terminal_kind": "read_confirmed",
+                "conversation_id": target.conversation_id,
+                "error_code": "C2_VOICE_EXECUTE_INTERRUPTED",
+            },
+        )
+        journal_path = action_journal_path("voice", action_id)
+        initialize_action_journal(
+            journal_path,
+            action_kind="voice",
+            transaction_id=action_id,
+            conversation_id=target.conversation_id,
+            origin_read_run_id=flow_id,
+            canonical_action_id=action_id,
+            reserved_worker_stable_id="worker-message-9",
+            pre_frame_id="voice-frame-before-restart",
+            pre_action_identity_sequence=[
+                {
+                    "identity_state": "selected_action",
+                    "canonical_action_id": action_id,
+                    "reserved_worker_stable_id": "worker-message-9",
+                    "pre_observation_id": "voice-before-restart",
+                    "pre_sequence_index": 0,
+                    "sender_role": "customer",
+                    "message_type": "voice",
+                }
+            ],
+            prepare_evidence={
+                # Model the 0.9.28 journal that caused the UAT incident: the
+                # old record has physical prepare evidence but no duplicated
+                # target authorization envelope. Restart must resolve it from
+                # the existing lightweight backend authorization endpoint.
+                "pre_frame_id": "voice-frame-before-restart",
+                "selected_pre_observation_id": "voice-before-restart",
+                "selected_action_token": "voice-token-before-restart",
+                "selected_target_fingerprint": (
+                    "voice-fingerprint-before-restart"
+                ),
+                "message_viewport_change_digest": "a" * 64,
+                "candidate_group_count": 1,
+            },
+            items=[
+                {
+                    "journal_item_id": action_id,
+                    "physical_anchor_keys": ["voice-anchor-before-restart"],
+                }
+            ],
+        )
+        update_action_journal_item(
+            journal_path,
+            journal_item_id=action_id,
+            action_phase="trigger_attempted",
+            business_state="failed",
+            business_result_confirmed=False,
+            error_code="C2_VOICE_EXECUTE_INTERRUPTED",
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(action_journal_phase(journal_path), "quarantined")
+        self.assertTrue(journal_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        self.assertIn(
+            f"finish:{flow_id}:technical_failed:"
+            f"{target.conversation_id}:"
+            "C2_VOICE_RESULT_AMBIGUOUS",
+            api.inflight_flow_events,
+        )
+        self.assertIn("run_status:faulted", api.events)
+        self.assertNotIn("pull", api.events)
+        self.assertFalse(api.message_payloads)
+        self.assertEqual(bridge.locate_payloads, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_triggered_image_recovers_gate_finishes_flow_and_pulls(self):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-restart-image-journal",
+            rpa_session_key="wx:rpa:v1:restart-image-journal",
+            display_name="CJIMAGE09",
+            remark_code="CJIMAGE09",
+            read_reason="recoverable_hold",
+            authorization_revision="revision-restart-image-journal",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-image-journal",
+            worker_token="token",
+            client_instance_id="client-restart-image-journal",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-image-journal"
+        action_id = "image-restart-triggered"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        api.inflight_flow_id = flow_id
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": flow_id,
+            "flow_kind": "c2_read",
+        }
+        runner._backend_inflight_flow_state = dict(api.inflight_flow_state)
+        save_c2_state(
+            f"inflight_finish_receipt:{flow_id}",
+            {
+                "terminal_kind": "read_confirmed",
+                "conversation_id": target.conversation_id,
+                "error_code": "C2_IMAGE_EXECUTE_INTERRUPTED",
+            },
+        )
+        journal_path = action_journal_path("image", action_id)
+        initialize_action_journal(
+            journal_path,
+            action_kind="image",
+            transaction_id=action_id,
+            conversation_id=target.conversation_id,
+            origin_read_run_id=flow_id,
+            canonical_action_id=action_id,
+            reserved_worker_stable_id="worker-message-10",
+            pre_frame_id="image-frame-before-restart",
+            pre_action_identity_sequence=[
+                {
+                    "identity_state": "selected_action",
+                    "canonical_action_id": action_id,
+                    "reserved_worker_stable_id": "worker-message-10",
+                    "pre_observation_id": "image-before-restart",
+                    "pre_sequence_index": 0,
+                    "sender_role": "customer",
+                    "message_type": "image",
+                }
+            ],
+            prepare_evidence={
+                "pre_frame_id": "image-frame-before-restart",
+                "selected_pre_observation_id": "image-before-restart",
+                "selected_action_token": "image-token-before-restart",
+                "selected_target_fingerprint": (
+                    "image-fingerprint-before-restart"
+                ),
+                "candidate_group_count": 1,
+            },
+            items=[
+                {
+                    "journal_item_id": action_id,
+                    "physical_anchor_keys": ["image-anchor-before-restart"],
+                }
+            ],
+        )
+        update_action_journal_item(
+            journal_path,
+            journal_item_id=action_id,
+            action_phase="trigger_attempted",
+            business_state="failed",
+            business_result_confirmed=False,
+            error_code="C2_IMAGE_EXECUTE_INTERRUPTED",
+        )
+
+        with patch(
+            "chejin_worker_client.omniauto_vision.process_image_slot"
+        ) as vision:
+            runner.tick_once()
+
+        recovered_journal = read_action_journal(journal_path)
+        recovered_item = recovered_journal["items"][action_id]
+        self.assertEqual(
+            recovered_item["action_phase"], "trigger_attempted"
+        )
+        self.assertEqual(
+            recovered_item["error_code"],
+            "C2_IMAGE_EXECUTE_INTERRUPTED",
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        self.assertIn("run_status:faulted", api.events)
+        self.assertNotIn("pull", api.events)
+        self.assertFalse(api.message_payloads)
+        self.assertEqual(bridge.locate_payloads, [])
+        self.assertEqual(bridge.message_reads, [])
+        vision.assert_not_called()
+        self.assertEqual(bridge.sent_replies, [])
+
     def test_restart_without_finish_receipt_keeps_draining_flow(self):
         api = FakeApi(None)
         runner, _ = self.make_runner(
@@ -3279,6 +5093,2449 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(
             load_runtime_control()["inflight_flow_id"], "read-no-receipt"
         )
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_FINISH_RECEIPT_MISSING"
+                for item in read_logs(limit=20)
+            )
+        )
+
+    def test_live_flow_created_after_start_is_not_adopted_by_restart_recovery(
+        self,
+    ):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-live-flow",
+            worker_token="token",
+            client_instance_id="client-live-flow",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-live-current-process"
+        begin_runtime_flow(flow_id, "c2_read")
+        api.inflight_flow_id = flow_id
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": flow_id,
+            "flow_kind": "c2_read",
+        }
+
+        runner.tick_once()
+
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        self.assertEqual(load_runtime_control()["inflight_flow_id"], flow_id)
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(api.inflight_flow_events, [])
+        self.assertNotIn("pull", api.events)
+
+    def test_restart_local_flow_backend_empty_settles_then_pulls(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-local-only",
+            worker_token="token",
+            client_instance_id="client-restart-local-only",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-local-only"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+
+        runner.tick_once()
+
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        self.assertEqual(api.inflight_flow_events, [])
+        self.assertIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("event")
+                == "restart_orphaned_local_flow_settled"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_startup_loop_reconciles_local_only_flow_before_first_pull(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        runner.poll_interval_seconds = 0.02
+        binding = Binding(
+            worker_id="worker-startup-local-only",
+            worker_token="token",
+            client_instance_id="client-startup-local-only",
+            run_status="running",
+        )
+        flow_id = "read-startup-local-only"
+        begin_runtime_flow(flow_id, "c2_read")
+
+        try:
+            with patch(
+                "chejin_worker_client.task_runner.CONFIG",
+                replace(CONFIG, c2_enabled=False),
+            ):
+                runner.start(binding)
+                deadline = time.monotonic() + 2.0
+                while "pull" not in api.events and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        finally:
+            runner.stop()
+            if runner.thread is not None:
+                runner.thread.join(timeout=2.0)
+            if runner.thread_monitor is not None:
+                runner.thread_monitor.join(timeout=2.0)
+
+        self.assertIn("pull", api.events)
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        first_pull_index = api.events.index("pull")
+        self.assertTrue(
+            any(
+                event.startswith("heartbeat:")
+                for event in api.events[:first_pull_index]
+            ),
+            "startup must obtain backend flow state before releasing task pull",
+        )
+
+    def test_legacy_uat_journal_handoffs_once_then_releases_pull(self):
+        api = FakeApi(None)
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-legacy-uat-journal",
+            worker_token="token",
+            client_instance_id="client-legacy-uat-journal",
+            run_status="running",
+        )
+        runner.binding = binding
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.25"
+            / "voice_identity_unresolved_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path, _payload = install_legacy_action_journal(fixture)
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "running")
+        self.assertFalse(journal_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(len(api.legacy_recovery_payloads), 1)
+        self.assertEqual(
+            api.legacy_recovery_payloads[0]["resolution"],
+            "legacy_identity_unresolved_handoff",
+        )
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_legacy_not_attempted_journal_cancels_then_releases_pull(self):
+        api = FakeApi(None)
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-legacy-not-attempted",
+            worker_token="token",
+            client_instance_id="client-legacy-not-attempted",
+            run_status="running",
+        )
+        runner.binding = binding
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.30"
+            / "image_not_attempted_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path, _payload = install_legacy_action_journal(fixture)
+
+        runner.tick_once()
+
+        self.assertFalse(journal_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertEqual(
+            api.legacy_recovery_payloads[0]["resolution"],
+            "legacy_cancelled_before_trigger",
+        )
+        self.assertEqual(api.message_payloads, [])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.locate_payloads, [])
+
+    def test_legacy_proven_identity_uses_normal_fact_recovery(self):
+        api = FakeApi(None)
+        conversation_id = "legacy-conversation-proven"
+        api.read_targets = [
+            WechatReadTarget(
+                conversation_id=conversation_id,
+                rpa_session_key="wx:legacy-proven",
+                display_name="CJLEGACY",
+                remark_code="CJLEGACY",
+                read_reason="fact_settlement",
+                authorization_revision="revision-legacy-proven",
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-legacy-proven",
+            worker_token="token",
+            client_instance_id="client-legacy-proven",
+            run_status="running",
+        )
+        runner.binding = binding
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.30"
+            / "voice_proven_identity_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path, _payload = install_legacy_action_journal(fixture)
+
+        runner.tick_once()
+        runner.tick_once()
+
+        state = load_legacy_media_recovery(flow_id)
+        self.assertEqual(
+            state["decision"],
+            "legacy_proven_identity_migration",
+        )
+        self.assertEqual(state["status"], "archived")
+        self.assertFalse(journal_path.exists())
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(api.legacy_recovery_payloads, [])
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_legacy_owner_unknown_from_v0930_sqlite_records_incident(self):
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.30"
+            / "legacy_owner_unknown_worker_client.sqlite3.gz.b64"
+        )
+        database_bytes = gzip.decompress(
+            base64.b64decode(fixture.read_text(encoding="ascii"))
+        )
+        with tempfile.TemporaryDirectory(
+            prefix="chejin-legacy-sqlite-copy-"
+        ) as temporary_directory:
+            database_path = Path(temporary_directory) / "worker_client.sqlite3"
+            database_path.write_bytes(database_bytes)
+            with patch(
+                "chejin_worker_client.storage.DB_FILE",
+                database_path,
+            ):
+                try:
+                    api = FakeApi(None)
+                    bridge = FakeBridge(
+                        RpaResult(
+                            ok=True,
+                            result_code="unused",
+                            message="unused",
+                        )
+                    )
+                    runner, _ = self.make_runner(api, bridge)
+                    binding = Binding(
+                        worker_id="worker-legacy-owner-unknown",
+                        worker_token="token",
+                        client_instance_id="client-legacy-owner-unknown",
+                        run_status="running",
+                    )
+                    runner.binding = binding
+                    flow_id = "read-legacy-sqlite-owner-unknown"
+                    runner._restart_recovery_flow_id = flow_id
+
+                    runner.tick_once()
+
+                    state = load_legacy_media_recovery(flow_id)
+                    self.assertEqual(
+                        state["decision"],
+                        "legacy_owner_unknown_incident",
+                    )
+                    self.assertEqual(state["status"], "archived")
+                    self.assertIsNone(
+                        load_runtime_control()["inflight_flow_id"]
+                    )
+                    self.assertEqual(len(api.legacy_recovery_payloads), 1)
+                    self.assertIsNone(
+                        api.legacy_recovery_payloads[0]["conversation_id"]
+                    )
+                    self.assertEqual(api.message_payloads, [])
+                    self.assertIn("pull", api.events)
+                    self.assertEqual(bridge.voice_transcribes, [])
+                finally:
+                    from chejin_worker_client.incident_evidence import (
+                        stop_incident_worker,
+                    )
+
+                    stop_incident_worker(wait=True)
+
+    def test_legacy_backend_retry_keeps_running_and_reuses_decision(self):
+        api = FakeApi(None)
+        api.legacy_recovery_error = ConnectionError("backend offline")
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-legacy-retry",
+            worker_token="token",
+            client_instance_id="client-legacy-retry",
+            run_status="running",
+        )
+        runner.binding = binding
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.25"
+            / "voice_identity_unresolved_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        install_legacy_action_journal(fixture)
+
+        runner.tick_once()
+
+        first_state = load_legacy_media_recovery(flow_id)
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(first_state["status"], "retry_waiting")
+        self.assertNotIn("paused", api.run_status_updates)
+        self.assertNotIn("pull", api.events)
+        first_digest = first_state["legacy_record_digest"]
+        first_state["next_attempt_at"] = "2000-01-01T00:00:00+00:00"
+        save_c2_state(f"legacy_media_recovery_v1:{flow_id}", first_state)
+        api.legacy_recovery_error = None
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(len(api.legacy_recovery_payloads), 2)
+        self.assertEqual(
+            {
+                item["legacy_record_digest"]
+                for item in api.legacy_recovery_payloads
+            },
+            {first_digest},
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_legacy_retry_policy_distinguishes_transport_and_contract_errors(self):
+        retryable_cases = [
+            ConnectionError("offline"),
+            TimeoutError("timeout"),
+            ApiError("SERVER_ERROR", "server error", 503),
+            ApiError(
+                "RATE_LIMITED",
+                "retry later",
+                429,
+                {"retryable": True},
+            ),
+        ]
+        permanent_cases = [
+            ApiError("LEGACY_CONFLICT", "conflict", 409),
+            ApiError("BAD_REQUEST", "bad request", 400),
+            ValueError("LEGACY_MEDIA_RECOVERY_CONFIRMATION_INVALID"),
+        ]
+
+        for exc in retryable_cases:
+            with self.subTest(retryable=type(exc).__name__, code=str(exc)):
+                self.assertTrue(
+                    TaskRunner._legacy_media_error_is_retryable(exc)
+                )
+        for exc in permanent_cases:
+            with self.subTest(permanent=type(exc).__name__, code=str(exc)):
+                self.assertFalse(
+                    TaskRunner._legacy_media_error_is_retryable(exc)
+                )
+
+    def test_legacy_permanent_api_error_pauses_once_without_silent_retry(self):
+        api = FakeApi(None)
+        api.legacy_recovery_error = ApiError(
+            "LEGACY_MEDIA_RECOVERY_IDEMPOTENCY_CONFLICT",
+            "permanent conflict",
+            409,
+        )
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-legacy-permanent",
+            worker_token="token",
+            client_instance_id="client-legacy-permanent",
+            run_status="running",
+        )
+        runner.binding = binding
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.25"
+            / "voice_identity_unresolved_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path, _payload = install_legacy_action_journal(fixture)
+
+        runner.tick_once()
+        runner.tick_once()
+
+        state = load_legacy_media_recovery(flow_id)
+        self.assertEqual(state["status"], "manual_review_required")
+        self.assertEqual(
+            state["last_error"],
+            "LEGACY_MEDIA_RECOVERY_IDEMPOTENCY_CONFLICT",
+        )
+        self.assertIsNone(state["next_attempt_at"])
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(api.run_status_updates, ["paused"])
+        self.assertEqual(len(api.legacy_recovery_payloads), 1)
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_legacy_contradictory_success_response_pauses_for_review(self):
+        api = FakeApi(None)
+        api.legacy_recovery_result_override = {
+            "legacy_record_digest": "f" * 64,
+        }
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-legacy-invalid-response",
+            worker_token="token",
+            client_instance_id="client-legacy-invalid-response",
+            run_status="running",
+        )
+        runner.binding = binding
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.25"
+            / "voice_identity_unresolved_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path, _payload = install_legacy_action_journal(fixture)
+
+        runner.tick_once()
+
+        state = load_legacy_media_recovery(flow_id)
+        self.assertEqual(state["status"], "manual_review_required")
+        self.assertEqual(
+            state["last_error"],
+            "LEGACY_MEDIA_RECOVERY_CONFIRMATION_INVALID",
+        )
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(len(api.legacy_recovery_payloads), 1)
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_legacy_crash_after_backend_confirmation_does_not_report_twice(self):
+        api = FakeApi(None)
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        binding = Binding(
+            worker_id="worker-legacy-post-confirm-crash",
+            worker_token="token",
+            client_instance_id="client-legacy-post-confirm-crash",
+            run_status="running",
+        )
+        fixture = (
+            LEGACY_FIXTURE_ROOT
+            / "v0.9.25"
+            / "voice_identity_unresolved_action_journal.json"
+        )
+        fixture_payload = json.loads(fixture.read_text(encoding="utf-8"))
+        flow_id = str(fixture_payload["origin_read_run_id"])
+        begin_runtime_flow(flow_id, "c2_read")
+        journal_path, _payload = install_legacy_action_journal(fixture)
+        first_runner, _ = self.make_runner(api, bridge)
+        first_runner.binding = binding
+        first_runner._restart_recovery_flow_id = flow_id
+
+        with patch(
+            "chejin_worker_client.task_runner.archive_legacy_media_flow_records",
+            side_effect=RuntimeError("simulated crash after backend ack"),
+        ):
+            first_runner.tick_once()
+
+        self.assertEqual(
+            load_legacy_media_recovery(flow_id)["status"],
+            "backend_confirmed",
+        )
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(len(api.legacy_recovery_payloads), 1)
+        self.assertEqual(binding.run_status, "running")
+        self.assertFalse(
+            load_c2_state(first_runner._restart_recovery_fault_key(flow_id))
+        )
+
+        restarted_runner, _ = self.make_runner(api, bridge)
+        restarted_runner.binding = binding
+        restarted_runner._restart_recovery_flow_id = flow_id
+        restarted_runner.tick_once()
+
+        self.assertEqual(len(api.legacy_recovery_payloads), 1)
+        self.assertFalse(journal_path.exists())
+        self.assertEqual(
+            load_legacy_media_recovery(flow_id)["status"],
+            "archived",
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(api.message_payloads, [])
+
+    def test_restart_local_flow_missing_media_sequence_pauses_without_pull(
+        self,
+    ):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-restart-orphan-journal",
+            rpa_session_key="wx:rpa:v1:restart-orphan-journal",
+            display_name="CJORPHAN",
+            remark_code="CJORPHAN",
+            read_reason="recoverable_hold",
+            authorization_revision="revision-restart-orphan-journal",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-orphan-journal",
+            worker_token="token",
+            client_instance_id="client-restart-orphan-journal",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-orphan-journal"
+        action_id = "voice-restart-orphan-journal"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path = action_journal_path("voice", action_id)
+        initialize_action_journal(
+            journal_path,
+            action_kind="voice",
+            transaction_id=action_id,
+            conversation_id=target.conversation_id,
+            origin_read_run_id=flow_id,
+            canonical_action_id=action_id,
+            reserved_worker_stable_id="worker-message-orphan",
+            pre_frame_id="voice-frame-orphan",
+            pre_action_identity_sequence=[
+                {
+                    "identity_state": "selected_action",
+                    "canonical_action_id": action_id,
+                    "reserved_worker_stable_id": "worker-message-orphan",
+                    "pre_observation_id": "voice-before-orphan",
+                    "pre_sequence_index": 0,
+                    "sender_role": "customer",
+                    "message_type": "voice",
+                }
+            ],
+            prepare_evidence={
+                "pre_frame_id": "voice-frame-orphan",
+                "selected_pre_observation_id": "voice-before-orphan",
+                "selected_action_token": "voice-token-orphan",
+                "selected_target_fingerprint": "voice-fingerprint-orphan",
+                "message_viewport_change_digest": "a" * 64,
+                "candidate_group_count": 1,
+            },
+            items=[
+                {
+                    "journal_item_id": action_id,
+                    "physical_anchor_keys": ["voice-anchor-orphan"],
+                }
+            ],
+        )
+        update_action_journal_item(
+            journal_path,
+            journal_item_id=action_id,
+            action_phase="trigger_attempted",
+            business_state="failed",
+            business_result_confirmed=False,
+            error_code="C2_VOICE_EXECUTE_INTERRUPTED",
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(
+            action_journal_phase(journal_path),
+            "trigger_attempted",
+        )
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        self.assertEqual(runner._restart_recovery_flow_id, flow_id)
+        self.assertEqual(api.inflight_flow_events, [])
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "C2_MEDIA_FACT_RECOVERY_SEQUENCE_MISSING"
+                for item in read_logs(limit=30)
+            )
+        )
+        self.assertEqual(bridge.locate_payloads, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_local_flow_backend_empty_replays_outbox_then_pulls(
+        self,
+    ):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-orphan-outbox",
+            worker_token="token",
+            client_instance_id="client-restart-orphan-outbox",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-orphan-outbox"
+        conversation_id = "conv-restart-orphan-outbox"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        outbox_id = enqueue_c2_outbox(
+            {
+                "read_run_id": flow_id,
+                "conversation_id": conversation_id,
+                "authorization_revision": "revision-restart-orphan-outbox",
+                "messages": [],
+                "evidence": {"test_case": "restart_orphan_outbox"},
+            }
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(load_c2_outbox_entry(outbox_id)["status"], "confirmed")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+            "the restart reconciler must not clear the flow before replay settles",
+        )
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(len(api.message_payloads), 1)
+
+        runner.tick_once()
+
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        self.assertEqual(
+            load_c2_outbox_entry(outbox_id)["status"],
+            "confirmed",
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertIn("pull", api.events)
+
+    def test_restart_local_flow_backend_empty_keeps_failed_outbox_and_blocks_pull(
+        self,
+    ):
+        api = FakeApi(None)
+        api.message_ingest_error = ConnectionError("backend offline")
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-orphan-outbox-retry",
+            worker_token="token",
+            client_instance_id="client-restart-orphan-outbox-retry",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-orphan-outbox-retry"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        outbox_id = enqueue_c2_outbox(
+            {
+                "read_run_id": flow_id,
+                "conversation_id": "conv-restart-orphan-outbox-retry",
+                "authorization_revision": (
+                    "revision-restart-orphan-outbox-retry"
+                ),
+                "messages": [],
+                "evidence": {"test_case": "restart_orphan_outbox_retry"},
+            }
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        self.assertEqual(
+            load_c2_outbox_entry(outbox_id)["status"],
+            "retry_waiting",
+        )
+        self.assertNotIn("pull", api.events)
+        self.assertIsNotNone(runner._restart_recovery_flow_id)
+
+    def test_restart_sqlite_action_journal_builds_ledger_outbox_then_pulls(
+        self,
+    ):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-sqlite-action"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-sqlite-action",
+            display_name="CJSQL001",
+            remark_code="CJSQL001",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-sqlite-action",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-sqlite-action",
+            worker_token="token",
+            client_instance_id="client-restart-sqlite-action",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-sqlite-action"
+        action_id = "voice-restart-sqlite-action"
+        observation, source_key = committed_voice_recovery_observation(
+            conversation_id,
+            stable_id="worker-message-301",
+            observation_id="voice-post-restart-sqlite-action",
+            action_id=action_id,
+            content="这是结果日志恢复的语音正文",
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        checkpoint_c2_action_outcomes(
+            flow_id="c2-action-restart-sqlite",
+            conversation_id=conversation_id,
+            origin_read_run_id=flow_id,
+            outcomes=[
+                {
+                    "source_message_key": source_key,
+                    "origin_read_run_id": flow_id,
+                    "result": "completed",
+                    "evidence": {
+                        "action_kind": "voice",
+                        "sender_role": "customer",
+                    },
+                    "terminal_payload": {
+                        "state": "completed",
+                        "transcribed_message": {
+                            "content_clean": observation["content_clean"],
+                            "sender_role": "customer",
+                            "parent_voice_anchor_key": observation[
+                                "parent_voice_anchor_key"
+                            ],
+                        },
+                        "replayable_observation": observation,
+                    },
+                }
+            ],
+        )
+        self.assertIsNone(
+            load_c2_ledger_entry(conversation_id, source_key)
+        )
+
+        runner.tick_once()
+        runner.tick_once()
+
+        ledger = load_c2_ledger_entry(conversation_id, source_key)
+        self.assertEqual(ledger["ingest_state"], "confirmed")
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertNotIn(
+            "pre_send_fact_checkpoint",
+            api.message_payloads[0],
+        )
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["content"],
+            observation["content_clean"],
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_waiting_voice_ledger_builds_outbox_then_pulls(self):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-waiting-voice"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-waiting-voice",
+            display_name="CJWAIT01",
+            remark_code="CJWAIT01",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-waiting-voice",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-waiting-voice",
+            worker_token="token",
+            client_instance_id="client-restart-waiting-voice",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-waiting-voice"
+        observation, source_key = committed_voice_recovery_observation(
+            conversation_id,
+            stable_id="worker-message-302",
+            observation_id="voice-post-restart-waiting",
+            action_id="voice-restart-waiting",
+            content="这是 waiting Ledger 恢复的语音正文",
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-waiting-voice",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={
+                "state": "completed",
+                "authorization_revision": target.authorization_revision,
+                "transcribed_message": {
+                    "content_clean": observation["content_clean"],
+                    "sender_role": "customer",
+                    "parent_voice_anchor_key": observation[
+                        "parent_voice_anchor_key"
+                    ],
+                },
+                "replayable_observation": observation,
+            },
+        )
+
+        runner.tick_once()
+        runner.tick_once()
+
+        self.assertEqual(
+            load_c2_ledger_entry(conversation_id, source_key)[
+                "ingest_state"
+            ],
+            "confirmed",
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["message_type"],
+            "voice",
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_waiting_voice_transport_retry_does_not_pause(self):
+        api = FakeApi(None)
+        api.message_ingest_error = ConnectionError("backend offline")
+        conversation_id = "conv-restart-waiting-voice-retry"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-waiting-voice-retry",
+            display_name="CJWAIT02",
+            remark_code="CJWAIT02",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-waiting-voice-retry",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-waiting-voice-retry",
+            worker_token="token",
+            client_instance_id="client-restart-waiting-voice-retry",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-waiting-voice-retry"
+        observation, source_key = committed_voice_recovery_observation(
+            conversation_id,
+            stable_id="worker-message-305",
+            observation_id="voice-post-restart-waiting-retry",
+            action_id="voice-restart-waiting-retry",
+            content="这是等待后端重试的语音正文",
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-waiting-voice-retry",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={
+                "state": "completed",
+                "authorization_revision": target.authorization_revision,
+                "replayable_observation": observation,
+            },
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        with db_connection() as conn:
+            waiting = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT outbox_id, read_run_id, status
+                    FROM c2_ingest_outbox
+                    WHERE read_run_id = ?
+                    """,
+                    (flow_id,),
+                ).fetchall()
+            ]
+        self.assertEqual(len(waiting), 1)
+        self.assertEqual(waiting[0]["status"], "retry_waiting")
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_recovery_authorization_retries_then_pulls(self):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-authorization-retry"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-authorization-retry",
+            display_name="CJAUTH01",
+            remark_code="CJAUTH01",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-authorization-retry",
+        )
+        api.read_targets = [target]
+        original_authorization = api.get_wechat_read_authorization
+        authorization_attempts = 0
+
+        def flaky_authorization(*args, **kwargs):
+            nonlocal authorization_attempts
+            authorization_attempts += 1
+            if authorization_attempts == 1:
+                raise ConnectionError("temporary authorization outage")
+            return original_authorization(*args, **kwargs)
+
+        api.get_wechat_read_authorization = flaky_authorization  # type: ignore[method-assign]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-authorization-retry",
+            worker_token="token",
+            client_instance_id="client-restart-authorization-retry",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-authorization-retry"
+        observation, source_key = committed_voice_recovery_observation(
+            conversation_id,
+            stable_id="worker-message-306",
+            observation_id="voice-post-authorization-retry",
+            action_id="voice-authorization-retry",
+            content="授权恢复后继续处理",
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-authorization-retry",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={
+                "state": "completed",
+                "authorization_revision": target.authorization_revision,
+                "replayable_observation": observation,
+            },
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(api.message_payloads, [])
+
+        runner.tick_once()
+
+        self.assertGreaterEqual(authorization_attempts, 2)
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_waiting_image_ledger_builds_outbox_then_pulls(self):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-waiting-image"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-waiting-image",
+            display_name="CJIMG001",
+            remark_code="CJIMG001",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-waiting-image",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-waiting-image",
+            worker_token="token",
+            client_instance_id="client-restart-waiting-image",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-waiting-image"
+        stable_id = "worker-message-304"
+        action_id = "image-restart-waiting-action"
+        observation, source_key = committed_image_observation(
+            conversation_id=conversation_id,
+            observation_id="image-post-restart-waiting",
+            stable_id=stable_id,
+            action_id=action_id,
+            content="重启后继续结算的车辆图片",
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-waiting-image",
+            message_type="image",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={
+                "state": "completed",
+                "reason": "vision_ready",
+                "authorization_revision": target.authorization_revision,
+                "replayable_observation": observation,
+            },
+        )
+
+        with patch(
+            "chejin_worker_client.task_runner.TaskRunner._execute_one_image_slot_vision",
+            side_effect=AssertionError("restart recovery must not call Vision"),
+        ):
+            runner.tick_once()
+            runner.tick_once()
+
+        self.assertEqual(
+            load_c2_ledger_entry(conversation_id, source_key)[
+                "ingest_state"
+            ],
+            "confirmed",
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["message_type"],
+            "image",
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_confirmed_voice_journal_ingests_once_without_ui_then_pulls(
+        self,
+    ):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-confirmed-voice"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-confirmed-voice",
+            display_name="CJVOICE9",
+            remark_code="CJVOICE9",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-confirmed-voice",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-confirmed-voice",
+            worker_token="token",
+            client_instance_id="client-restart-confirmed-voice",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-confirmed-voice"
+        action_id = "voice-restart-confirmed-action"
+        reserved_id = "worker-message-303"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path = action_journal_path("voice", action_id)
+        initialize_action_journal(
+            journal_path,
+            action_kind="voice",
+            transaction_id=action_id,
+            conversation_id=conversation_id,
+            origin_read_run_id=flow_id,
+            canonical_action_id=action_id,
+            reserved_worker_stable_id=reserved_id,
+            pre_frame_id="voice-restart-confirmed-pre",
+            pre_action_identity_sequence=[
+                {
+                    "identity_state": "selected_action",
+                    "canonical_action_id": action_id,
+                    "reserved_worker_stable_id": reserved_id,
+                    "pre_observation_id": "voice-restart-confirmed-pre",
+                    "pre_sequence_index": 0,
+                    "sender_role": "customer",
+                    "message_type": "voice",
+                }
+            ],
+            prepare_evidence={
+                "authorization_revision": target.authorization_revision,
+                "remark_code": target.remark_code,
+                "rpa_session_key": target.rpa_session_key,
+                "display_name": target.display_name,
+                "read_reason": target.read_reason,
+                "pre_frame_id": "voice-restart-confirmed-pre",
+                "selected_pre_observation_id": (
+                    "voice-restart-confirmed-pre"
+                ),
+                "selected_action_token": "voice-restart-confirmed-token",
+                "selected_target_fingerprint": (
+                    "voice-restart-confirmed-fingerprint"
+                ),
+                "message_viewport_change_digest": "a" * 64,
+            },
+            items=[
+                {
+                    "journal_item_id": action_id,
+                    "physical_anchor_keys": [
+                        "voice-restart-confirmed-anchor"
+                    ],
+                }
+            ],
+        )
+        record_action_sequence_alignment(
+            journal_path,
+            {
+                "pre_sequence_source": "action_frame",
+                "pre_frame_id": "voice-restart-confirmed-pre",
+                "post_frame_id": "voice-restart-confirmed-post-frame",
+                "alignment_status": "unique",
+                "candidate_alignment_count": 1,
+                "matched_pairs": [
+                    {
+                        "identity_state": "selected_action",
+                        "worker_stable_id": reserved_id,
+                        "pre_observation_id": (
+                            "voice-restart-confirmed-pre"
+                        ),
+                        "post_observation_id": (
+                            "voice-restart-confirmed-post"
+                        ),
+                        "pre_index": 0,
+                        "post_index": 0,
+                        "match_basis": "confirmed_action",
+                    }
+                ],
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_ids": [],
+            },
+        )
+        update_action_journal_item(
+            journal_path,
+            journal_item_id=action_id,
+            action_phase="confirmed",
+            business_state="completed",
+            business_result_confirmed=True,
+            terminal_payload={
+                "state": "completed",
+                "confirmed_action_mapping": {
+                    "canonical_action_id": action_id,
+                    "reserved_worker_stable_id": reserved_id,
+                    "selected_action_token": (
+                        "voice-restart-confirmed-token"
+                    ),
+                    "pre_observation_id": (
+                        "voice-restart-confirmed-pre"
+                    ),
+                    "trigger_observation_id": (
+                        "voice-restart-confirmed-trigger"
+                    ),
+                    "post_observation_id": (
+                        "voice-restart-confirmed-post"
+                    ),
+                    "physical_identity_inherited_from_prepare": False,
+                    "physical_action_count": 1,
+                    "result_candidate_count": 1,
+                    "stable_business_content_signature": (
+                        stable_business_content_signature(
+                            {
+                                "row_kind": "voice_transcript",
+                                "sender_role": "customer",
+                                "message_type": "voice",
+                                "voice_state": "transcribed",
+                                "content_clean": (
+                                    "这是确认后崩溃的语音正文"
+                                ),
+                            }
+                        )
+                    ),
+                    "result_screen_order": 0,
+                    "binding_confirmed": True,
+                },
+                "transcribed_message": {
+                    "content_clean": "这是确认后崩溃的语音正文",
+                    "sender_role": "customer",
+                    "parent_voice_anchor_key": (
+                        "voice-restart-confirmed-anchor"
+                    ),
+                },
+            },
+        )
+
+        with patch(
+            "chejin_worker_client.task_runner.remove_action_journal",
+            side_effect=PermissionError(
+                "simulated Windows antivirus file lock"
+            ),
+        ):
+            runner.tick_once()
+
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        self.assertNotIn("pull", api.events)
+
+        runner.tick_once()
+        runner.tick_once()
+
+        self.assertFalse(journal_path.exists())
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["content"],
+            "这是确认后崩溃的语音正文",
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_confirmed_voice_repairs_waiting_failed_ledger_once(
+        self,
+    ):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-confirmed-voice-conflict"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-confirmed-voice-conflict",
+            display_name="CJRECOV1",
+            remark_code="CJRECOV1",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-confirmed-conflict",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-confirmed-conflict",
+            worker_token="token",
+            client_instance_id="client-restart-confirmed-conflict",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-confirmed-voice-conflict"
+        action_id = "voice-restart-confirmed-conflict-action"
+        stable_id = "worker-message-8306"
+        observation_id = "voice-restart-confirmed-conflict-post"
+        content = "有10万左右的二手车推荐吗？"
+        observation, source_key = committed_voice_recovery_observation(
+            conversation_id,
+            stable_id=stable_id,
+            observation_id=observation_id,
+            action_id=action_id,
+            content=content,
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path = initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id=action_id,
+            stable_id=stable_id,
+            observation_id=observation_id,
+            content=content,
+        )
+        # 0.9.45 persisted the formal action receipt in the Journal but kept
+        # the transcript snapshot in the waiting Ledger. Reproduce that exact
+        # split boundary rather than giving recovery a stronger fixture.
+        commit_action_journal_item_identity(
+            journal_path,
+            journal_item_id=action_id,
+            source_message_key=source_key,
+        )
+        update_action_journal_item(
+            journal_path,
+            journal_item_id=action_id,
+            action_phase="confirmed",
+            business_state="completed",
+            business_result_confirmed=True,
+            terminal_payload={
+                "state": "completed",
+                "error_code": None,
+                "media_action_terminal": "committed_completed",
+                "confirmed_action_mapping": dict(
+                    observation["_worker_voice_action_summary"][
+                        "confirmed_action_mapping"
+                    ]
+                ),
+                "transcribed_message": None,
+            },
+        )
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-confirmed-conflict",
+            message_type="voice",
+            terminal_state="failed",
+            ingest_state="waiting",
+            result={
+                "state": "failed",
+                "error_code": "C2_VOICE_TRANSCRIBE_FAILED",
+                "authorization_revision": (
+                    target.authorization_revision
+                ),
+                "replayable_observation": observation,
+            },
+        )
+
+        runner.tick_once()
+        runner.tick_once()
+        runner.tick_once()
+
+        ledger = load_c2_ledger_entry(conversation_id, source_key)
+        self.assertEqual(ledger["terminal_state"], "completed")
+        self.assertEqual(ledger["ingest_state"], "confirmed")
+        reconciliation = ledger["result"]["terminal_reconciliation"]
+        self.assertEqual(
+            reconciliation["basis"],
+            "confirmed_physical_action_journal",
+        )
+        self.assertEqual(
+            reconciliation["previous_result"]["error_code"],
+            "C2_VOICE_TRANSCRIBE_FAILED",
+        )
+        self.assertIsNone(ledger["result"].get("error_code"))
+        self.assertEqual(
+            ledger["result"]["authorization_revision"],
+            target.authorization_revision,
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["content"],
+            content,
+        )
+        self.assertFalse(journal_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertGreaterEqual(len(api.heartbeat_payloads), 3)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_unrepairable_terminal_conflict_faults_but_heartbeats(
+        self,
+    ):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-unrepairable-voice-conflict"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-unrepairable-conflict",
+            display_name="CJRECOV2",
+            remark_code="CJRECOV2",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-unrepairable",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, seen = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-unrepairable-conflict",
+            worker_token="token",
+            client_instance_id="client-restart-unrepairable-conflict",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-unrepairable-voice-conflict"
+        action_id = "voice-restart-unrepairable-conflict-action"
+        stable_id = "worker-message-8307"
+        observation_id = "voice-restart-unrepairable-conflict-post"
+        content = "这是已经被后端确认失败的冲突语音"
+        observation, source_key = committed_voice_recovery_observation(
+            conversation_id,
+            stable_id=stable_id,
+            observation_id=observation_id,
+            action_id=action_id,
+            content=content,
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        api.inflight_flow_id = flow_id
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": flow_id,
+            "flow_kind": "c2_read",
+            "registered_at": "2026-08-14T00:00:00+00:00",
+            "pause_requested_at": None,
+        }
+        api.heartbeat_run_status = "running"
+        api.run_status_error = ConnectionError(
+            "status endpoint temporarily offline"
+        )
+        api.finish_inflight_error = ConnectionError(
+            "finish endpoint temporarily offline"
+        )
+        journal_path = initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id=action_id,
+            stable_id=stable_id,
+            observation_id=observation_id,
+            content=content,
+        )
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-unrepairable-conflict",
+            message_type="voice",
+            terminal_state="failed",
+            ingest_state="confirmed",
+            result={
+                "state": "failed",
+                "error_code": "C2_VOICE_TRANSCRIBE_FAILED",
+                "replayable_observation": observation,
+            },
+        )
+
+        runner.poll_interval_seconds = 0.02
+        task_thread_alive_after_fault = False
+        try:
+            with patch(
+                "chejin_worker_client.task_runner.CONFIG",
+                replace(CONFIG, c2_enabled=False),
+            ):
+                runner.start(binding)
+                deadline = time.monotonic() + 2.0
+                while (
+                    len(api.heartbeat_payloads) < 3
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                task_thread_alive_after_fault = bool(
+                    runner.thread and runner.thread.is_alive()
+                )
+        finally:
+            runner.stop()
+            if runner.thread is not None:
+                runner.thread.join(timeout=2.0)
+            if runner.thread_monitor is not None:
+                runner.thread_monitor.join(timeout=2.0)
+
+        ledger = load_c2_ledger_entry(conversation_id, source_key)
+        self.assertEqual(ledger["terminal_state"], "failed")
+        self.assertEqual(ledger["ingest_state"], "confirmed")
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(binding.run_status, "faulted")
+        self.assertEqual(load_binding().run_status, "faulted")
+        self.assertEqual(runner._pending_run_status_sync, "faulted")
+        self.assertTrue(runner.run_status_sync_error)
+        self.assertTrue(seen["profiles"])
+        # The first heartbeat necessarily precedes discovery of the durable
+        # identity conflict. Every UI profile emitted after that transition
+        # must retain faulted even while both status and Flow-finalization
+        # endpoints remain offline.
+        profile_statuses = [
+            profile.run_status for profile in seen["profiles"]
+        ]
+        self.assertEqual(profile_statuses[0], "running")
+        self.assertGreaterEqual(len(profile_statuses[1:]), 2)
+        self.assertTrue(
+            all(status == "faulted" for status in profile_statuses[1:])
+        )
+        self.assertFalse(any(status == "paused" for status in profile_statuses))
+        self.assertGreaterEqual(len(api.heartbeat_payloads), 3)
+        self.assertTrue(task_thread_alive_after_fault)
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        self.assertGreaterEqual(
+            sum(
+                event.startswith(f"finish:{flow_id}:technical_failed")
+                for event in api.inflight_flow_events
+            ),
+            1,
+        )
+        fault = load_c2_state(
+            runner._restart_recovery_fault_key(flow_id)
+        )
+        self.assertEqual(
+            fault["error_code"],
+            "C2_LEDGER_TERMINAL_CONFLICT",
+        )
+        self.assertFalse(fault["wechat_action_repeated"])
+        recent_events = [
+            row.get("event") for row in read_logs(limit=50)
+        ]
+        self.assertIn("restart_recovery_technical_failed", recent_events)
+        self.assertNotIn("worker_background_thread_failed", recent_events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_confirmed_image_repairs_waiting_failed_ledger_once(
+        self,
+    ):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-confirmed-image-conflict"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-confirmed-image-conflict",
+            display_name="CJRECOV3",
+            remark_code="CJRECOV3",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-image-conflict",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-image-conflict",
+            worker_token="token",
+            client_instance_id="client-restart-image-conflict",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-confirmed-image-conflict"
+        action_id = "image-restart-confirmed-conflict-action"
+        stable_id = "worker-message-8309"
+        observation_id = "image-restart-confirmed-conflict-post"
+        _observation, source_key = committed_image_observation(
+            conversation_id=conversation_id,
+            observation_id=observation_id,
+            stable_id=stable_id,
+            action_id=action_id,
+        )
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        journal_path = initialize_confirmed_image_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id=action_id,
+            stable_id=stable_id,
+            observation_id=observation_id,
+        )
+        commit_action_journal_item_identity(
+            journal_path,
+            journal_item_id=action_id,
+            source_message_key=source_key,
+        )
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-confirmed-image-conflict",
+            message_type="image",
+            terminal_state="failed",
+            ingest_state="waiting",
+            result={
+                "state": "failed",
+                "error_code": "C2_IMAGE_PROCESS_FAILED",
+                "authorization_revision": target.authorization_revision,
+            },
+        )
+
+        with patch(
+            "chejin_worker_client.task_runner.TaskRunner._execute_one_image_slot_vision",
+            side_effect=AssertionError("restart recovery must not call Vision"),
+        ):
+            runner.tick_once()
+            runner.tick_once()
+            runner.tick_once()
+
+        ledger = load_c2_ledger_entry(conversation_id, source_key)
+        self.assertEqual(ledger["terminal_state"], "completed")
+        self.assertEqual(ledger["ingest_state"], "confirmed")
+        self.assertEqual(
+            ledger["result"]["terminal_reconciliation"]["basis"],
+            "confirmed_physical_action_journal",
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["message_type"],
+            "image",
+        )
+        self.assertFalse(journal_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertGreaterEqual(len(api.heartbeat_payloads), 3)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_orphaned_malformed_outbox_releases_flow_without_http(
+        self,
+    ):
+        api = FakeApi(None)
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-orphan-malformed-outbox",
+            worker_token="token",
+            client_instance_id="client-restart-orphan-malformed-outbox",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-orphan-malformed-outbox"
+        conversation_id = "conv-restart-orphan-malformed-outbox"
+        source_key = "source:restart-orphan-malformed-outbox"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-orphan-malformed-outbox",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={"state": "completed"},
+        )
+        outbox_id = enqueue_c2_outbox(
+            {
+                "contract_version": 3,
+                "contract_revision": "0.9.45",
+                "read_run_id": flow_id,
+                "conversation_id": conversation_id,
+                "authorization_revision": "revision-malformed-outbox",
+                "messages": [
+                    {
+                        "source_message_key": source_key,
+                        "dedupe_key": (
+                            "dedupe-restart-orphan-malformed-outbox"
+                        ),
+                        "message_type": "voice",
+                        "sender_role_hint": "customer",
+                        "content": "已形成但合同不兼容的语音事实",
+                        "item_state": "completed",
+                        "flow_state": "completed",
+                    }
+                ],
+                "evidence": {
+                    "observations": [
+                        {
+                            "observation_id": "malformed-observation",
+                            "row_kind": "voice_transcript",
+                            "sender_role": "customer",
+                            "message_type": "voice",
+                        }
+                    ],
+                    "sequence_alignment_evidence": {
+                        "pre_sequence_source": (
+                            "worker_business_viewport_continuity"
+                        ),
+                        "pre_frame_id": "",
+                        "post_frame_id": "",
+                        "alignment_status": "unique",
+                        "candidate_alignment_count": 1,
+                        "matched_pairs": [
+                            {"old_index": 0, "new_index": 0}
+                        ],
+                        "old_tail_fully_consumed": True,
+                        "new_suffix_observation_ids": [],
+                    },
+                },
+            }
+        )
+
+        runner.tick_once()
+        runner.tick_once()
+        runner.tick_once()
+
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(
+            load_c2_outbox_entry(outbox_id)["status"],
+            "capability_paused",
+        )
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertGreaterEqual(len(api.heartbeat_payloads), 3)
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_restart_split_receipt_rejects_mismatched_ledger_transcript(
+        self,
+    ):
+        conversation_id = "conv-restart-split-receipt-mismatch"
+        stable_id = "worker-message-8308"
+        action_id = "voice-restart-split-receipt-mismatch-action"
+        observation_id = "voice-restart-split-receipt-mismatch-post"
+        journal_observation, source_key = (
+            committed_voice_recovery_observation(
+                conversation_id,
+                stable_id=stable_id,
+                observation_id=observation_id,
+                action_id=action_id,
+                content="Journal确认的真实正文",
+            )
+        )
+        ledger_observation, ledger_source_key = (
+            committed_voice_recovery_observation(
+                conversation_id,
+                stable_id=stable_id,
+                observation_id=observation_id,
+                action_id=action_id,
+                content="与Journal不一致的正文",
+            )
+        )
+        self.assertEqual(source_key, ledger_source_key)
+        outcome = {
+            "result": "completed",
+            "terminal_payload": {
+                "state": "completed",
+                "confirmed_action_mapping": dict(
+                    journal_observation[
+                        "_worker_voice_action_summary"
+                    ]["confirmed_action_mapping"]
+                ),
+                "transcribed_message": None,
+            },
+        }
+
+        replayable = (
+            TaskRunner._confirmed_action_replayable_from_failed_ledger(
+                conversation_id=conversation_id,
+                source_key=source_key,
+                message_type="voice",
+                outcome=outcome,
+                existing_result={
+                    "state": "failed",
+                    "replayable_observation": ledger_observation,
+                },
+            )
+        )
+
+        self.assertIsNone(replayable)
+
+    def test_restart_two_voice_journals_use_worker_sequence_not_filename(self):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-two-voice-order"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-two-voice-order",
+            display_name="CJORDER1",
+            remark_code="CJORDER1",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-two-voice-order",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-two-voice-order",
+            worker_token="token",
+            client_instance_id="client-restart-two-voice-order",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-two-voice-order"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        first_path = initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id="voice-order-4",
+            stable_id="worker-message-401",
+            observation_id="voice-order-post-1",
+            content="第一条语音",
+        )
+        second_path = initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id="voice-order-5",
+            stable_id="worker-message-402",
+            observation_id="voice-order-post-2",
+            content="第二条语音",
+        )
+        self.assertGreater(first_path.name, second_path.name)
+
+        runner.tick_once()
+        runner.tick_once()
+
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            [
+                message["content"]
+                for message in api.message_payloads[0]["messages"]
+            ],
+            ["第一条语音", "第二条语音"],
+        )
+        self.assertFalse(first_path.exists())
+        self.assertFalse(second_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_voice_image_journals_share_worker_sequence_order(self):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-mixed-media-order"
+        target = WechatReadTarget(
+            conversation_id=conversation_id,
+            rpa_session_key="wx:rpa:v1:restart-mixed-media-order",
+            display_name="CJORDER2",
+            remark_code="CJORDER2",
+            read_reason="fact_settlement",
+            authorization_revision="revision-restart-mixed-media-order",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-mixed-media-order",
+            worker_token="token",
+            client_instance_id="client-restart-mixed-media-order",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-mixed-media-order"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        voice_path = initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id="voice-mixed-2",
+            stable_id="worker-message-501",
+            observation_id="voice-mixed-post-1",
+            content="先收到的语音",
+        )
+        image_path = initialize_confirmed_image_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id="image-mixed-4",
+            stable_id="worker-message-502",
+            observation_id="image-mixed-post-2",
+        )
+        self.assertGreater(voice_path.name, image_path.name)
+
+        with patch(
+            "chejin_worker_client.task_runner.TaskRunner._execute_one_image_slot_vision",
+            side_effect=AssertionError("restart recovery must not call Vision"),
+        ):
+            runner.tick_once()
+            runner.tick_once()
+
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            [
+                message["message_type"]
+                for message in api.message_payloads[0]["messages"]
+            ],
+            ["voice", "image"],
+        )
+        self.assertFalse(voice_path.exists())
+        self.assertFalse(image_path.exists())
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn("pull", api.events)
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_restart_duplicate_media_sequence_pauses_without_guessing(self):
+        api = FakeApi(None)
+        conversation_id = "conv-restart-media-sequence-conflict"
+        api.read_targets = [
+            WechatReadTarget(
+                conversation_id=conversation_id,
+                rpa_session_key="wx:rpa:v1:restart-media-sequence-conflict",
+                display_name="CJORDER3",
+                remark_code="CJORDER3",
+                read_reason="fact_settlement",
+                authorization_revision=(
+                    "revision-restart-media-sequence-conflict"
+                ),
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-restart-media-sequence-conflict",
+            worker_token="token",
+            client_instance_id="client-restart-media-sequence-conflict",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-media-sequence-conflict"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id="voice-sequence-conflict-1",
+            stable_id="worker-message-601",
+            observation_id="voice-sequence-conflict-post-1",
+            content="冲突语音一",
+        )
+        initialize_confirmed_voice_recovery_journal(
+            conversation_id=conversation_id,
+            flow_id=flow_id,
+            action_id="voice-sequence-conflict-2",
+            stable_id="worker-message-601",
+            observation_id="voice-sequence-conflict-post-2",
+            content="冲突语音二",
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(api.message_payloads, [])
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "C2_MEDIA_FACT_RECOVERY_SEQUENCE_CONFLICT"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_waiting_voice_without_replay_evidence_pauses_explicitly(
+        self,
+    ):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-voice-evidence-missing",
+            worker_token="token",
+            client_instance_id="client-restart-voice-evidence-missing",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-voice-evidence-missing"
+        conversation_id = "conv-restart-voice-evidence-missing"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key="source-restart-voice-evidence-missing",
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-voice-evidence-missing",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={"state": "completed"},
+        )
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            flow_id,
+        )
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "C2_MEDIA_FACT_RECOVERY_EVIDENCE_INCOMPLETE"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_backend_flow_local_empty_pauses_without_pull(self):
+        api = FakeApi(None)
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": "read-backend-only",
+            "flow_kind": "c2_read",
+        }
+        runner, seen = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-backend-only",
+            worker_token="token",
+            client_instance_id="client-restart-backend-only",
+            run_status="running",
+        )
+        runner.binding = binding
+        runner._restart_backend_probe_pending = True
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(api.run_status_updates, ["paused"])
+        self.assertNotIn("pull", api.events)
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertTrue(seen["errors"])
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_LOCAL_STATE_MISSING"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_probe_with_both_flow_states_empty_allows_pull(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-both-empty",
+            worker_token="token",
+            client_instance_id="client-restart-both-empty",
+            run_status="running",
+        )
+        runner.binding = binding
+        runner._restart_backend_probe_pending = True
+
+        runner.tick_once()
+
+        self.assertFalse(runner._restart_backend_probe_pending)
+        self.assertEqual(binding.run_status, "running")
+        self.assertIn("pull", api.events)
+
+    def test_restart_memory_pointer_without_sqlite_flow_pauses(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-pointer-missing",
+            worker_token="token",
+            client_instance_id="client-restart-pointer-missing",
+            run_status="running",
+        )
+        runner.binding = binding
+        runner._restart_recovery_flow_id = "read-restart-pointer-missing"
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_LOCAL_POINTER_MISSING"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_reconciliation_pause_never_downgrades_faulted(self):
+        api = FakeApi(None)
+        api.run_status_error = ConnectionError(
+            "status endpoint temporarily offline"
+        )
+        runner, seen = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-faulted-reconciliation",
+            worker_token="token",
+            client_instance_id="client-faulted-reconciliation",
+            run_status="running",
+        )
+        runner.binding = binding
+
+        self.assertFalse(runner.set_run_status("faulted"))
+        self.assertEqual(binding.run_status, "faulted")
+        self.assertEqual(load_binding().run_status, "faulted")
+        self.assertEqual(runner._pending_run_status_sync, "faulted")
+
+        runner._pause_for_restart_flow_reconciliation(
+            binding,
+            error_code="RUNTIME_INFLIGHT_FLOW_ID_MISMATCH",
+            message="另一个旧 Flow 对账异常。",
+            local_flow_id="read-local-faulted",
+            backend_flow_id="read-backend-different",
+        )
+
+        self.assertEqual(binding.run_status, "faulted")
+        self.assertEqual(load_binding().run_status, "faulted")
+        self.assertEqual(runner._pending_run_status_sync, "faulted")
+        self.assertTrue(runner.run_status_sync_error)
+        self.assertFalse(any("暂停接单" in item for item in seen["errors"]))
+
+        # An explicit operator request remains the only supported way out of
+        # the sticky technical fault.
+        api.run_status_error = None
+        self.assertTrue(runner.set_run_status("running"))
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(load_binding().run_status, "running")
+        self.assertIsNone(runner._pending_run_status_sync)
+
+    def test_restart_memory_and_sqlite_flow_id_mismatch_pauses(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-pointer-mismatch",
+            worker_token="token",
+            client_instance_id="client-restart-pointer-mismatch",
+            run_status="running",
+        )
+        runner.binding = binding
+        begin_runtime_flow("read-restart-sqlite", "c2_read")
+        runner._restart_recovery_flow_id = "read-restart-memory"
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            "read-restart-sqlite",
+        )
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_LOCAL_POINTER_MISMATCH"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_local_task_flow_backend_empty_pauses_and_preserves_local(
+        self,
+    ):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-task-local-only",
+            worker_token="token",
+            client_instance_id="client-restart-task-local-only",
+            run_status="running",
+        )
+        runner.binding = binding
+        begin_runtime_flow("task-restart-local-only", "task")
+        runner._restart_recovery_flow_id = "task-restart-local-only"
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            "task-restart-local-only",
+        )
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_TASK_BACKEND_STATE_MISSING"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_local_backend_flow_id_mismatch_pauses_and_preserves_local(
+        self,
+    ):
+        api = FakeApi(None)
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": "read-backend-different",
+            "flow_kind": "c2_read",
+        }
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-mismatch",
+            worker_token="token",
+            client_instance_id="client-restart-mismatch",
+            run_status="running",
+        )
+        runner.binding = binding
+        begin_runtime_flow("read-local-old", "c2_read")
+        runner._restart_recovery_flow_id = "read-local-old"
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(
+            load_runtime_control()["inflight_flow_id"],
+            "read-local-old",
+        )
+        self.assertEqual(api.run_status_updates, ["paused"])
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_FLOW_ID_MISMATCH"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_matching_flow_with_unknown_backend_status_pauses(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-status-unknown",
+            worker_token="token",
+            client_instance_id="client-restart-status-unknown",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-status-unknown"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        api.inflight_flow_state = {
+            "status": "unknown",
+            "flow_id": flow_id,
+            "flow_kind": "c2_read",
+        }
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(load_runtime_control()["inflight_flow_id"], flow_id)
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_BACKEND_STATE_INVALID"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_local_flow_with_multiple_conversations_pauses(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-scope-conflict",
+            worker_token="token",
+            client_instance_id="client-restart-scope-conflict",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-scope-conflict"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        for index in (1, 2):
+            save_c2_ledger_terminal(
+                conversation_id=f"conv-restart-scope-{index}",
+                source_message_key=f"source-restart-scope-{index}",
+                origin_read_run_id=flow_id,
+                dedupe_key=f"dedupe-restart-scope-{index}",
+                message_type="text",
+                terminal_state="completed",
+                ingest_state="confirmed",
+                result={"state": "completed"},
+            )
+
+        runner.tick_once()
+
+        self.assertEqual(binding.run_status, "paused")
+        self.assertEqual(load_runtime_control()["inflight_flow_id"], flow_id)
+        self.assertNotIn("pull", api.events)
+        self.assertTrue(
+            any(
+                item.get("error_code")
+                == "RUNTIME_INFLIGHT_LOCAL_FLOW_SCOPE_CONFLICT"
+                for item in read_logs(limit=30)
+            )
+        )
+
+    def test_restart_matching_flow_without_receipt_uses_durable_owner(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-restart-owner",
+            worker_token="token",
+            client_instance_id="client-restart-owner",
+            run_status="running",
+        )
+        runner.binding = binding
+        flow_id = "read-restart-durable-owner"
+        conversation_id = "conv-restart-durable-owner"
+        begin_runtime_flow(flow_id, "c2_read")
+        runner._restart_recovery_flow_id = flow_id
+        api.inflight_flow_id = flow_id
+        api.inflight_flow_state = {
+            "status": "active",
+            "flow_id": flow_id,
+            "flow_kind": "c2_read",
+        }
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key="source-restart-durable-owner",
+            origin_read_run_id=flow_id,
+            dedupe_key="dedupe-restart-durable-owner",
+            message_type="text",
+            terminal_state="completed",
+            ingest_state="confirmed",
+            result={"state": "completed"},
+        )
+
+        runner.tick_once()
+
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertIn(
+            f"finish:{flow_id}:read_confirmed:{conversation_id}:",
+            api.inflight_flow_events,
+        )
+        self.assertIn("pull", api.events)
 
     def test_pending_same_flow_outbox_blocks_inflight_finish(self):
         api = FakeApi(None)
@@ -3398,12 +7655,18 @@ class TaskRunnerTest(unittest.TestCase):
             display_name="CJNOFACT",
             remark_code="CJNOFACT",
             authorization_revision="revision-read-no-fact",
+            read_reason="recall_precheck",
             raw={"identity_checkpoint": identity_checkpoint()},
         )
 
         result = runner._read_one_wechat_target(binding, target)
 
         self.assertFalse(result["ok"])
+        self.assertEqual(
+            bridge.calibration_prepare_calls,
+            1,
+            "C4 recall read must reuse one startup calibration transaction gate",
+        )
         self.assertEqual(result["error_code"], "C2_MESSAGE_OCR_FAILED")
         self.assertEqual(len(api.inflight_flow_events), 2)
         self.assertTrue(
@@ -3571,6 +7834,28 @@ class TaskRunnerTest(unittest.TestCase):
 
         api.run_status_error = None
         self.assertTrue(runner.set_run_status("running"))
+        self.assertEqual(binding.run_status, "running")
+
+    def test_start_accepting_does_not_run_a_second_window_verification(self):
+        api = FakeApi(None)
+        bridge = FakeBridge(RpaResult(ok=True, result_code="unused", message="unused"))
+        bridge.preflight_payload = {
+            "ok": False,
+            "error_code": "WECHAT_UI_WINDOW_NORMALIZATION_FAILED",
+            "reason": "screen_work_area_too_small",
+        }
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="paused",
+        )
+        runner.binding = binding
+
+        self.assertTrue(runner.set_run_status("running"))
+        self.assertEqual(bridge.preflight_calls, 0)
+        self.assertEqual(api.run_status_updates, ["running"])
         self.assertEqual(binding.run_status, "running")
 
     def test_task_safe_wake_coalesces_repeated_events_into_one_followup_tick(self):
@@ -3876,11 +8161,21 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertIn("claim:task-chat", api.events)
         self.assertIn("claim_source:c2_conversation_flow:conv-1", api.events)
         self.assertIn("claim_send:reply-action-1", api.events)
-        self.assertLess(api.events.index("ingest:1"), api.events.index("claim:task-chat"))
+        self.assertNotIn("ingest:1", api.events)
+        self.assertEqual(api.message_payloads, [])
+        self.assertLess(
+            api.events.index("claim:task-chat"),
+            api.events.index("claim_send:reply-action-1"),
+        )
         self.assertEqual(bridge.sent_replies[0]["target"], "CJTEST01")
         self.assertEqual(bridge.sent_replies[0]["text"], "您好，可以继续沟通这台车。")
         self.assertEqual(bridge.sent_replies[0]["rpa_session_key"], "")
         self.assertIn("sent_ack:sent:None", api.events)
+        self.assertEqual(
+            bridge.calibration_prepare_calls,
+            1,
+            "C3 pre-send refresh must reuse one startup calibration transaction gate",
+        )
         self.assertTrue(bridge.sent_replies[0]["current_only"])
         self.assertTrue(callable(bridge.sent_replies[0]["cancel_check"]))
         self.assertEqual(
@@ -4079,8 +8374,12 @@ class TaskRunnerTest(unittest.TestCase):
 
         self.assertEqual(runner.binding.run_status, "paused")
         self.assertEqual(len(bridge.sent_replies), 1)
-        self.assertTrue(api.message_payloads)
-        self.assertEqual(api.message_payloads[0]["read_run_id"], task.id)
+        self.assertEqual(
+            api.message_payloads,
+            [],
+            "the committed checkpoint message stays in full-frame evidence "
+            "and must not be ingested again",
+        )
         self.assertIn("sent_ack:sent:None", api.events)
         self.assertIn(
             f"finish:{task.id}:task_terminal::",
@@ -4247,7 +8546,11 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(len(incident_logs), 1)
         incident_path = wait_for_incident(
             incident_logs[0]["metadata"]["incident_id"],
-            timeout=10.0,
+            # The full TaskRunner suite deliberately queues many incident
+            # packages on the same asynchronous worker.  Ten seconds is
+            # sufficient in isolation but can expire behind that legitimate
+            # queue; the production evidence behavior is unchanged.
+            timeout=30.0,
         )
         self.assertIsNotNone(incident_path)
         assert incident_path is not None
@@ -4450,7 +8753,7 @@ class TaskRunnerTest(unittest.TestCase):
             ingest_state="waiting",
             result={"state": "completed"},
         )
-        outbox_id = enqueue_c2_outbox(
+        outbox_id = enqueue_c2_outbox(with_valid_outbox_sequence_evidence(
             {
                 "read_run_id": f"read-outbox-single-flight-{time.time_ns()}",
                 "conversation_id": "conv-outbox-single-flight",
@@ -4462,7 +8765,7 @@ class TaskRunnerTest(unittest.TestCase):
                     }
                 ],
             }
-        )
+        ))
         results: list[bool] = []
         first = threading.Thread(
             target=lambda: results.append(runner._replay_c2_outbox(binding)),
@@ -4724,6 +9027,9 @@ class TaskRunnerTest(unittest.TestCase):
         task = self.make_chat_reply_task(task_id="task-chat-new-message")
         api = FakeApi(task)
         self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = []
+        api.pre_send_checkpoint_baseline_kind = "friend_welcome_empty"
+        api.pre_send_checkpoint_frame_source = "control_empty"
         bridge = FakeBridge(RpaResult(ok=True, result_code="invite_sent", message="unused"), message_sender_role="customer")
         runner, seen = self.make_runner(api, bridge)
         runner.binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
@@ -4784,7 +9090,47 @@ class TaskRunnerTest(unittest.TestCase):
         task = self.make_chat_reply_task(task_id="task-chat-stale")
         api = FakeApi(task)
         self.authorize_chat_reply_target(api)
-        bridge = FakeBridge(RpaResult(ok=True, result_code="invite_sent", message="unused"), message_sender_role="customer")
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-1",
+                sender_role="customer",
+                message_type="text",
+                content="原来的问题",
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="invite_sent", message="unused"),
+            message_sender_role="customer",
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-stale-reply-with-new-suffix",
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "existing-checkpoint-text",
+                        "source_adapter": "win32_ocr",
+                        "row_kind": "text_bubble",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": "text",
+                        "voice_state": "not_voice",
+                        "content_clean": "原来的问题",
+                    },
+                    {
+                        "schema_version": 3,
+                        "observation_id": "new-customer-text",
+                        "source_adapter": "win32_ocr",
+                        "row_kind": "text_bubble",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": "text",
+                        "voice_state": "not_voice",
+                        "content_clean": "刚刚补充的新问题",
+                    },
+                ],
+            }
+        ]
         runner, seen = self.make_runner(api, bridge)
         runner.binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
 
@@ -5094,12 +9440,18 @@ class TaskRunnerTest(unittest.TestCase):
             "processing": False,
             "decision": "send_reply",
             "updated_at": "ready",
+            "reply_action": {"id": "reply-action-1"},
             "authorization": {
                 "allowed": True,
                 "conversation_id": "conv-pre-send",
                 "authorization_revision": "revision-pre-send",
                 "read_reason": "waiting_user_reply",
             },
+            **pre_send_fact_checkpoint_response(
+                conversation_id="conv-pre-send",
+                batch_id="batch-send",
+                reply_action_id="reply-action-1",
+            ),
         }
         runner, _ = self.make_runner(api, FakeBridge(RpaResult(ok=True, result_code="unused", message="unused")))
         binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
@@ -5111,11 +9463,32 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="waiting_user_reply",
             authorization_revision="revision-pre-send",
         )
+        self_observation = {
+            "observation_id": "fresh-self-reply",
+            "row_kind": "text_bubble",
+            "sender_role": "self",
+            "message_type": "text",
+            "content_clean": "销售已回复",
+            "bubble_rect": [400, 200, 700, 250],
+        }
 
         with patch.object(
             runner,
             "_read_one_wechat_target",
-            return_value={"ok": True, "new_self_message_count": 1, "new_customer_message_count": 0, "result": {}},
+            return_value={
+                "ok": True,
+                "new_self_message_count": 1,
+                "new_customer_message_count": 0,
+                "result": {},
+                "send_context_guard": FakeBridge._send_context_guard(
+                    [self_observation]
+                ),
+                "send_identity_frame": {
+                    "contract_revision": contract_revision(),
+                    "frame_id": "send-pre:fresh-self-frame",
+                    "observations": [self_observation],
+                },
+            },
         ) as refresh:
             result = runner._wait_and_send_current_c3_batch(
                 binding=binding,
@@ -5132,6 +9505,2158 @@ class TaskRunnerTest(unittest.TestCase):
         assert kwargs["enforce_read_targets"] is True
         assert kwargs["allow_during_current_task"] is True
         assert kwargs["operation_phase"] == "pre_send_refresh"
+
+    def test_pre_send_checkpoint_terminal_voice_uses_production_flow_and_sends_once(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-voice")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-17",
+                sender_role="customer",
+                message_type="voice",
+                content="10万块钱的二手车有什么推荐的？",
+                voice_duration="5",
+                terminal_action_receipt=True,
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-pre-send-voice",
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "fresh-terminal-voice",
+                        "row_kind": "voice_transcript",
+                        "sender_role": "customer",
+                        "sender_role_source": "parent_voice",
+                        "message_type": "voice",
+                        "voice_state": "transcribed",
+                        "voice_duration": "5",
+                        "content_clean": (
+                            "10万块钱的二手车\n有什么推荐的？"
+                        ),
+                        "parent_voice_anchor_key": "fresh-voice-anchor",
+                        "source_message": {
+                            "id": "fresh-terminal-voice",
+                            "type": "voice",
+                            "sender_role": "customer",
+                            "content": (
+                                "10万块钱的二手车"
+                                "有什么推荐的？"
+                            ),
+                        },
+                    }
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-voice",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.sent_replies), 1)
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(
+            api.events.count("sent_ack:sent:None"),
+            1,
+        )
+
+    def test_pre_send_roi_role_failure_uses_same_frame_full_ocr_before_send(self):
+        task = self.make_chat_reply_task(task_id="task-roi-role-fallback")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-roi-role",
+                sender_role="customer",
+                message_type="text",
+                content="想看家用车",
+            )
+        ]
+        invalid = {
+            "frame_id": "frame-roi-role",
+            "observations": [
+                {
+                    "schema_version": 3,
+                    "observation_id": "roi-role-unknown",
+                    "row_kind": "text_bubble",
+                    "sender_role": "unknown",
+                    "sender_role_source": "unknown",
+                    "message_type": "text",
+                    "voice_state": "not_voice",
+                    "content_clean": "想看家用车",
+                    "bubble_rect": [420, 200, 700, 250],
+                    "contract_errors": ["sender_role_unconfirmed"],
+                }
+            ],
+            "pre_send_frame_reuse": {
+                "ocr_plan": {"source": "chat_fact_roi"}
+            },
+            "observation_validation_errors": [
+                {
+                    "observation_id": "roi-role-unknown",
+                    "error_codes": ["sender_role_unconfirmed"],
+                }
+            ],
+            "frame_observation": {
+                "frame_id": "frame-roi-role",
+                "screenshot_path": "/tmp/frame-roi-role.png",
+            },
+        }
+        corrected_observation = {
+            "schema_version": 3,
+            "observation_id": "full-role-customer",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "想看家用车",
+            "bubble_rect": [420, 200, 700, 250],
+        }
+        corrected = {
+            "frame_id": "frame-roi-role",
+            "observations": [corrected_observation],
+            "send_context_guard": production_send_context_guard(
+                [corrected_observation],
+                layout_ok=True,
+            ),
+            "pre_send_frame_reuse": {
+                "ocr_plan": {"source": "same_frame_full_fallback"}
+            },
+            "frame_observation": {
+                "frame_id": "frame-roi-role",
+                "screenshot_path": "/tmp/frame-roi-role.png",
+            },
+        }
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [invalid, corrected]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-roi-role-fallback",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.message_reads), 2)
+        replay_call = bridge.message_reads[1]
+        self.assertFalse(replay_call["chat_fact_roi_ocr"])
+        self.assertEqual(
+            replay_call["same_frame_full_ocr_evidence"]["frame_id"],
+            "frame-roi-role",
+        )
+        self.assertIn(
+            "contract:OMNIAUTO_OBSERVATION_CONTRACT_INVALID",
+            replay_call["same_frame_full_ocr_evidence"]["fallback_reason"],
+        )
+        self.assertEqual(len(bridge.sent_replies), 1)
+
+    def test_pre_send_roi_sequence_failure_full_ocr_same_frame_precedes_reread(self):
+        task = self.make_chat_reply_task(task_id="task-roi-sequence-fallback")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-roi-sequence",
+                sender_role="customer",
+                message_type="text",
+                content="第二条消息",
+            )
+        ]
+        omitted_observation = {
+            "schema_version": 3,
+            "observation_id": "roi-omitted-message",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "第一条消息",
+            "bubble_rect": [420, 160, 700, 210],
+        }
+        complete_observation = {
+            **omitted_observation,
+            "observation_id": "full-complete-message",
+            "content_clean": "第二条消息",
+        }
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-roi-sequence",
+                "observations": [omitted_observation],
+                "send_context_guard": production_send_context_guard(
+                    [omitted_observation],
+                    layout_ok=True,
+                ),
+                "pre_send_frame_reuse": {
+                    "ocr_plan": {"source": "chat_fact_roi"}
+                },
+                "frame_observation": {
+                    "frame_id": "frame-roi-sequence",
+                    "screenshot_path": "/tmp/frame-roi-sequence.png",
+                },
+            },
+            {
+                "frame_id": "frame-roi-sequence",
+                "observations": [complete_observation],
+                "send_context_guard": production_send_context_guard(
+                    [complete_observation],
+                    layout_ok=True,
+                ),
+                "pre_send_frame_reuse": {
+                    "ocr_plan": {"source": "same_frame_full_fallback"}
+                },
+                "frame_observation": {
+                    "frame_id": "frame-roi-sequence",
+                    "screenshot_path": "/tmp/frame-roi-sequence.png",
+                },
+            },
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-roi-sequence-fallback",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.message_reads), 2)
+        self.assertEqual(
+            bridge.message_reads[1]["same_frame_full_ocr_evidence"][
+                "frame_id"
+            ],
+            "frame-roi-sequence",
+        )
+        self.assertNotIn(
+            "pre_send_checkpoint_reread_count",
+            bridge.last_message_payload,
+        )
+        self.assertEqual(len(bridge.sent_replies), 1)
+
+    def test_formal_pre_send_roi_switch_off_keeps_worker_on_original_read(self):
+        task = self.make_chat_reply_task(task_id="task-roi-switch-off")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-roi-switch-off",
+                sender_role="customer",
+                message_type="text",
+                content="开关关闭",
+            )
+        ]
+        observation = {
+            "schema_version": 3,
+            "observation_id": "full-switch-off",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "开关关闭",
+            "bubble_rect": [420, 200, 700, 250],
+        }
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-full-switch-off",
+                "observations": [observation],
+                "send_context_guard": production_send_context_guard(
+                    [observation],
+                    layout_ok=True,
+                ),
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-roi-switch-off",
+                flow_kind="c2_read",
+            )
+        )
+
+        with patch(
+            "chejin_worker_client.task_runner.CONFIG",
+            replace(CONFIG, c3_pre_send_roi_reuse_enabled=False),
+        ):
+            result = runner._wait_and_send_current_c3_batch(
+                binding=binding,
+                target=api.read_targets[0],
+                batch_id="batch-1",
+                cancel_check=lambda: False,
+            )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.message_reads), 1)
+        self.assertFalse(bridge.message_reads[0]["chat_fact_roi_ocr"])
+        self.assertNotIn(
+            "same_frame_full_ocr_evidence",
+            bridge.message_reads[0],
+        )
+
+    def test_pre_send_roi_never_treats_three_different_messages_as_unchanged(self):
+        task = self.make_chat_reply_task(task_id="task-reread-roi-fallback")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-reread-roi",
+                sender_role="customer",
+                message_type="text",
+                content="最终完整消息",
+            )
+        ]
+
+        def observation(observation_id: str, content: str) -> dict:
+            return {
+                "schema_version": 3,
+                "observation_id": observation_id,
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "message_type": "text",
+                "voice_state": "not_voice",
+                "content_clean": content,
+                "bubble_rect": [420, 200, 700, 250],
+            }
+
+        def frame_payload(
+            frame_id: str,
+            item: dict,
+            source: str,
+        ) -> dict:
+            return {
+                "frame_id": frame_id,
+                "observations": [item],
+                "send_context_guard": production_send_context_guard(
+                    [item],
+                    layout_ok=True,
+                ),
+                "pre_send_frame_reuse": {
+                    "ocr_plan": {"source": source}
+                },
+                "frame_observation": {
+                    "frame_id": frame_id,
+                    "screenshot_path": f"/tmp/{frame_id}.png",
+                },
+            }
+
+        first_incomplete = observation("initial-roi", "初次漏识别")
+        reread_incomplete = observation("reread-roi", "重读仍漏识别")
+        final_complete = observation("reread-full", "最终完整消息")
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            frame_payload("frame-initial-roi", first_incomplete, "chat_fact_roi"),
+            frame_payload(
+                "frame-initial-roi",
+                first_incomplete,
+                "same_frame_full_fallback",
+            ),
+            frame_payload("frame-passive-roi", reread_incomplete, "chat_fact_roi"),
+            frame_payload(
+                "frame-passive-roi",
+                final_complete,
+                "same_frame_full_fallback",
+            ),
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-reread-roi-fallback",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(
+            result["error_code"],
+            "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED",
+        )
+        self.assertGreaterEqual(len(bridge.message_reads), 2)
+        self.assertEqual(
+            bridge.message_reads[1]["same_frame_full_ocr_evidence"][
+                "frame_id"
+            ],
+            "frame-initial-roi",
+        )
+        self.assertEqual(bridge.sent_replies, [])
+
+    def _assert_invalid_pre_send_layout_faults_without_action(
+        self,
+        *,
+        checkpoint_facts: list[dict],
+        observations: list[dict],
+        baseline_kind: str = "message_tail",
+        frame_source: str = "final_read",
+        guard_observations: list[dict] | None = None,
+        guard_layout_ok: bool = False,
+        reread_payload: dict | list[dict] | None = None,
+        expected_message_reads: int = 1,
+    ) -> dict:
+        task = self.make_chat_reply_task(
+            task_id="task-pre-send-invalid-layout"
+        )
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = checkpoint_facts
+        api.pre_send_checkpoint_baseline_kind = baseline_kind
+        api.pre_send_checkpoint_frame_source = frame_source
+        supplied_guard = production_send_context_guard(
+            (
+                guard_observations
+                if guard_observations is not None
+                else observations
+            ),
+            layout_ok=guard_layout_ok,
+        )
+        self.assertIs(supplied_guard.get("ok"), guard_layout_ok)
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-invalid-pre-send-layout",
+                # The Sidecar command completed, but its independent layout
+                # evidence explicitly says the chat viewport is invalid.
+                "ok": True,
+                "observations": observations,
+                "send_context_guard": supplied_guard,
+            }
+        ]
+        if reread_payload is not None:
+            rereads = (
+                reread_payload
+                if isinstance(reread_payload, list)
+                else [reread_payload]
+            )
+            bridge.get_messages_payloads.extend(
+                dict(item) for item in rereads
+            )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-pre-send-invalid-layout",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(
+            result["error_code"],
+            "C2_PRE_SEND_LAYOUT_INVALID",
+            result,
+        )
+        self.assertTrue(result["reply_task_settled"])
+        self.assertEqual(
+            len(bridge.message_reads),
+            expected_message_reads,
+        )
+        self.assertEqual(bridge.sent_replies, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(list_c2_action_journal("conv-1"), [])
+        self.assertEqual(
+            api.events.count(
+                "fail:C2_PRE_SEND_LAYOUT_INVALID:pre_send_refresh"
+            ),
+            1,
+        )
+        self.assertIn("faulted", api.run_status_updates)
+        self.assertFalse(
+            any(event.startswith("claim:") for event in api.events)
+        )
+        self.assertFalse(
+            any("handoff" in event.lower() for event in api.events)
+        )
+        return result
+
+    def test_pre_send_context_guard_requires_one_coherent_production_snapshot(self):
+        observation = {
+            "schema_version": 3,
+            "observation_id": "guard-integrity-text",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "message_type": "text",
+            "content_clean": "你好",
+            "bubble_rect": [420, 200, 700, 250],
+        }
+        valid = production_send_context_guard(
+            [observation],
+            layout_ok=True,
+        )
+        self.assertTrue(
+            _validate_pre_send_context_guard(valid, [observation])["ok"],
+            valid,
+        )
+        corruptions = {
+            "sidecar_not_ok": {**valid, "ok": False},
+            "layout_snapshot_missing": {
+                **valid,
+                "layout_snapshot_id": "",
+            },
+            "message_count_mismatch": {
+                **valid,
+                "message_count": 2,
+            },
+            "sequence_order_mismatch": {
+                **valid,
+                "sequence": [
+                    {
+                        **valid["sequence"][0],
+                        "screen_order": 7,
+                    }
+                ],
+            },
+            "digest_mismatch": {
+                **valid,
+                "sequence_sha256": "0" * 64,
+            },
+            "bottom_mismatch": {
+                **valid,
+                "bottom": None,
+            },
+        }
+        for name, guard in corruptions.items():
+            with self.subTest(name=name):
+                result = _validate_pre_send_context_guard(
+                    guard,
+                    [observation],
+                )
+                self.assertFalse(result["ok"])
+                self.assertEqual(
+                    result["error_code"],
+                    "C2_PRE_SEND_LAYOUT_INVALID",
+                )
+
+    def test_pre_send_context_guard_accepts_geometry_only_frame_drift(self):
+        baseline = {
+            "schema_version": 3,
+            "observation_id": "guard-geometry-baseline",
+            "row_kind": "system_message",
+            "sender_role": "system",
+            "message_type": "system",
+            "content_clean": "我通过了你的朋友验证请求",
+            "bubble_rect": [560, 250, 800, 280],
+        }
+        current = {
+            **baseline,
+            "observation_id": "guard-geometry-current",
+            # Deliberately cross an old 64-bucket boundary.  The frame-local
+            # observation id and geometry are diagnostics, not send facts.
+            "bubble_rect": [561, 251, 801, 281],
+        }
+        guard = production_send_context_guard(
+            [baseline],
+            layout_ok=True,
+        )
+
+        result = _validate_pre_send_context_guard(guard, [current])
+
+        self.assertTrue(result["ok"], result)
+
+    def test_pre_send_valid_guard_from_another_frame_is_rejected_before_send(self):
+        current_observation = {
+            "schema_version": 3,
+            "observation_id": "current-frame-text",
+            "source_adapter": "win32_ocr",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "新内容",
+            "bubble_rect": [420, 200, 700, 250],
+        }
+        old_guard_observation = {
+            **current_observation,
+            "observation_id": "old-frame-text",
+            "content_clean": "旧内容",
+        }
+        result = self._assert_invalid_pre_send_layout_faults_without_action(
+            checkpoint_facts=[
+                pre_send_fact(
+                    "worker-message-cross-frame",
+                    sender_role="customer",
+                    message_type="text",
+                    content="新内容",
+                )
+            ],
+            observations=[current_observation],
+            guard_observations=[old_guard_observation],
+            guard_layout_ok=True,
+        )
+        self.assertIn(
+            "send_context_guard_observations_mismatch",
+            json.dumps(result, ensure_ascii=False),
+        )
+
+    def test_pre_send_passive_reread_rechecks_invalid_layout(self):
+        initial_observation = {
+            "schema_version": 3,
+            "observation_id": "initial-old-text",
+            "source_adapter": "win32_ocr",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "旧内容",
+            "bubble_rect": [420, 200, 700, 250],
+        }
+        reread_observation = {
+            **initial_observation,
+            "observation_id": "reread-new-text",
+            "content_clean": "新内容",
+        }
+        invalid_reread_guard = production_send_context_guard(
+            [reread_observation],
+            layout_ok=False,
+        )
+        result = self._assert_invalid_pre_send_layout_faults_without_action(
+            checkpoint_facts=[
+                pre_send_fact(
+                    "worker-message-reread-layout",
+                    sender_role="customer",
+                    message_type="text",
+                    content="新内容",
+                )
+            ],
+            observations=[initial_observation],
+            guard_observations=[initial_observation],
+            guard_layout_ok=True,
+            reread_payload=[
+                {
+                    "frame_id": "frame-expanded-passive-reread-layout",
+                    "ok": True,
+                    "observations": [reread_observation],
+                    "history_load": {
+                        "ok": True,
+                        "anchor_found": True,
+                        "restored_to_latest": True,
+                    },
+                },
+                {
+                    "frame_id": "frame-invalid-passive-reread-layout",
+                    "ok": True,
+                    "observations": [reread_observation],
+                    "send_context_guard": invalid_reread_guard,
+                },
+            ],
+            expected_message_reads=3,
+        )
+        serialized = json.dumps(result, ensure_ascii=False)
+        self.assertIn("send_context_guard_not_ok", serialized)
+        self.assertNotIn(
+            "C2_PRE_SEND_MESSAGE_SEQUENCE_ALIGNMENT_FAILED",
+            serialized,
+        )
+
+    def test_pre_send_invalid_layout_blocks_ordinary_reply(self):
+        self._assert_invalid_pre_send_layout_faults_without_action(
+            checkpoint_facts=[
+                pre_send_fact(
+                    "worker-message-layout-text",
+                    sender_role="customer",
+                    message_type="text",
+                    content="你好",
+                )
+            ],
+            observations=[
+                {
+                    "schema_version": 3,
+                    "observation_id": "layout-text",
+                    "source_adapter": "win32_ocr",
+                    "row_kind": "text_bubble",
+                    "sender_role": "customer",
+                    "sender_role_source": "same_row_avatar",
+                    "message_type": "text",
+                    "voice_state": "not_voice",
+                    "content_clean": "你好",
+                    "bubble_rect": [420, 200, 700, 250],
+                }
+            ],
+        )
+
+    def test_pre_send_invalid_layout_blocks_terminal_media_equivalence(self):
+        self._assert_invalid_pre_send_layout_faults_without_action(
+            checkpoint_facts=[
+                pre_send_fact(
+                    "worker-message-layout-voice",
+                    sender_role="customer",
+                    message_type="voice",
+                    content="想看10万左右的车",
+                    voice_duration="4秒",
+                    terminal_action_receipt=True,
+                )
+            ],
+            observations=[
+                {
+                    "schema_version": 3,
+                    "observation_id": "layout-terminal-voice",
+                    "source_adapter": "win32_ocr",
+                    "row_kind": "voice_transcript",
+                    "sender_role": "customer",
+                    "sender_role_source": "parent_voice",
+                    "message_type": "voice",
+                    "voice_state": "transcribed",
+                    "voice_duration": "4s",
+                    "content_clean": "想看10万左右的车",
+                    "bubble_rect": [420, 200, 700, 250],
+                }
+            ],
+        )
+
+    def test_pre_send_invalid_layout_blocks_empty_friend_welcome(self):
+        self._assert_invalid_pre_send_layout_faults_without_action(
+            checkpoint_facts=[],
+            observations=[],
+            baseline_kind="friend_welcome_empty",
+            frame_source="control_empty",
+        )
+
+    def test_pre_send_terminal_committed_voice_fact_equivalence_sends_without_reidentity(self):
+        task = self.make_chat_reply_task(
+            task_id="task-checkpoint-terminal-voice-facts"
+        )
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-171",
+                sender_role="customer",
+                message_type="voice",
+                content="10万块钱的二手车有什么推荐的？",
+                voice_duration="4秒",
+                terminal_action_receipt=True,
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-terminal-voice-fact-equivalence",
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "fresh-terminal-voice-no-id",
+                        "row_kind": "voice_transcript",
+                        "sender_role": "customer",
+                        "sender_role_source": "parent_voice",
+                        "message_type": "voice",
+                        "voice_state": "transcribed",
+                        "voice_duration": "4s",
+                        "content_clean": (
+                            "10万块钱的二手车\n有什么推荐的？"
+                        ),
+                        "source_adapter": "win32_ocr",
+                        "source_message": {
+                            "id": "ocr-frame-local-voice",
+                            "source_adapter": "win32_ocr",
+                            "type": "voice",
+                            "sender_role": "customer",
+                        },
+                    }
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-terminal-voice-fact-equivalence",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.sent_replies), 1)
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(list_c2_action_journal("conv-1"), [])
+        serialized_guard = json.dumps(
+            bridge.sent_replies[0]["expected_context_guard"],
+            ensure_ascii=False,
+        )
+        self.assertNotIn("worker-message-171", serialized_guard)
+        self.assertNotIn("worker_stable_id", serialized_guard)
+
+    def test_pre_send_checkpoint_pure_text_initial_read_uses_production_flow(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-initial-text")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_frame_source = "initial_read"
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-18",
+                sender_role="customer",
+                message_type="text",
+                content="想看10万左右的SUV",
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-pre-send-initial-text",
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "fresh-initial-text",
+                        "row_kind": "text_bubble",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": "text",
+                        "content_clean": "想看10万左右的SUV",
+                        "source_message": {
+                            "id": "fresh-initial-text",
+                            "source_adapter": "win32_ocr",
+                            "type": "text",
+                            "sender_role": "customer",
+                            "content": "想看10万左右的SUV",
+                        },
+                    }
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-initial-text",
+                flow_kind="c2_read",
+            )
+        )
+
+        with patch(
+            "chejin_worker_client.omniauto_vision.process_image_slot"
+        ) as vision:
+            result = runner._wait_and_send_current_c3_batch(
+                binding=binding,
+                target=api.read_targets[0],
+                batch_id="batch-1",
+                cancel_check=lambda: False,
+            )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.sent_replies), 1)
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(api.events.count("sent_ack:sent:None"), 1)
+        self.assertTrue(bridge.message_reads)
+        self.assertTrue(
+            bridge.message_reads[0].get("chat_fact_roi_ocr")
+        )
+        self.assertTrue(bridge.locate_chats)
+        self.assertTrue(
+            bridge.locate_chats[0].get("chat_fact_roi_ocr")
+        )
+
+    def test_pre_send_checkpoint_terminal_image_is_not_reprocessed(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-image")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        exact_image_sha = "a" * 64
+        checkpoint_fingerprint = (
+            f"imagev2:0123456789abcdef:{exact_image_sha}"
+        )
+        current_fingerprint = (
+            f"imagev2:fedcba9876543210:{exact_image_sha}"
+        )
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-23",
+                sender_role="customer",
+                message_type="image",
+                image_fingerprint=checkpoint_fingerprint,
+                native_source_message_id="wx-native-terminal-image",
+                terminal_action_receipt=True,
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-pre-send-image",
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "fresh-terminal-image",
+                        "row_kind": "image_bubble",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": "image",
+                        "voice_state": "not_voice",
+                        "item_state": "discovered",
+                        "native_source_message_id": (
+                            "wx-native-terminal-image"
+                        ),
+                        "bubble_rect": [420, 180, 650, 320],
+                        "image_physical_anchor": {
+                            "sender_role": "customer",
+                            "bubble_visual_fingerprint": current_fingerprint,
+                            "preceding_stable_message": "",
+                            "following_stable_message": "",
+                            "occurrence_index": 0,
+                            "occurrence_count": 1,
+                        },
+                        "source_message": {
+                            "id": "fresh-terminal-image",
+                            "type": "image",
+                            "sender_role": "customer",
+                        },
+                    }
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-image",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.sent_replies), 1)
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(list_c2_action_journal("conv-1"), [])
+
+    def test_pre_send_terminal_image_without_strong_boundary_faults_without_vision(self):
+        task = self.make_chat_reply_task(
+            task_id="task-checkpoint-terminal-image-facts"
+        )
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        fingerprint = f"imagev2:0123456789abcdef:{'a' * 64}"
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-231",
+                sender_role="customer",
+                message_type="image",
+                image_fingerprint=fingerprint,
+                terminal_action_receipt=True,
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        terminal_image_frame = {
+                "frame_id": "frame-terminal-image-fact-equivalence",
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "fresh-terminal-image-no-id",
+                        "row_kind": "image_bubble",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": "image",
+                        "item_state": "completed",
+                        "bubble_rect": [420, 180, 650, 320],
+                        "image_physical_anchor": {
+                            "sender_role": "customer",
+                            "bubble_visual_fingerprint": fingerprint,
+                            "preceding_stable_message": "",
+                            "following_stable_message": "",
+                            "occurrence_index": 0,
+                            "occurrence_count": 1,
+                        },
+                        "source_adapter": "win32_ocr",
+                        "source_message": {
+                            "id": "ocr-frame-local-image",
+                            "source_adapter": "win32_ocr",
+                            "type": "image",
+                            "sender_role": "customer",
+                        },
+                    }
+                ],
+            }
+        bridge.get_messages_payloads = [
+            terminal_image_frame,
+            {
+                **copy.deepcopy(terminal_image_frame),
+                "frame_id": "frame-terminal-image-fact-equivalence-reread",
+            },
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-terminal-image-fact-equivalence",
+                flow_kind="c2_read",
+            )
+        )
+
+        with patch(
+            "chejin_worker_client.omniauto_vision.process_image_slot"
+        ) as vision:
+            result = runner._wait_and_send_current_c3_batch(
+                binding=binding,
+                target=api.read_targets[0],
+                batch_id="batch-1",
+                cancel_check=lambda: False,
+            )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(
+            result["error_code"],
+            "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS",
+            result,
+        )
+        self.assertEqual(bridge.sent_replies, [])
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(list_c2_action_journal("conv-1"), [])
+        vision.assert_not_called()
+        self.assertIn(
+            "fail:C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS:pre_send_refresh",
+            api.events,
+        )
+
+    def test_friend_welcome_empty_baseline_sends_only_while_chat_is_empty(self):
+        task = self.make_chat_reply_task(task_id="task-welcome-empty")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = []
+        api.pre_send_checkpoint_baseline_kind = "friend_welcome_empty"
+        api.pre_send_checkpoint_frame_source = "control_empty"
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-welcome-still-empty",
+                "observations": [],
+                "tail_complete": True,
+                "send_context_guard": production_send_context_guard(
+                    [],
+                    layout_ok=True,
+                ),
+            }
+        ]
+        bridge.locate_payloads = [
+            confirmed_private_target_payload("CJTEST01")
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-welcome-empty",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.sent_replies), 1)
+        self.assertEqual(
+            bridge.sent_replies[0]["expected_context_guard"]["sequence"],
+            [],
+        )
+        self.assertEqual(api.message_payloads, [])
+
+    def test_friend_welcome_empty_baseline_is_superseded_by_first_customer_message(self):
+        task = self.make_chat_reply_task(task_id="task-welcome-superseded")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = []
+        api.pre_send_checkpoint_baseline_kind = "friend_welcome_empty"
+        api.pre_send_checkpoint_frame_source = "control_empty"
+        api.message_batch_result = {
+            "batch_id": "batch-first-customer-message",
+            "batch_status": "generating",
+            "continuation": {
+                "batch_id": "batch-first-customer-message",
+                "token": "continuation-batch-first-customer-message",
+                "authorization_revision": "revision-conv-1",
+                "read_reason": "waiting_sales_reply",
+            },
+        }
+        api.message_batch_statuses = [
+            {
+                "batch_id": "batch-1",
+                "batch_status": "reply_action_created",
+                "processing": False,
+                "decision": "send_reply",
+                "updated_at": "welcome-ready",
+                "reply_action": {"id": "reply-action-1"},
+                "task": dict(task.raw),
+            },
+            {
+                "batch_id": "batch-first-customer-message",
+                "batch_status": "handoff",
+                "processing": False,
+                "decision": "handoff",
+                "updated_at": "replacement-terminal",
+            },
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-welcome-first-message",
+                "messages": [
+                    {
+                        "id": "first-customer-message",
+                        "sender_role": "customer",
+                        "type": "text",
+                        "content": "10万左右有什么车？",
+                    }
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-welcome-superseded",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["sent"])
+        self.assertEqual(bridge.sent_replies, [])
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["content"],
+            "10万左右有什么车？",
+        )
+
+    def test_claim_send_checkpoint_mismatch_faults_before_wechat_send(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-claim-mismatch")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-29",
+                sender_role="customer",
+                message_type="text",
+                content="你好",
+            )
+        ]
+
+        def replace_claim_checkpoint(_task):
+            api.pre_send_checkpoint_facts = [
+                pre_send_fact(
+                    "worker-message-29",
+                    sender_role="customer",
+                    message_type="text",
+                    content="被篡改的事实",
+                )
+            ]
+
+        api.claim_send_callback = replace_claim_checkpoint
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-claim-mismatch",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error_code"],
+            "C2_PRE_SEND_FACT_CHECKPOINT_INVALID",
+        )
+        self.assertEqual(bridge.sent_replies, [])
+        self.assertIn(
+            "sent_ack:failed:C2_PRE_SEND_FACT_CHECKPOINT_INVALID",
+            api.events,
+        )
+        self.assertEqual(runner.binding.run_status, "faulted")
+
+    def test_pre_send_same_transcript_voice_fact_equivalence_sends_without_reidentity(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-replaced")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-31",
+                sender_role="customer",
+                message_type="voice",
+                content="原来的语音",
+                voice_duration="4",
+                terminal_action_receipt=True,
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        replacement = {
+            "observations": [
+                {
+                    "schema_version": 3,
+                    "observation_id": "replacement-voice",
+                    "row_kind": "voice_transcript",
+                    "sender_role": "customer",
+                    "sender_role_source": "parent_voice",
+                    "message_type": "voice",
+                    "voice_state": "transcribed",
+                    "voice_duration": "4秒",
+                    "content_clean": "原来的语音",
+                    "parent_voice_anchor_key": "replacement-anchor",
+                    "source_message": {
+                        "id": "replacement-voice",
+                        "type": "voice",
+                        "sender_role": "customer",
+                        "content": "原来的语音",
+                    },
+                }
+            ],
+        }
+        bridge.get_messages_payloads = [
+            {**replacement, "frame_id": "frame-replaced-1"},
+            {**replacement, "frame_id": "frame-replaced-2"},
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-replaced",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["sent"])
+        self.assertEqual(len(bridge.message_reads), 1)
+        self.assertEqual(len(bridge.sent_replies), 1)
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(api.message_payloads, [])
+        self.assertIn("claim_send:reply-action-1", api.events)
+        serialized_guard = json.dumps(
+            bridge.sent_replies[0]["expected_context_guard"],
+            ensure_ascii=False,
+        )
+        self.assertNotIn("worker-message-31", serialized_guard)
+        self.assertNotIn("worker_stable_id", serialized_guard)
+
+    def test_pre_send_similar_image_without_strong_boundary_is_zero_send(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-image-replaced")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        fingerprint = f"imagev2:0123456789abcdef:{'a' * 64}"
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-32",
+                sender_role="customer",
+                message_type="image",
+                image_fingerprint=fingerprint,
+                terminal_action_receipt=True,
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        replacement = {
+            "observations": [
+                {
+                    "schema_version": 3,
+                    "observation_id": "replacement-image",
+                    "row_kind": "image_bubble",
+                    "sender_role": "customer",
+                    "sender_role_source": "same_row_avatar",
+                    "message_type": "image",
+                    "item_state": "completed",
+                    "bubble_rect": [420, 180, 650, 320],
+                    "image_physical_anchor": {
+                        "sender_role": "customer",
+                        "bubble_visual_fingerprint": fingerprint,
+                        "preceding_stable_message": "",
+                        "following_stable_message": "",
+                        "occurrence_index": 0,
+                        "occurrence_count": 1,
+                    },
+                    "source_message": {
+                        "id": "replacement-image",
+                        "source_adapter": "win32_ocr",
+                        "type": "image",
+                        "sender_role": "customer",
+                    },
+                }
+            ],
+        }
+        bridge.get_messages_payloads = [
+            {**replacement, "frame_id": "frame-image-replaced-1"},
+            {**replacement, "frame_id": "frame-image-replaced-2"},
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-image-replaced",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error_code"],
+            "C2_PRE_SEND_IMAGE_TARGET_AMBIGUOUS",
+            result,
+        )
+        # No durable/native or textual boundary exists, so the one bounded
+        # expansion cannot safely issue a scroll/read transaction.
+        self.assertEqual(len(bridge.message_reads), 1)
+        self.assertEqual(bridge.sent_replies, [])
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(list_c2_action_journal("conv-1"), [])
+        self.assertNotIn("claim_send:reply-action-1", api.events)
+
+    def test_pre_send_checkpoint_unique_text_suffix_ingests_only_new_fact(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-suffix")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-41",
+                sender_role="customer",
+                message_type="text",
+                content="原来的问题",
+            )
+        ]
+        api.message_batch_result = {
+            "batch_id": "batch-replacement",
+            "batch_status": "generating",
+            "continuation": {
+                "batch_id": "batch-replacement",
+                "token": "continuation-batch-replacement",
+                "authorization_revision": "revision-conv-1",
+                "read_reason": "waiting_sales_reply",
+            },
+        }
+        api.message_batch_statuses = [
+            {
+                "batch_id": "batch-1",
+                "batch_status": "reply_action_created",
+                "processing": False,
+                "decision": "send_reply",
+                "updated_at": "old-ready",
+                "reply_action": {"id": "reply-action-1"},
+                "task": dict(task.raw),
+            },
+            {
+                "batch_id": "batch-replacement",
+                "batch_status": "handoff",
+                "processing": False,
+                "decision": "handoff",
+                "updated_at": "replacement-terminal",
+            },
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-pre-send-suffix",
+                "messages": [
+                    {
+                        "id": "old-current-observation",
+                        "sender_role": "customer",
+                        "type": "text",
+                        "content": "原来的问题",
+                    },
+                    {
+                        "id": "new-suffix-observation",
+                        "sender_role": "customer",
+                        "type": "text",
+                        "content": "又补充了一个新问题",
+                    },
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-suffix",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["sent"])
+        self.assertEqual(result["batch"]["decision"], "handoff")
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            [
+                item["content"]
+                for item in api.message_payloads[0]["messages"]
+            ],
+            ["又补充了一个新问题"],
+        )
+        self.assertEqual(
+            [
+                item["observation_id"]
+                for item in api.message_payloads[0]["evidence"][
+                    "observations"
+                ]
+            ],
+            ["old-current-observation", "new-suffix-observation"],
+        )
+        validate_sequence_alignment_evidence(
+            api.message_payloads[0]["evidence"][
+                "sequence_alignment_evidence"
+            ],
+            post_observation_ids=[
+                "old-current-observation",
+                "new-suffix-observation",
+            ],
+        )
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_pre_send_checkpoint_new_voice_suffix_transcribes_once_and_replaces_reply(self):
+        task = self.make_chat_reply_task(task_id="task-checkpoint-voice-suffix")
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-51",
+                sender_role="customer",
+                message_type="text",
+                content="原来的问题",
+            )
+        ]
+        api.message_batch_result = {
+            "batch_id": "batch-voice-replacement",
+            "batch_status": "generating",
+            "continuation": {
+                "batch_id": "batch-voice-replacement",
+                "token": "continuation-batch-voice-replacement",
+                "authorization_revision": "revision-conv-1",
+                "read_reason": "waiting_sales_reply",
+            },
+        }
+        api.message_batch_statuses = [
+            {
+                "batch_id": "batch-1",
+                "batch_status": "reply_action_created",
+                "processing": False,
+                "decision": "send_reply",
+                "updated_at": "old-ready",
+                "reply_action": {"id": "reply-action-1"},
+                "task": dict(task.raw),
+            },
+            {
+                "batch_id": "batch-voice-replacement",
+                "batch_status": "handoff",
+                "processing": False,
+                "decision": "handoff",
+                "updated_at": "replacement-terminal",
+            },
+        ]
+        raw_voice = {
+            "id": "new-voice-suffix",
+            "source_adapter": "win32_ocr",
+            "native_source_message_id": "",
+            "type": "voice",
+            "sender_role": "customer",
+            "voice_duration": 4,
+            "voice_duration_text": '4"',
+            "content": "",
+            "voice_anchor_stable_key": "new-voice-suffix-anchor",
+            "frame_visual_id": "new-voice-suffix-frame",
+            "bubble_rect": [478, 402, 524, 427],
+            "avatar_alignment": {"role": "customer"},
+            "quality_flags": ["untranscribed_voice_placeholder"],
+        }
+        old_text = {
+            "id": "old-text-current-frame",
+            "source_adapter": "win32_ocr",
+            "native_source_message_id": "",
+            "type": "text",
+            "sender_role": "customer",
+            "content": "原来的问题",
+            "bubble_rect": [478, 320, 650, 360],
+            "avatar_alignment": {"role": "customer"},
+        }
+        sidecar = production_sidecar_module()
+        initial_observations = sidecar.build_message_observations_v3(
+            [old_text, raw_voice],
+            {
+                "detected": True,
+                "sender_role": "customer",
+                "anchor_key": "new-voice-frame-anchor",
+                "anchor_stable_key": "new-voice-suffix-anchor",
+                "anchor_structural_key": (
+                    "new-voice-suffix-structural-anchor"
+                ),
+                "bubble_rect": [478, 402, 524, 427],
+            },
+        )
+        self.assertEqual(
+            len(
+                [
+                    item
+                    for item in initial_observations
+                    if item.get("row_kind") == "voice_bubble"
+                ]
+            ),
+            1,
+        )
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-new-voice-before",
+                "messages": [old_text, raw_voice],
+                "observations": initial_observations,
+            },
+            {
+                "frame_id": "frame-new-voice-after",
+                "messages": [
+                    old_text,
+                    {
+                        **raw_voice,
+                        "id": "new-voice-suffix-transcript",
+                        "content": "我想看10万元左右的SUV",
+                    },
+                ],
+            },
+        ]
+        bridge.voice_payload = {
+            "ok": True,
+            "adapter": "mock",
+            "state": "voice_transcribe_completed",
+            "action_phase": "confirmed",
+            # This is the real Sidecar boundary: the UI action result exists,
+            # while only Worker may settle continuity and final identity.
+            "business_state": "confirmed_result_pending_continuity",
+            "business_result_confirmed": False,
+            "ui_action_performed": True,
+            "sidecar_run_id": "new-voice-suffix-action",
+            "processed_voice_anchor_keys": ["new-voice-suffix-anchor"],
+            "failed_voice_anchor_keys": [],
+            "transcribed_messages": [
+                {
+                    "content": "我想看10万元左右的SUV",
+                    "sender_role": "customer",
+                    "voice_anchor_stable_key": "new-voice-suffix-anchor",
+                }
+            ],
+            "item_action_outcomes": [
+                {
+                    "action_phase": "confirmed",
+                    "business_state": "completed",
+                    "business_result_confirmed": True,
+                    "physical_anchor_keys": ["new-voice-suffix-anchor"],
+                }
+            ],
+        }
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-voice-suffix",
+                flow_kind="c2_read",
+            )
+        )
+
+        result = runner._wait_and_send_current_c3_batch(
+            binding=binding,
+            target=api.read_targets[0],
+            batch_id="batch-1",
+            cancel_check=lambda: False,
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["sent"])
+        self.assertEqual(len(bridge.voice_transcribes), 1)
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertNotIn(
+            "pre_send_fact_checkpoint",
+            api.message_payloads[0],
+        )
+        self.assertNotIn(
+            "pre_send_fact_checkpoint",
+            bridge.message_reads[0],
+        )
+        self.assertNotIn(
+            "pre_send_fact_checkpoint",
+            bridge.voice_transcribes[0],
+        )
+        self.assertEqual(
+            [
+                (item["message_type"], item["content"])
+                for item in api.message_payloads[0]["messages"]
+            ],
+            [("voice", "我想看10万元左右的SUV")],
+        )
+        self.assertEqual(
+            len(api.message_payloads[0]["evidence"]["observations"]),
+            2,
+        )
+        validate_sequence_alignment_evidence(
+            api.message_payloads[0]["evidence"][
+                "sequence_alignment_evidence"
+            ],
+            post_observation_ids=[
+                item["observation_id"]
+                for item in api.message_payloads[0]["evidence"][
+                    "observations"
+                ]
+            ],
+        )
+        self.assertEqual(bridge.sent_replies, [])
+
+    def test_pre_send_checkpoint_mixed_voice_image_suffix_uses_full_production_flow(self):
+        task = self.make_chat_reply_task(
+            task_id="task-checkpoint-mixed-media-suffix"
+        )
+        api = FakeApi(task)
+        self.authorize_chat_reply_target(api)
+        api.read_targets[0].raw = {
+            "identity_checkpoint": {
+                "version": 2,
+                "next_sequence_floor": 62,
+                "recent_messages": [
+                    {
+                        "stable_id": "worker-message-61",
+                        "source_message_key": "source-mixed-old-text",
+                        "origin_read_run_id": "read-mixed-old-text",
+                        "sender_role": "customer",
+                        "message_type": "text",
+                        "normalized_content_hash": (
+                            normalized_content_hash("原来的问题")
+                        ),
+                    }
+                ],
+            }
+        }
+        api.pre_send_checkpoint_facts = [
+            pre_send_fact(
+                "worker-message-61",
+                sender_role="customer",
+                message_type="text",
+                content="原来的问题",
+            )
+        ]
+        api.message_batch_result = {
+            "batch_id": "batch-mixed-replacement",
+            "batch_status": "generating",
+            "continuation": {
+                "batch_id": "batch-mixed-replacement",
+                "token": "continuation-batch-mixed-replacement",
+                "authorization_revision": "revision-conv-1",
+                "read_reason": "waiting_sales_reply",
+            },
+        }
+        api.message_batch_statuses = [
+            {
+                "batch_id": "batch-1",
+                "batch_status": "reply_action_created",
+                "processing": False,
+                "decision": "send_reply",
+                "updated_at": "old-ready",
+                "reply_action": {"id": "reply-action-1"},
+                "task": dict(task.raw),
+            },
+            {
+                "batch_id": "batch-mixed-replacement",
+                "batch_status": "handoff",
+                "processing": False,
+                "decision": "handoff",
+                "updated_at": "replacement-terminal",
+            },
+        ]
+        old_text = {
+            "schema_version": 3,
+            "observation_id": "mixed-old-text",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "原来的问题",
+            "bubble_rect": [420, 100, 650, 150],
+            "source_message": {
+                "id": "mixed-old-text",
+                "type": "text",
+                "sender_role": "customer",
+                "content": "原来的问题",
+            },
+        }
+        raw_voice = {
+            "schema_version": 3,
+            "observation_id": "mixed-new-voice",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_anchor_key": "mixed-new-voice-anchor",
+            "bubble_rect": [420, 180, 650, 230],
+            "source_message": {
+                "id": "mixed-new-voice",
+                "source_adapter": "win32_ocr",
+                "native_source_message_id": "",
+                "type": "voice",
+                "sender_role": "customer",
+                "voice_duration": 4,
+                "content": "[语音] 4秒",
+                "voice_anchor_stable_key": "mixed-new-voice-anchor",
+            },
+        }
+        transcript_voice = {
+            **raw_voice,
+            "observation_id": "mixed-new-voice-transcript",
+            "row_kind": "voice_transcript",
+            "sender_role_source": "parent_voice",
+            "voice_state": "transcribed",
+            "parent_voice_anchor_key": "mixed-new-voice-anchor",
+            "content_clean": "想看看这张车的情况",
+            "source_message": {
+                **raw_voice["source_message"],
+                "id": "mixed-new-voice-transcript",
+                "content": "想看看这张车的情况",
+            },
+        }
+        image_fingerprint = "dhash64:1122334455667788"
+        raw_image = {
+            "schema_version": 3,
+            "observation_id": "mixed-new-image",
+            "row_kind": "image_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "image",
+            "voice_state": "not_voice",
+            "item_state": "discovered",
+            "frame_visual_id": "mixed-new-image-frame",
+            "bubble_rect": [420, 260, 650, 400],
+            "image_physical_anchor": {
+                "sender_role": "customer",
+                "bubble_visual_fingerprint": image_fingerprint,
+                "preceding_stable_message": "mixed-new-voice-anchor",
+                "following_stable_message": "",
+                "occurrence_index": 0,
+                "occurrence_count": 1,
+            },
+            "source_message": {
+                "id": "mixed-new-image",
+                "source_adapter": "win32_ocr",
+                "native_source_message_id": "",
+                "type": "image",
+                "sender_role": "customer",
+                "frame_visual_id": "mixed-new-image-frame",
+            },
+        }
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "frame_id": "frame-mixed-before",
+                "observations": [old_text, raw_voice, raw_image],
+            },
+            {
+                "frame_id": "frame-mixed-after-voice",
+                "observations": [old_text, transcript_voice, raw_image],
+            },
+            {
+                "frame_id": "frame-mixed-after-image",
+                "observations": [old_text, transcript_voice, raw_image],
+            },
+            {
+                "frame_id": "frame-mixed-final",
+                "observations": [old_text, transcript_voice, raw_image],
+            },
+        ]
+        bridge.voice_payload = {
+            "ok": True,
+            "adapter": "mock",
+            "state": "voice_transcribe_completed",
+            "action_phase": "confirmed",
+            # Sidecar reports only the physical result. Worker is solely
+            # responsible for continuity and durable identity settlement.
+            "business_state": "confirmed_result_pending_continuity",
+            "business_result_confirmed": False,
+            "ui_action_performed": True,
+            "sidecar_run_id": "mixed-voice-action",
+            "processed_voice_anchor_keys": ["mixed-new-voice-anchor"],
+            "failed_voice_anchor_keys": [],
+            "transcribed_messages": [
+                {
+                    "content": "想看看这张车的情况",
+                    "sender_role": "customer",
+                    "voice_anchor_stable_key": "mixed-new-voice-anchor",
+                }
+            ],
+            "item_action_outcomes": [
+                {
+                    "action_phase": "confirmed",
+                    "business_state": "completed",
+                    "business_result_confirmed": True,
+                    "physical_anchor_keys": ["mixed-new-voice-anchor"],
+                }
+            ],
+        }
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        self.assertTrue(
+            runner._start_inflight_flow(
+                binding,
+                flow_id="flow-checkpoint-mixed-suffix",
+                flow_kind="c2_read",
+            )
+        )
+        with patch(
+            "chejin_worker_client.omniauto_vision.vision_configuration_status",
+            return_value={
+                "ready": True,
+                "config": {
+                    "customer_image_understanding": {"enabled": True}
+                },
+            },
+        ), patch(
+            "chejin_worker_client.omniauto_vision.process_image_slot",
+            side_effect=completed_image_process_result(
+                content="客户发来一张车辆外观图",
+                image_sha256="a" * 64,
+                action_frame_observations=[
+                    old_text,
+                    transcript_voice,
+                    raw_image,
+                ],
+            ),
+        ) as vision:
+            result = runner._wait_and_send_current_c3_batch(
+                binding=binding,
+                target=api.read_targets[0],
+                batch_id="batch-1",
+                cancel_check=lambda: False,
+            )
+
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["sent"])
+        self.assertEqual(len(bridge.voice_transcribes), 1)
+        self.assertEqual(vision.call_count, 1)
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            [
+                item["message_type"]
+                for item in api.message_payloads[0]["messages"]
+            ],
+            ["voice", "image"],
+        )
+        self.assertEqual(
+            api.message_payloads[0]["messages"][0]["content"],
+            "想看看这张车的情况",
+        )
+        self.assertEqual(
+            [
+                item["observation_id"]
+                for item in api.message_payloads[0]["evidence"][
+                    "observations"
+                ]
+            ],
+            [
+                "mixed-old-text",
+                "mixed-new-voice-transcript",
+                "mixed-new-image",
+            ],
+        )
+        evidence = validate_sequence_alignment_evidence(
+            api.message_payloads[0]["evidence"][
+                "sequence_alignment_evidence"
+            ],
+            post_observation_ids=[
+                "mixed-old-text",
+                "mixed-new-voice-transcript",
+                "mixed-new-image",
+            ],
+        )
+        self.assertTrue(evidence["pre_frame_id"])
+        self.assertTrue(evidence["post_frame_id"])
+        self.assertTrue(evidence["matched_pairs"])
+        for pair in evidence["matched_pairs"]:
+            self.assertEqual(
+                set(pair).intersection(
+                    {
+                        "identity_state",
+                        "pre_observation_id",
+                        "post_observation_id",
+                        "pre_index",
+                        "post_index",
+                        "match_basis",
+                    }
+                ),
+                {
+                    "identity_state",
+                    "pre_observation_id",
+                    "post_observation_id",
+                    "pre_index",
+                    "post_index",
+                    "match_basis",
+                },
+            )
+        self.assertFalse(
+            any(
+                item.get("terminal_state") == "failed"
+                for item in list_c2_ledger_entries(
+                    conversation_id="conv-1"
+                )
+                if item.get("message_type") == "voice"
+            )
+        )
+        self.assertEqual(bridge.sent_replies, [])
 
     def test_c3_pre_send_refresh_failure_settles_pending_reply_before_return(self):
         task = self.make_chat_reply_task(task_id="task-pre-send-failed")
@@ -5201,6 +11726,143 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(binding.run_status, "paused")
         self.assertIn("paused", api.run_status_updates)
 
+    def test_layout_invalid_settlement_faults_worker_and_preserves_error(self):
+        task = self.make_chat_reply_task(task_id="task-layout-invalid")
+        api = FakeApi(task)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+
+        settled = runner._settle_chat_reply_context_failure_before_unlock(
+            binding,
+            task_id=task.id,
+            source_error_code="C2_PRE_SEND_LAYOUT_INVALID",
+        )
+
+        self.assertTrue(settled)
+        self.assertEqual(binding.run_status, "faulted")
+        self.assertIn("faulted", api.run_status_updates)
+        self.assertEqual(
+            api.events.count(
+                "fail:C2_PRE_SEND_LAYOUT_INVALID:pre_send_refresh"
+            ),
+            1,
+        )
+
+    def test_layout_invalid_without_reply_task_still_faults_worker(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+
+        settled = runner._settle_chat_reply_context_failure_before_unlock(
+            binding,
+            task_id="",
+            source_error_code="C2_PRE_SEND_LAYOUT_INVALID",
+        )
+
+        self.assertFalse(settled)
+        self.assertEqual(binding.run_status, "faulted")
+        self.assertIn("faulted", api.run_status_updates)
+
+    def test_specific_reidentification_error_is_not_rewritten(self):
+        task = self.make_chat_reply_task(task_id="task-role-unconfirmed")
+        api = FakeApi(task)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+
+        settled = runner._settle_chat_reply_context_failure_before_unlock(
+            binding,
+            task_id=task.id,
+            source_error_code=(
+                "C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED"
+            ),
+        )
+
+        self.assertTrue(settled)
+        self.assertEqual(binding.run_status, "running")
+        self.assertEqual(
+            api.events.count(
+                "fail:C2_PRE_SEND_MESSAGE_ROLE_UNCONFIRMED:pre_send_refresh"
+            ),
+            1,
+        )
+
+    def test_pre_send_layout_failure_uploads_nested_durable_evidence(self):
+        task = self.make_chat_reply_task(
+            task_id="task-layout-evidence-upload"
+        )
+        api = FakeApi(task)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="unused", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        evidence = {
+            "error_code": "C2_PRE_SEND_LAYOUT_INVALID",
+            "layout_evidence": {
+                "message_viewport_bounds": [],
+                "ocr_evidence": [{"text": "CJTEST01"}],
+                "screenshot_path": "C:/artifacts/layout-invalid.png",
+            },
+        }
+
+        settled = runner._settle_chat_reply_context_failure_before_unlock(
+            binding,
+            task_id=task.id,
+            source_error_code="C2_PRE_SEND_LAYOUT_INVALID",
+            evidence=evidence,
+        )
+
+        self.assertTrue(settled)
+        self.assertEqual(len(api.evidence_payloads), 1)
+        uploaded = api.evidence_payloads[0]
+        self.assertEqual(
+            uploaded["evidence_path"],
+            "C:/artifacts/layout-invalid.png",
+        )
+        self.assertEqual(
+            uploaded["metadata"]["pre_send_failure_evidence"],
+            evidence,
+        )
+
     def test_c2_visible_scan_reports_first_screen_sessions(self):
         api = FakeApi(None)
         bridge = FakeBridge(RpaResult(ok=True, result_code="invite_sent", message="unused"))
@@ -5255,6 +11917,7 @@ class TaskRunnerTest(unittest.TestCase):
         bridge = FakeBridge(RpaResult(ok=True, result_code="invite_sent", message="unused"))
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
+        runner.binding = binding
 
         runner._read_state_target_queue(binding)
 
@@ -5282,6 +11945,7 @@ class TaskRunnerTest(unittest.TestCase):
         bridge = FakeBridge(RpaResult(ok=True, result_code="invite_sent", message="unused"))
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
+        runner.binding = binding
 
         runner._read_state_target_queue(binding)
 
@@ -5540,26 +12204,19 @@ class TaskRunnerTest(unittest.TestCase):
             remark_code="CJHIS001",
             authorization_revision="revision-historical-voice-only",
         )
-        historical_source_key = worker_source_message_key(
-            historical_target,
-            identity_kind="worker_sequence",
-            identity="worker-message-7",
-        )
         historical_target.raw = {
-            "identity_checkpoint": {
-                "version": 2,
-                "next_sequence_floor": 8,
-                "recent_messages": [{
+            "identity_checkpoint": identity_checkpoint_for_facts(
+                historical_target.conversation_id,
+                [{
                     "stable_id": "worker-message-7",
-                    "source_message_key": historical_source_key,
                     "origin_read_run_id": "read-historical-voice",
                     "sender_role": "customer",
-                    "message_type": "voice",
-                    "normalized_content_hash": "",
-                    "native_source_message_id": "native-historical-voice",
-                    "frame_visual_id": "",
+                "message_type": "voice",
+                "native_source_message_id": "native-historical-voice",
+                "voice_state": "untranscribed",
                 }],
-            },
+                next_sequence_floor=8,
+            ),
         }
         historical_api.read_targets = [historical_target]
         historical_bridge = FakeBridge(
@@ -5685,13 +12342,7 @@ class TaskRunnerTest(unittest.TestCase):
             ocr_confidence=0.98,
             read_reason="waiting_user_reply",
             authorization_revision="revision-conv-1",
-            raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 1,
-                    "recent_messages": [],
-                }
-            },
+            raw={"identity_checkpoint": identity_checkpoint()},
         )
         api.read_targets = [target]
         calls = {"count": 0}
@@ -5804,12 +12455,16 @@ class TaskRunnerTest(unittest.TestCase):
                 "messages": [
                     {
                         "id": "wx-msg-text-before-voice",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
                         "type": "text",
                         "sender_role": "customer",
                         "content": "在？",
                     },
                     {
                         "id": "wx-msg-voice-raw",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
                         "type": "voice",
                         "sender_role": "customer",
                         "voice_duration": 2,
@@ -5826,12 +12481,16 @@ class TaskRunnerTest(unittest.TestCase):
                 "messages": [
                     {
                         "id": "wx-msg-text-before-voice",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
                         "type": "text",
                         "sender_role": "customer",
                         "content": "在？",
                     },
                     {
                         "id": "wx-msg-voice-text",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
                         "type": "voice",
                         "sender_role": "customer",
                         "content": "你好",
@@ -5886,6 +12545,7 @@ class TaskRunnerTest(unittest.TestCase):
             ],
         )
         self.assertEqual(bridge.voice_transcribes[0]["target_mode"], "current")
+        self.assertEqual(len(bridge.voice_transcribes), 1)
         self.assertEqual(bridge.voice_transcribes[0]["max_duration_seconds"], 240)
         self.assertEqual(bridge.message_reads[0]["target_mode"], "current")
         self.assertIn(
@@ -6072,32 +12732,29 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="recent_ai_sent",
             authorization_revision="revision-wrapped-history-full-voice",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 3,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    "conv-wrapped-history-full-voice",
+                    [
                         {
                             "stable_id": "worker-message-1",
-                            "source_message_key": "source-customer-1",
                             "origin_read_run_id": "read-history-1",
                             "sender_role": "customer",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "你好在吗"
-                            ),
+                            "content": "你好在吗",
                         },
                         {
                             "stable_id": "worker-message-2",
-                            "source_message_key": "source-ai-2",
                             "origin_read_run_id": "read-history-2",
                             "sender_role": "self",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "你好，欢迎加上好友，很高兴认识你！请问有什么可以帮您？"
+                            "content": (
+                                "你好，欢迎加上好友，很高兴认识你！"
+                                "请问有什么可以帮您？"
                             ),
                         },
                     ],
-                }
+                    next_sequence_floor=3,
+                )
             },
         )
         api.read_targets = [target]
@@ -6198,7 +12855,7 @@ class TaskRunnerTest(unittest.TestCase):
             [],
         )
 
-    def test_c2_two_same_duration_voices_are_both_transcribed_once(self):
+    def test_sidecar_two_rows_with_shared_structural_alias_reach_two_worker_actions(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-two-same-duration-voices",
@@ -6222,16 +12879,31 @@ class TaskRunnerTest(unittest.TestCase):
             visual_id: str,
             top: int,
         ) -> dict:
-            return {
+            untranscribed = content.startswith("[语音]")
+            result = {
                 "id": message_id,
+                "source_adapter": "win32_ocr",
                 "type": "voice",
                 "sender_role": "customer",
                 "voice_duration": 3,
                 "content": content,
                 "voice_anchor_stable_key": anchor,
+                # A structural alias is frame-local evidence, not a unique
+                # identity.  Two physical rows may legitimately share it
+                # while their Sidecar observations and stable anchors differ.
+                "voice_anchor_structural_key": (
+                    "voice-structural:shared-three-seconds"
+                ),
                 "frame_visual_id": visual_id,
                 "bubble_rect": [420, top, 620, top + 44],
+                "avatar_alignment": {"role": "customer"},
             }
+            if untranscribed:
+                result["voice_duration_text"] = '3"'
+                result["quality_flags"] = [
+                    "untranscribed_voice_placeholder"
+                ]
+            return result
 
         upper_pre = voice(
             "same-duration-upper-pre",
@@ -6261,19 +12933,43 @@ class TaskRunnerTest(unittest.TestCase):
             visual_id="visual-lower-expanded-transcript",
             top=320,
         )
+        sidecar = production_sidecar_module()
+
+        def production_frame(messages: list[dict]) -> dict:
+            return {
+                "messages": messages,
+                "observations": sidecar.build_message_observations_v3(
+                    messages
+                ),
+            }
+
         bridge.get_messages_payloads = [
-            {"messages": [upper_pre, lower_pre]},
-            {"messages": [upper_post, lower_pre]},
-            {"messages": [upper_post, lower_post]},
+            production_frame([upper_pre, lower_pre]),
+            production_frame([upper_pre, lower_post]),
+            production_frame([upper_post, lower_post]),
+            production_frame([upper_post, lower_post]),
         ]
-        bridge.voice_payloads = [
+        first_frame_observations = bridge.get_messages_payloads[0][
+            "observations"
+        ]
+        self.assertEqual(len(first_frame_observations), 2)
+        self.assertEqual(
             {
-                "ok": True,
-                "state": "voice_transcribe_completed",
-                "processed_voice_anchor_keys": ["same-duration-upper"],
-                "failed_voice_anchor_keys": [],
-                "transcribed_messages": [upper_post],
+                item.get("voice_anchor_key")
+                for item in first_frame_observations
             },
+            {"voice-structural:shared-three-seconds"},
+        )
+        self.assertEqual(
+            sidecar_contract_error(
+                {
+                    "observation_schema_version": 3,
+                    "observations": first_frame_observations,
+                }
+            ),
+            "",
+        )
+        bridge.voice_payloads = [
             {
                 "ok": True,
                 "state": "voice_transcribe_completed",
@@ -6281,7 +12977,27 @@ class TaskRunnerTest(unittest.TestCase):
                 "failed_voice_anchor_keys": [],
                 "transcribed_messages": [lower_post],
             },
+            {
+                "ok": True,
+                "state": "voice_transcribe_completed",
+                "processed_voice_anchor_keys": ["same-duration-upper"],
+                "failed_voice_anchor_keys": [],
+                "transcribed_messages": [upper_post],
+            },
         ]
+        original_prepare_voice_action = bridge.prepare_voice_action
+
+        def same_audit_fingerprint_prepare(**kwargs):
+            prepared = original_prepare_voice_action(**kwargs)
+            if prepared.get("state") == "voice_action_prepared":
+                prepared["selected_target_fingerprint"] = (
+                    "same-current-frame-audit-fingerprint"
+                )
+            return prepared
+
+        bridge.prepare_voice_action = (  # type: ignore[method-assign]
+            same_audit_fingerprint_prepare
+        )
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(
             worker_id="worker-1",
@@ -6299,6 +13015,16 @@ class TaskRunnerTest(unittest.TestCase):
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(bridge.voice_transcribes), 2)
+        self.assertEqual(
+            {
+                item["selected_pre_observation_id"]
+                for item in bridge.voice_transcribes
+            },
+            {
+                item["observation_id"]
+                for item in first_frame_observations
+            },
+        )
         self.assertEqual(
             len(
                 {
@@ -6481,7 +13207,7 @@ class TaskRunnerTest(unittest.TestCase):
             [],
         )
 
-    def test_same_physical_voice_has_one_journal_item_before_sidecar_action(self):
+    def test_sidecar_canonical_voice_has_one_journal_item_before_action(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-voice-alias-journal",
@@ -6530,7 +13256,7 @@ class TaskRunnerTest(unittest.TestCase):
                     "ui_action_performed": True,
                     "sidecar_run_id": "voice-alias-run",
                     "processed_voice_anchor_keys": [
-                        "voice-parent:shared"
+                        "voice-stable:a"
                     ],
                     "failed_voice_anchor_keys": [],
                     "item_action_outcomes": [
@@ -6540,10 +13266,7 @@ class TaskRunnerTest(unittest.TestCase):
                             "business_result_confirmed": True,
                             "physical_anchor_keys": [
                                 "voice-stable:a",
-                                "voice-stable:b",
                                 "voice-structural:a",
-                                "voice-structural:b",
-                                "voice-parent:shared",
                             ],
                         }
                     ],
@@ -6551,9 +13274,7 @@ class TaskRunnerTest(unittest.TestCase):
                         {
                             "content": "同一条语音只结算一次。",
                             "sender_role": "customer",
-                            "parent_voice_anchor_key": (
-                                "voice-parent:shared"
-                            ),
+                            "parent_voice_anchor_key": "voice-stable:a",
                             "voice_anchor_stable_key": "voice-stable:a",
                         }
                     ],
@@ -6567,37 +13288,39 @@ class TaskRunnerTest(unittest.TestCase):
         bridge = AliasVoiceBridge(
             RpaResult(ok=True, result_code="unused", message="unused")
         )
+        sidecar = production_sidecar_module()
+        raw_voice = {
+            "id": "voice-alias-a",
+            "source_adapter": "win32_ocr",
+            "type": "voice",
+            "sender_role": "customer",
+            "content": "",
+            "content_raw_ocr": '5"',
+            "voice_duration": 5,
+            "voice_duration_text": '5"',
+            "voice_anchor_structural_key": "voice-structural:a",
+            "bubble_rect": [478, 402, 524, 427],
+            "avatar_alignment": {"role": "customer"},
+            "quality_flags": ["untranscribed_voice_placeholder"],
+        }
+        canonical_observations = sidecar.build_message_observations_v3(
+            [raw_voice],
+            {
+                "detected": True,
+                "sender_role": "customer",
+                "anchor_key": "voice-frame:a",
+                "anchor_stable_key": "voice-stable:a",
+                "anchor_structural_key": "voice-structural:a",
+                "bubble_rect": [478, 402, 524, 427],
+            },
+        )
+        self.assertEqual(len(canonical_observations), 1)
         initial = bridge._contractual_message_payload(
             {
-                "messages": [
-                    {
-                        "id": "voice-alias-a",
-                        "type": "voice",
-                        "sender_role": "customer",
-                        "content": '[语音] 5"',
-                        "voice_anchor_stable_key": "voice-stable:a",
-                        "voice_anchor_structural_key": (
-                            "voice-structural:a"
-                        ),
-                    }
-                ]
+                "messages": [raw_voice],
+                "observations": canonical_observations,
             }
         )
-        first = initial["observations"][0]
-        first["parent_voice_anchor_key"] = "voice-parent:shared"
-        first["voice_anchor_structural_key"] = "voice-structural:a"
-        second = json.loads(json.dumps(first))
-        second["observation_id"] = "voice-alias-b"
-        second["voice_anchor_key"] = "voice-stable:b"
-        second["voice_anchor_structural_key"] = "voice-structural:b"
-        second["source_message"]["id"] = "voice-alias-b"
-        second["source_message"]["voice_anchor_stable_key"] = (
-            "voice-stable:b"
-        )
-        second["source_message"]["voice_anchor_structural_key"] = (
-            "voice-structural:b"
-        )
-        initial["observations"].append(second)
         bridge.get_messages_payloads = [
             initial,
             {
@@ -6644,6 +13367,7 @@ class TaskRunnerTest(unittest.TestCase):
                 ),
             },
         )
+        self.assertEqual(len(bridge.voice_transcribes), 1)
         self.assertEqual(len(observed_journals), 1)
         journal_items = observed_journals[0]["items"]
         self.assertEqual(len(journal_items), 1)
@@ -6651,11 +13375,9 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(
             set(only_item["physical_anchor_keys"]),
             {
+                "voice-frame:a",
                 "voice-stable:a",
-                "voice-stable:b",
                 "voice-structural:a",
-                "voice-structural:b",
-                "voice-parent:shared",
             },
         )
         voice_ledger = list_c2_ledger_entries(
@@ -6692,29 +13414,27 @@ class TaskRunnerTest(unittest.TestCase):
             "voice_anchor_key": "voice:customer:2:bottom:1",
             "native_source_message_id": "native-voice-old",
             "source_message": {"voice_anchor_stable_key": "voice:customer:2:bottom:1"},
-            "_worker_stable_id": "worker-message-1",
         }
-        voice_observation = attach_native_committed_identity(
-            voice_observation,
-            worker_stable_id="worker-message-1",
-            native_source_message_id="native-voice-old",
-        )
-        old_source_key = voice_observation_source_key(target, voice_observation)
         old_read_run_id = "read-confirmed-old-voice"
-        target.raw["identity_checkpoint"] = {
-            "version": 2,
-            "next_sequence_floor": 2,
-            "recent_messages": [{
-                "stable_id": "worker-message-1",
-                "source_message_key": old_source_key,
-                "origin_read_run_id": old_read_run_id,
-                "sender_role": "customer",
-                "message_type": "voice",
-                "normalized_content_hash": "",
-                "native_source_message_id": "native-voice-old",
-                "frame_visual_id": "",
-            }],
-        }
+        target.raw["identity_checkpoint"] = identity_checkpoint_for_facts(
+            target.conversation_id,
+            [
+                {
+                    "stable_id": "worker-message-1",
+                    "origin_read_run_id": old_read_run_id,
+                    "sender_role": "customer",
+                    "message_type": "voice",
+                    "voice_state": "untranscribed",
+                    "native_source_message_id": "native-voice-old",
+                }
+            ],
+            next_sequence_floor=2,
+        )
+        old_source_key = str(
+            target.raw["identity_checkpoint"]["recent_messages"][0][
+                "source_message_key"
+            ]
+        )
         save_c2_ledger_terminal(
             conversation_id=target.conversation_id,
             source_message_key=old_source_key,
@@ -6900,28 +13620,20 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="waiting_user_reply",
             authorization_revision=authorization_revision,
         )
-        target.raw["identity_checkpoint"] = {
-            "version": 2,
-            "next_sequence_floor": 2,
-            "recent_messages": [
+        target.raw["identity_checkpoint"] = identity_checkpoint_for_facts(
+            target.conversation_id,
+            [
                 {
                     "stable_id": "worker-message-1",
-                    "source_message_key": worker_source_message_key(
-                        target,
-                        identity_kind="worker_sequence",
-                        identity="worker-message-1",
-                    ),
                     "origin_read_run_id": "read-first-round",
                     "sender_role": "customer",
                     "message_type": "text",
-                    "normalized_content_hash": (
-                        normalized_content_hash("你好")
-                    ),
-                    "native_source_message_id": "",
-                    "frame_visual_id": "",
+                    "content": "你好",
+                    "native_source_message_id": "native-old-hello",
                 }
             ],
-        }
+            next_sequence_floor=2,
+        )
         api.read_targets = [target]
         bridge = FakeBridge(
             RpaResult(ok=True, result_code="unused", message="unused")
@@ -6934,6 +13646,7 @@ class TaskRunnerTest(unittest.TestCase):
                         "type": "text",
                         "sender_role": "customer",
                         "content": "你好",
+                        "native_source_message_id": "native-old-hello",
                         "bubble_rect": [420, 100, 650, 140],
                     },
                     {
@@ -7033,7 +13746,7 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(len(api.message_payloads), 1)
         self.assertEqual(api.message_payloads[0]["contract_sha256"], contract_sha256())
 
-    def test_c2_partial_voice_ingests_success_gates_customer_failure_and_skips_retry(self):
+    def test_c2_partial_voice_result_faults_without_partial_ingest_or_retry(self):
         api = FakeApi(None)
         api.read_targets = [
             WechatReadTarget(
@@ -7109,6 +13822,7 @@ class TaskRunnerTest(unittest.TestCase):
         }
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
+        runner.binding = binding
 
         runner._read_state_target_queue(binding)
 
@@ -7119,78 +13833,16 @@ class TaskRunnerTest(unittest.TestCase):
                 "messages",
                 "voice_prepare",
                 "voice_transcribe",
-                "voice_prepare",
-                "voice_transcribe",
             ],
         )
-        self.assertIn("ingest:2", api.events)
-        self.assertEqual(len(api.message_payloads[0]["messages"]), 2)
-        completed_voice = next(
-            item
-            for item in api.message_payloads[0]["messages"]
-            if item["item_state"] == "completed"
-        )
-        failed_voice = next(
-            item
-            for item in api.message_payloads[0]["messages"]
-            if item["item_state"] == "failed"
-        )
-        self.assertEqual(completed_voice["content"], "果然掉在更衣柜里了。")
+        self.assertIn("faulted", api.run_status_updates)
+        self.assertEqual(api.message_payloads, [])
         self.assertEqual(
-            completed_voice["raw_payload"]["voice_transcription_meta"]["state"],
-            "voice_transcribe_completed",
+            list_c2_ledger_entries("conv-1", message_type="voice"),
+            [],
         )
-        self.assertEqual(failed_voice["message_type"], "voice")
-        self.assertEqual(failed_voice["sender_role_hint"], "customer")
-        self.assertIsNone(failed_voice["content"])
-        self.assertEqual(failed_voice["flow_state"], "failed")
-        self.assertIn(
-            "C2_VOICE_TRANSCRIBE_FAILED",
-            api.message_payloads[0]["evidence"]["flow_gate_errors"],
-        )
-        self.assertEqual(
-            api.message_payloads[0]["evidence"]["flow_gate_details"],
-            [
-                {
-                    "error_code": "C2_VOICE_TRANSCRIBE_FAILED",
-                    "position_source": "failed_voice_visual_top",
-                    "subject_sender_role": "customer",
-                    "min_screen_order": 2,
-                    "max_screen_order": 2,
-                }
-            ],
-        )
-        failed_source_key = failed_voice["source_message_key"]
-        failed_ledger = load_c2_ledger_entry("conv-1", failed_source_key)
-        self.assertEqual(failed_ledger["terminal_state"], "failed")
-        self.assertEqual(failed_ledger["ingest_state"], "confirmed")
 
-        runner.c2_read_failure_cooldowns.clear()
-        runner.c2_read_success_cooldowns.clear()
-        bridge.c2_operation_order.clear()
-        bridge.get_messages_payloads = [
-            {
-                "messages": [
-                    {
-                        "id": "voice-customer-ok",
-                        "type": "voice",
-                        "sender_role": "customer",
-                        "content": "果然掉在更衣柜里了。",
-                        "voice_anchor_stable_key": "voice-customer-ok",
-                    },
-                    {
-                        "id": "voice-customer-failed",
-                        "type": "voice",
-                        "sender_role": "customer",
-                        "content": '[语音] 6"',
-                    },
-                ]
-            },
-        ]
-        runner._read_state_target_queue(binding)
-        self.assertNotIn("voice_transcribe", bridge.c2_operation_order)
-
-    def test_c2_partial_sales_voice_is_persisted_as_human_intervention_fact(self):
+    def test_c2_partial_sales_voice_faults_without_business_fact(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-partial-sales",
@@ -7272,43 +13924,21 @@ class TaskRunnerTest(unittest.TestCase):
             enforce_read_targets=True,
         )
 
-        self.assertTrue(result["ok"])
-        payload = api.message_payloads[0]
-        self.assertTrue(
-            any(
-                item["item_state"] == "failed"
-                for item in payload["messages"]
-            ),
-            payload,
-        )
-        failed_sales = next(
-            item
-            for item in payload["messages"]
-            if item["item_state"] == "failed"
-        )
-        self.assertEqual(failed_sales["sender_role_hint"], "self")
-        self.assertEqual(failed_sales["message_type"], "voice")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["flow_terminal_kind"], "technical_failed")
+        self.assertTrue(result["worker_faulted"])
+        self.assertFalse(result["handoff_created"])
+        self.assertFalse(result["brain_called"])
+        self.assertEqual(api.message_payloads, [])
         self.assertEqual(
-            payload["evidence"]["flow_gate_details"],
-            [
-                {
-                    "error_code": "C2_VOICE_TRANSCRIBE_FAILED",
-                    "position_source": "failed_voice_visual_top",
-                    "subject_sender_role": "self",
-                    "min_screen_order": 2,
-                    "max_screen_order": 2,
-                }
-            ],
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="voice",
+            ),
+            [],
         )
-        failed_source_key = failed_sales["source_message_key"]
-        failed_ledger = load_c2_ledger_entry(
-            target.conversation_id,
-            failed_source_key,
-        )
-        self.assertEqual(failed_ledger["terminal_state"], "failed")
-        self.assertEqual(failed_ledger["ingest_state"], "confirmed")
 
-    def test_c2_failed_voice_does_not_block_reliable_image_vision(self):
+    def test_c2_failed_voice_faults_flow_before_image_vision(self):
         api = FakeApi(None)
         unique = str(time.time_ns())
         target = WechatReadTarget(
@@ -7330,18 +13960,19 @@ class TaskRunnerTest(unittest.TestCase):
                     {
                         "schema_version": 3,
                         "observation_id": "stable-text-before-media",
+                        "source_adapter": "win32_ocr",
                         "row_kind": "text_bubble",
                         "sender_role": "customer",
                         "sender_role_source": "same_row_avatar",
                         "message_type": "text",
                         "voice_state": "not_voice",
                         "content_clean": "稳定上下文",
-                        "native_source_message_id": (
-                            "native-stable-text-before-media"
-                        ),
+                        "native_source_message_id": "",
                         "bubble_rect": [400, 40, 600, 80],
                         "source_message": {
                             "id": "stable-text-before-media",
+                            "source_adapter": "win32_ocr",
+                            "native_source_message_id": "",
                             "type": "text",
                             "sender_role": "customer",
                             "content": "稳定上下文",
@@ -7350,6 +13981,8 @@ class TaskRunnerTest(unittest.TestCase):
                     {
                         "schema_version": 3,
                         "observation_id": "voice-customer-failed",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
                         "row_kind": "voice_bubble",
                         "sender_role": "customer",
                         "sender_role_source": "same_row_avatar",
@@ -7357,9 +13990,11 @@ class TaskRunnerTest(unittest.TestCase):
                         "voice_state": "untranscribed",
                         "item_state": "discovered",
                         "voice_anchor_key": "voice-customer-failed",
-                        "bubble_rect": [400, 100, 600, 140],
+                        "bubble_rect": [400, 260, 600, 300],
                         "source_message": {
                             "id": "voice-customer-failed",
+                            "source_adapter": "win32_ocr",
+                            "native_source_message_id": "",
                             "type": "voice",
                             "sender_role": "customer",
                             "content": '[语音] 6"',
@@ -7369,6 +14004,8 @@ class TaskRunnerTest(unittest.TestCase):
                     {
                         "schema_version": 3,
                         "observation_id": "image-customer-ready",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
                         "row_kind": "image_bubble",
                         "sender_role": "customer",
                         "sender_role_source": "same_row_avatar",
@@ -7377,16 +14014,22 @@ class TaskRunnerTest(unittest.TestCase):
                         "item_state": "discovered",
                         "image_physical_anchor": {
                             "sender_role": "customer",
-                            "preceding_stable_message": "voice-customer-failed",
-                            "following_stable_message": "",
+                            "preceding_stable_message": (
+                                "stable-text-before-media"
+                            ),
+                            "following_stable_message": (
+                                "voice-customer-failed"
+                            ),
                             "occurrence_index": 0,
                             "bubble_visual_fingerprint": (
                                 "dhash64:1111111111111111"
                             ),
                         },
-                        "bubble_rect": [420, 180, 650, 320],
+                        "bubble_rect": [420, 100, 650, 230],
                         "source_message": {
                             "id": "image-customer-ready",
+                            "source_adapter": "win32_ocr",
+                            "native_source_message_id": "",
                             "type": "image",
                             "sender_role": "customer",
                         },
@@ -7395,6 +14038,7 @@ class TaskRunnerTest(unittest.TestCase):
             }
 
         bridge.get_messages_payloads = [
+            frame_payload(),
             frame_payload(),
             frame_payload(),
             frame_payload(),
@@ -7464,32 +14108,25 @@ class TaskRunnerTest(unittest.TestCase):
                 enforce_read_targets=False,
             )
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(vision.call_count, 1)
-        self.assertEqual(len(api.message_payloads), 1)
-        payload = api.message_payloads[0]
-        self.assertIn(
-            "C2_VOICE_TRANSCRIBE_FAILED",
-            payload["evidence"]["flow_gate_errors"],
-        )
-        failed_voice = next(
-            item
-            for item in payload["messages"]
-            if item["message_type"] == "voice"
-        )
-        completed_image_message = next(
-            item
-            for item in payload["messages"]
-            if item["message_type"] == "image"
-        )
-        self.assertEqual(failed_voice["item_state"], "failed")
-        self.assertEqual(completed_image_message["item_state"], "completed")
+        self.assertFalse(result["ok"], result)
         self.assertEqual(
-            completed_image_message["content"],
-            "客户发来一张车辆外观图",
+            result["error_code"], "VOICE_TRANSCRIBE_TRIGGER_FAILED"
+        )
+        self.assertEqual(result["flow_terminal_kind"], "technical_failed")
+        self.assertTrue(result["worker_faulted"])
+        self.assertFalse(result["handoff_created"])
+        self.assertFalse(result["brain_called"])
+        vision.assert_not_called()
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ),
+            [],
         )
 
-    def test_c2_failed_voice_does_not_block_new_voice_in_same_ui_lock(self):
+    def test_c2_failed_voice_faults_before_later_voice_action(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-new-voice-during-transcribe",
@@ -7626,71 +14263,27 @@ class TaskRunnerTest(unittest.TestCase):
             enforce_read_targets=True,
         )
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(len(bridge.voice_transcribes), 2)
-        self.assertNotEqual(
-            bridge.voice_transcribes[0][
-                "selected_pre_observation_id"
-            ],
-            bridge.voice_transcribes[1][
-                "selected_pre_observation_id"
-            ],
-        )
-        self.assertNotEqual(
-            bridge.voice_transcribes[0]["reserved_worker_stable_id"],
-            bridge.voice_transcribes[1]["reserved_worker_stable_id"],
-        )
-        self.assertEqual(len(api.message_payloads), 1)
-        messages = api.message_payloads[0]["messages"]
+        self.assertFalse(result["ok"], result)
         self.assertEqual(
-            len(messages),
-            2,
-            {
-                "messages": messages,
-                "evidence": api.message_payloads[0]["evidence"],
-                "last_payload": bridge.last_message_payload,
-            },
+            result["error_code"],
+            "VOICE_TRANSCRIBE_RESULT_UNKNOWN",
         )
+        self.assertEqual(result["flow_terminal_kind"], "technical_failed")
+        self.assertTrue(result["worker_faulted"])
+        self.assertFalse(result["handoff_created"])
+        self.assertFalse(result["brain_called"])
+        self.assertEqual(len(bridge.voice_transcribes), 1)
+        self.assertEqual(api.message_payloads, [])
         self.assertEqual(
-            next(
-                item
-                for item in messages
-                if item["content"] == "后来到达的语音也已转写"
-            )["item_state"],
-            "completed",
-        )
-        self.assertEqual(
-            next(
-                item
-                for item in messages
-                if item["item_state"] == "failed"
-            )["message_type"],
-            "voice",
-        )
-        voice_ledger = list_c2_ledger_entries(
-            target.conversation_id,
-            message_type="voice",
-        )
-        self.assertEqual(len(voice_ledger), 2)
-        self.assertEqual(
-            sorted(item["terminal_state"] for item in voice_ledger),
-            ["completed", "failed"],
-        )
-        self.assertNotIn(
-            "not_attempted",
-            {
-                str(
-                    (item.get("result") or {})
-                    .get("action_outcome", {})
-                    .get("action_phase")
-                    or ""
-                )
-                for item in voice_ledger
-            },
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="voice",
+            ),
+            [],
         )
 
-    def test_failed_voice_move_does_not_hide_new_voice_in_old_seat(self):
-        """A failed bubble is excluded by its post frame, never its old seat."""
+    def test_failed_voice_move_faults_before_new_voice_in_old_seat(self):
+        """A failed physical action never authorizes a second voice click."""
 
         api = FakeApi(None)
         target = WechatReadTarget(
@@ -7825,6 +14418,9 @@ class TaskRunnerTest(unittest.TestCase):
                     "selected_target_fingerprint": str(
                         kwargs["selected_target_fingerprint"]
                     ),
+                    "message_viewport_change_digest": str(
+                        kwargs["message_viewport_change_digest"]
+                    ),
                     "transcript_binding_status": binding_status,
                     "transcript_binding_method": (
                         "continuous_target_tracking"
@@ -7888,33 +14484,20 @@ class TaskRunnerTest(unittest.TestCase):
             ),
         )
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(len(bridge.voice_transcribes), 2)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(
+            result["error_code"],
+            "C2_VOICE_TRANSCRIBE_FAILED",
+        )
+        self.assertEqual(len(bridge.voice_transcribes), 1)
         self.assertEqual(
             bridge.voice_transcribes[0]["selected_pre_observation_id"],
             "old-pre",
         )
-        self.assertEqual(
-            bridge.voice_transcribes[1]["selected_pre_observation_id"],
-            "new-in-old-seat",
-        )
-        self.assertEqual(len(prepare_calls), 2)
-        self.assertIn(
-            "seat-shifted-up",
-            prepare_calls[1]["excluded_voice_anchor_keys"],
-        )
-        self.assertNotIn(
-            "seat-bottom",
-            prepare_calls[1]["excluded_voice_anchor_keys"],
-        )
-        self.assertEqual(
-            sorted(
-                item["result"] for item in result["item_outcomes"]
-            ),
-            ["completed", "failed"],
-        )
+        self.assertEqual(len(prepare_calls), 1)
+        self.assertEqual(result["terminal_gate"]["technical_failure"], True)
 
-    def test_identity_ambiguity_runs_only_after_voice_terminal_is_saved(self):
+    def test_failed_voice_terminal_is_saved_before_technical_stop(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-voice-before-identity-gate",
@@ -7957,74 +14540,42 @@ class TaskRunnerTest(unittest.TestCase):
             ],
         }
         runner, _ = self.make_runner(api, bridge)
-        ambiguous_evidence = {
-            "pre_sequence_source": "action_frame",
-            "pre_frame_id": "voice-before-identity-pre",
-            "post_frame_id": "voice-before-identity-post",
-            "alignment_status": "ambiguous",
-            "candidate_alignment_count": 2,
-            "matched_pairs": [],
-            "old_tail_fully_consumed": False,
-            "new_suffix_observation_ids": [],
-        }
-        journals_at_alignment = []
-
-        def return_ambiguous_alignment(_pre, post, **_kwargs):
-            journals_at_alignment.extend(
-                list_action_journals(
-                    conversation_id=target.conversation_id,
-                    action_kinds=("voice",),
-                )
-            )
-            return list(post), dict(ambiguous_evidence)
-
-        with patch(
-            "chejin_worker_client.task_runner.align_post_action_observations",
-            side_effect=return_ambiguous_alignment,
-        ):
-            result = runner._read_one_wechat_target(
-                Binding(
-                    worker_id="worker-1",
-                    worker_token="token",
-                    client_instance_id="client-1",
-                    run_status="running",
-                ),
-                target,
-                current_step="state_target_message_read",
-                enforce_read_targets=False,
-            )
+        result = runner._read_one_wechat_target(
+            Binding(
+                worker_id="worker-1",
+                worker_token="token",
+                client_instance_id="client-1",
+                run_status="running",
+            ),
+            target,
+            current_step="state_target_message_read",
+            enforce_read_targets=False,
+        )
 
         self.assertFalse(result["ok"])
         self.assertEqual(
             result["error_code"],
-            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
+            "VOICE_TRANSCRIBE_RESULT_UNKNOWN",
         )
         self.assertEqual(len(bridge.voice_transcribes), 1)
-        self.assertEqual(len(journals_at_alignment), 1)
-        journal_items = journals_at_alignment[0][1]["items"]
+        journals = list_action_journals(
+            conversation_id=target.conversation_id,
+            action_kinds=("voice",),
+        )
+        self.assertEqual(len(journals), 1)
+        journal_items = journals[0][1]["items"]
         self.assertEqual(len(journal_items), 1)
         journal_item = next(iter(journal_items.values()))
-        self.assertEqual(journal_item["business_state"], "failed")
+        self.assertEqual(
+            journal_item["business_state"],
+            "technical_failed",
+        )
         self.assertNotEqual(
             journal_item["action_phase"], "not_attempted"
         )
-        self.assertEqual(len(api.message_payloads), 1)
-        self.assertEqual(api.message_payloads[0]["messages"], [])
-        self.assertEqual(
-            api.message_payloads[0]["evidence"]["flow_gate_errors"],
-            ["MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"],
-        )
-        self.assertEqual(
-            api.message_payloads[0]["evidence"][
-                "authoritative_frame_source"
-            ],
-            "final_read",
-        )
-        self.assertTrue(
-            api.message_payloads[0]["evidence"]["ui_frame_invalidated"]
-        )
+        self.assertEqual(api.message_payloads, [])
 
-    def test_voice_ambiguous_is_one_terminal_gate_and_other_target_continues(
+    def test_voice_action_without_unique_result_faults_worker_without_handoff_or_brain(
         self,
     ):
         api = FakeApi(None)
@@ -8106,6 +14657,7 @@ class TaskRunnerTest(unittest.TestCase):
             client_instance_id="client-1",
             run_status="running",
         )
+        runner.binding = binding
         production_read = runner._read_one_wechat_target
         read_results: dict[str, list[dict]] = {}
 
@@ -8127,10 +14679,12 @@ class TaskRunnerTest(unittest.TestCase):
 
         runner._read_one_wechat_target = tracked_read  # type: ignore[method-assign]
 
-        with patch.object(
-            runner,
-            "_wait_and_send_current_c3_batch",
-        ) as brain:
+        with (
+            patch.object(
+                runner,
+                "_wait_and_send_current_c3_batch",
+            ) as brain,
+        ):
             runner._read_state_target_queue(binding)
 
             self.assertEqual(len(bridge.voice_transcribes), 1)
@@ -8140,68 +14694,23 @@ class TaskRunnerTest(unittest.TestCase):
             self.assertFalse(first_ambiguous_result["ok"])
             self.assertEqual(
                 first_ambiguous_result["error_code"],
-                "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
-            )
-            self.assertNotEqual(
-                first_ambiguous_result["error_code"],
-                "MESSAGE_READ_FAILED",
-            )
-            self.assertTrue(
-                first_ambiguous_result["identity_gate_reported"]
-            )
-            self.assertEqual(len(api.message_payloads), 2)
-            gate_payload = next(
-                payload
-                for payload in api.message_payloads
-                if payload["conversation_id"]
-                == ambiguous_target.conversation_id
-            )
-            self.assertEqual(gate_payload["messages"], [])
-            self.assertEqual(
-                gate_payload["evidence"]["flow_gate_errors"],
-                ["MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"],
+                "C2_VOICE_RESULT_AMBIGUOUS",
             )
             self.assertEqual(
-                gate_payload["evidence"]["authoritative_frame_source"],
-                "final_read",
+                first_ambiguous_result["flow_terminal_kind"],
+                "technical_failed",
             )
-            self.assertTrue(
-                gate_payload["evidence"]["ui_frame_invalidated"]
-            )
-            healthy_payload = next(
-                payload
-                for payload in api.message_payloads
-                if payload["conversation_id"]
-                == healthy_target.conversation_id
-            )
-            self.assertEqual(
-                [item["content"] for item in healthy_payload["messages"]],
-                ["另一个客户继续处理"],
-            )
+            self.assertTrue(first_ambiguous_result["worker_faulted"])
+            self.assertFalse(first_ambiguous_result["handoff_created"])
+            self.assertFalse(first_ambiguous_result["brain_called"])
 
-            second = runner._read_one_wechat_target(
-                binding,
-                ambiguous_target,
-                current_step="state_target_message_read",
-                enforce_read_targets=False,
-            )
-
-        self.assertFalse(second["ok"])
-        self.assertEqual(
-            second["error_code"],
-            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
-        )
+        self.assertEqual(binding.run_status, "faulted")
         self.assertEqual(len(bridge.voice_transcribes), 1)
-        self.assertEqual(
-            len(
-                [
-                    payload
-                    for payload in api.message_payloads
-                    if payload["conversation_id"]
-                    == ambiguous_target.conversation_id
-                ]
-            ),
-            1,
+        self.assertEqual(api.message_payloads, [])
+        self.assertNotIn(
+            healthy_target.conversation_id,
+            read_results,
+            "faulted Worker must not continue with another customer",
         )
         brain.assert_not_called()
         journals = list_action_journals(
@@ -8211,6 +14720,7 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(len(journals), 1)
         journal_item = next(iter(journals[0][1]["items"].values()))
         self.assertEqual(journal_item["action_phase"], "quarantined")
+        self.assertEqual(journal_item["business_state"], "technical_failed")
         self.assertFalse(
             str(journals[0][1].get("committed_worker_stable_id") or "")
         )
@@ -8237,7 +14747,7 @@ class TaskRunnerTest(unittest.TestCase):
             [],
         )
 
-    def test_new_voice_helper_keeps_one_success_and_one_failure(self):
+    def test_new_voice_helper_stops_after_first_technical_failure(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-new-voice-mixed",
@@ -8319,26 +14829,19 @@ class TaskRunnerTest(unittest.TestCase):
             flow_outcomes=FlowOutcomeAccumulator(origin_read_run_id="read-mixed"),
         )
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["failure_code"], "VOICE_TRANSCRIBE_TRIGGER_FAILED")
+        self.assertFalse(result["ok"], result)
         self.assertEqual(
-            {item["result"] for item in result["item_outcomes"]},
-            {"completed", "failed"},
-            msg={
-                "result": result,
-                "operations": bridge.c2_operation_order,
-                "voice_calls": bridge.voice_transcribes,
-            },
+            result["error_code"],
+            "VOICE_TRANSCRIBE_TRIGGER_FAILED",
         )
-        self.assertEqual(len(result["item_outcomes"]), 2)
-        self.assertEqual(len(bridge.voice_transcribes), 2)
-        self.assertIs(
-            result["payload"]["ui_frame_invalidated"],
-            True,
+        self.assertEqual(result["terminal_gate"]["technical_failure"], True)
+        self.assertEqual(len(bridge.voice_transcribes), 1)
+        self.assertEqual(
+            bridge.voice_transcribes[0]["selected_pre_observation_id"],
+            "voice-second-success",
         )
-        self.assertEqual([call["selected_pre_observation_id"] for call in bridge.voice_transcribes], ["voice-first-failed", "voice-second-success"])
 
-    def test_voice_prepare_empty_cannot_overwrite_same_authoritative_voice(self):
+    def test_worker_accepts_sidecar_authoritative_empty_without_rejudging_rows(self):
         api = FakeApi(None)
         target = WechatReadTarget(
             conversation_id="conv-prepare-empty-same-voice",
@@ -8369,7 +14872,7 @@ class TaskRunnerTest(unittest.TestCase):
             }],
         })
 
-        def invalid_empty_prepare(**_kwargs):
+        def authoritative_empty_prepare(**_kwargs):
             bridge.c2_operation_order.append("voice_prepare")
             return bridge._contractual_message_payload({
                 **initial,
@@ -8380,7 +14883,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "ui_action_performed": False,
             })
 
-        bridge.prepare_voice_action = invalid_empty_prepare  # type: ignore[method-assign]
+        bridge.prepare_voice_action = authoritative_empty_prepare  # type: ignore[method-assign]
         runner, _ = self.make_runner(api, bridge)
         result = runner._finish_new_visible_voices_in_current_chat(
             binding=Binding(
@@ -8402,11 +14905,7 @@ class TaskRunnerTest(unittest.TestCase):
             ),
         )
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(
-            result["error_code"],
-            "C2_AUTHORITATIVE_FRAME_SOURCE_INVALID",
-        )
+        self.assertTrue(result["ok"], result)
         self.assertEqual(bridge.voice_transcribes, [])
 
     def test_voice_prepare_cannot_select_backend_confirmed_historical_voice(
@@ -8420,20 +14919,22 @@ class TaskRunnerTest(unittest.TestCase):
             remark_code="CJHISTV1",
             authorization_revision="revision-prepare-selected-history",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 2,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    "conv-prepare-selected-history",
+                    [
                         {
                             "stable_id": "worker-message-1",
-                            "source_message_key": (
-                                "wechat:conv-prepare-selected-history:"
-                                "worker_sequence:worker-message-1"
-                            ),
                             "origin_read_run_id": "read-history",
+                            "sender_role": "customer",
+                            "message_type": "voice",
+                            "voice_state": "untranscribed",
+                            "native_source_message_id": (
+                                "native-historical-voice"
+                            ),
                         }
                     ],
-                }
+                    next_sequence_floor=2,
+                )
             },
         )
         bridge = FakeBridge(
@@ -8451,6 +14952,9 @@ class TaskRunnerTest(unittest.TestCase):
                         "message_type": "voice",
                         "voice_state": "untranscribed",
                         "voice_anchor_key": "historical-anchor",
+                        "native_source_message_id": (
+                            "native-historical-voice"
+                        ),
                         "_worker_stable_id": "worker-message-1",
                         "_worker_identity_scope": "committed",
                         "_worker_committed_message": (
@@ -8506,10 +15010,19 @@ class TaskRunnerTest(unittest.TestCase):
         bridge.last_message_payload = dict(initial)
 
         def prepare_wrong_historical_voice(**_kwargs):
-            historical = dict(initial["observations"][0])
+            sidecar_observations = [
+                {
+                    key: value
+                    for key, value in observation.items()
+                    if not str(key).startswith("_worker_")
+                }
+                for observation in initial["observations"]
+            ]
+            historical = dict(sidecar_observations[0])
             return bridge._contractual_message_payload(
                 {
                     **initial,
+                    "observations": sidecar_observations,
                     "ok": True,
                     "state": "voice_action_prepared",
                     "voice_action_stage": "prepare",
@@ -8519,6 +15032,7 @@ class TaskRunnerTest(unittest.TestCase):
                     "selected_target_fingerprint": (
                         "prepare-history-fingerprint"
                     ),
+                    "message_viewport_change_digest": "a" * 64,
                     "selected_voice_observation": historical,
                     "selected_physical_anchor_keys": [
                         "historical-anchor"
@@ -8565,7 +15079,6 @@ class TaskRunnerTest(unittest.TestCase):
             ),
             [],
         )
-
     def test_voice_prepare_empty_page_change_adopts_complete_final_read(self):
         api = FakeApi(None)
         target = WechatReadTarget(
@@ -8688,6 +15201,704 @@ class TaskRunnerTest(unittest.TestCase):
         )
         self.assertEqual(bridge.voice_transcribes, [])
 
+    def test_pre_send_first_win32_voice_without_native_id_executes_once(self):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-pre-send-first-win32-voice",
+            rpa_session_key="wx:pre-send-first-win32-voice",
+            display_name="CJWINV33",
+            remark_code="CJWINV33",
+            authorization_revision="revision-pre-send-first-win32-voice",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        initial = bridge._contractual_message_payload(
+            {
+                "messages": [
+                    {
+                        "id": "win32-voice-before",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
+                        "type": "voice",
+                        "sender_role": "customer",
+                        "content": '[语音] 4"',
+                        "voice_duration": 4,
+                        "voice_anchor_stable_key": "win32-voice-anchor",
+                    }
+                ]
+            }
+        )
+        bridge.last_message_payload = dict(initial)
+        bridge.get_messages_payloads = [
+            {
+                "messages": [
+                    {
+                        "id": "win32-voice-after",
+                        "source_adapter": "win32_ocr",
+                        "native_source_message_id": "",
+                        "type": "voice",
+                        "sender_role": "customer",
+                        "content": "我想买一辆二手车",
+                        "voice_anchor_stable_key": "win32-voice-anchor",
+                    }
+                ]
+            }
+        ]
+        bridge.voice_payload = {
+            "ok": True,
+            "state": "voice_transcribe_completed",
+            "processed_voice_anchor_keys": ["win32-voice-anchor"],
+            "failed_voice_anchor_keys": [],
+            "transcribed_messages": [
+                {
+                    "content": "我想买一辆二手车",
+                    "sender_role": "customer",
+                    "voice_anchor_stable_key": "win32-voice-anchor",
+                }
+            ],
+            "item_action_outcomes": [
+                {
+                    "physical_anchor_keys": ["win32-voice-anchor"],
+                    "action_phase": "confirmed",
+                    "business_state": "completed",
+                    "business_result_confirmed": True,
+                }
+            ],
+        }
+        runner, _ = self.make_runner(api, bridge)
+
+        result = runner._finish_new_visible_voices_in_current_chat(
+            binding=Binding(
+                worker_id="worker-1",
+                worker_token="token",
+                client_instance_id="client-1",
+                run_status="running",
+            ),
+            target=target,
+            target_label="CJWINV33",
+            sidecar_payload=initial,
+            lease=unittest.mock.Mock(),
+            action_cancel_requested=lambda: False,
+            enforce_read_targets=False,
+            read_run_id="read-pre-send-first-win32-voice",
+            excluded_voice_anchor_keys=set(),
+            flow_outcomes=FlowOutcomeAccumulator(
+                origin_read_run_id="read-pre-send-first-win32-voice"
+            ),
+            operation_phase="pre_send_refresh",
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(bridge.voice_transcribes), 1)
+        committed = [
+            item
+            for item in result["payload"]["observations"]
+            if isinstance(item, dict)
+            and item.get("message_type") == "voice"
+        ]
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(
+            committed[0].get("_worker_identity_scope"),
+            "committed",
+        )
+        self.assertFalse(
+            committed[0]["source_message"].get(
+                "native_source_message_id"
+            )
+        )
+
+    def test_worker_does_not_rejudge_valid_sidecar_ticket_by_anchor_name(
+        self,
+    ):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-fixed-capacity-voice-replacement",
+            rpa_session_key="wx:fixed-capacity-voice-replacement",
+            display_name="CJREPL32",
+            remark_code="CJREPL32",
+            authorization_revision="revision-fixed-capacity-replacement",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        bridge = FakeBridge(RpaResult(ok=True, result_code="unused"))
+        old_voice = {
+            "schema_version": 3,
+            "observation_id": "win32_ocr:same-frame-local-voice-id",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_duration": 4,
+            "voice_duration_text": '4"',
+            "voice_anchor_key": "old-voice-anchor",
+            "bubble_rect": [480, 280, 540, 310],
+            "source_message": {
+                "id": "win32_ocr:same-frame-local-voice-id",
+                "source_adapter": "win32_ocr",
+                "type": "voice",
+                "sender_role": "customer",
+            },
+        }
+        initial = bridge._contractual_message_payload(
+            {"observations": [old_voice]}
+        )
+        initial["observations"][0]["_worker_stable_id"] = (
+            "worker-message-8"
+        )
+        initial["observations"][0]["_worker_identity_scope"] = (
+            "current_read_provisional"
+        )
+        new_voice = {
+            **old_voice,
+            "voice_anchor_key": "new-voice-anchor",
+        }
+        transcribed_voice = {
+            **new_voice,
+            "observation_id": "win32_ocr:actual-transcript-result",
+            "row_kind": "voice_transcript",
+            "sender_role_source": "parent_voice",
+            "voice_state": "transcribed",
+            "item_state": "completed",
+            "content_clean": "锚点名字变化不影响实际转写结果",
+            "parent_voice_anchor_key": "new-voice-anchor",
+        }
+        transcribed_voice.pop("voice_anchor_key", None)
+
+        def replacement_prepare(**_kwargs):
+            prepared = bridge._contractual_message_payload(
+                {"observations": [new_voice]}
+            )
+            return {
+                **prepared,
+                "ok": True,
+                "state": "voice_action_prepared",
+                "voice_action_stage": "prepare",
+                "pre_frame_id": "replacement-frame",
+                "selected_pre_observation_id": (
+                    "win32_ocr:same-frame-local-voice-id"
+                ),
+                "selected_action_token": "replacement-token",
+                "selected_target_fingerprint": (
+                    "same-duration-position-fingerprint"
+                ),
+                "message_viewport_change_digest": str(
+                    initial["send_context_guard"][
+                        "message_viewport_change_digest"
+                    ]
+                ),
+                "selected_voice_observation": new_voice,
+                "selected_physical_anchor_keys": [
+                    "new-voice-anchor"
+                ],
+                "candidate_group_count": 1,
+                "ui_action_performed": False,
+            }
+
+        bridge.prepare_voice_action = replacement_prepare  # type: ignore[method-assign]
+        bridge.voice_payload = {
+            "ok": True,
+            "state": "voice_transcribe_completed",
+            "processed_voice_anchor_keys": ["new-voice-anchor"],
+            "failed_voice_anchor_keys": [],
+            "transcribed_messages": [transcribed_voice],
+        }
+        bridge.get_messages_payloads = [
+            {"ok": True, "observations": [transcribed_voice]}
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        result = runner._finish_new_visible_voices_in_current_chat(
+            binding=Binding(
+                worker_id="worker-1",
+                worker_token="token",
+                client_instance_id="client-1",
+                run_status="running",
+            ),
+            target=target,
+            target_label="CJREPL32",
+            sidecar_payload=initial,
+            lease=unittest.mock.Mock(),
+            action_cancel_requested=lambda: False,
+            enforce_read_targets=False,
+            read_run_id="read-fixed-capacity-replacement",
+            excluded_voice_anchor_keys=set(),
+            flow_outcomes=FlowOutcomeAccumulator(
+                origin_read_run_id=(
+                    "read-fixed-capacity-replacement"
+                )
+            ),
+            operation_phase="pre_send_refresh",
+        )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(bridge.voice_transcribes), 1)
+        committed = [
+            item
+            for item in result["payload"]["observations"]
+            if isinstance(item, dict)
+            and item.get("message_type") == "voice"
+            and item.get("_worker_identity_scope") == "committed"
+        ]
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(
+            committed[0]["content_clean"],
+            "锚点名字变化不影响实际转写结果",
+        )
+
+    def test_pre_send_fixed_capacity_neighbor_change_uses_current_voice_result(
+        self,
+    ):
+        for replacement_type in ("text", "voice", "image"):
+            with self.subTest(replacement_type=replacement_type):
+                api = FakeApi(None)
+                target = WechatReadTarget(
+                    conversation_id=(
+                        "conv-fixed-neighbor-" + replacement_type
+                    ),
+                    rpa_session_key=(
+                        "wx:fixed-neighbor-" + replacement_type
+                    ),
+                    display_name="CJREPLN2",
+                    remark_code="CJREPLN2",
+                    authorization_revision=(
+                        "revision-fixed-neighbor-" + replacement_type
+                    ),
+                    raw={"identity_checkpoint": identity_checkpoint()},
+                )
+                bridge = FakeBridge(
+                    RpaResult(ok=True, result_code="unused")
+                )
+
+                def row(
+                    observation_id: str,
+                    message_type: str,
+                    *,
+                    native_id: str = "",
+                ) -> dict:
+                    row_kind = {
+                        "text": "text_bubble",
+                        "voice": "voice_bubble",
+                        "image": "image_bubble",
+                    }[message_type]
+                    item = {
+                        "schema_version": 3,
+                        "observation_id": observation_id,
+                        "row_kind": row_kind,
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": message_type,
+                        "voice_state": (
+                            "untranscribed"
+                            if message_type == "voice"
+                            else "not_voice"
+                        ),
+                        "content_clean": (
+                            "完全相同的文字"
+                            if message_type == "text"
+                            else ""
+                        ),
+                        "voice_duration": (
+                            4 if message_type == "voice" else None
+                        ),
+                        "source_message": {
+                            "id": (
+                                native_id
+                                or "win32_ocr:same-weak-neighbor"
+                            ),
+                            "source_adapter": (
+                                "native_fixture"
+                                if native_id
+                                else "win32_ocr"
+                            ),
+                            "type": message_type,
+                            "sender_role": "customer",
+                        },
+                        "bubble_rect": [420, 0, 620, 40],
+                    }
+                    if message_type == "voice":
+                        item["voice_anchor_key"] = observation_id
+                        item["source_message"][
+                            "voice_anchor_stable_key"
+                        ] = observation_id
+                    if native_id:
+                        item["native_source_message_id"] = native_id
+                    return item
+
+                before = [
+                    row("old-neighbor", replacement_type),
+                    row("before", "text", native_id="native-before"),
+                    row(
+                        "target-voice",
+                        "voice",
+                        native_id="native-target-voice",
+                    ),
+                    row("after", "text", native_id="native-after"),
+                ]
+                after = [
+                    row(
+                        "before-next",
+                        "text",
+                        native_id="native-before",
+                    ),
+                    row(
+                        "target-voice-next",
+                        "voice",
+                        native_id="native-target-voice",
+                    ),
+                    row(
+                        "after-next",
+                        "text",
+                        native_id="native-after",
+                    ),
+                    row("new-neighbor", replacement_type),
+                ]
+                for frame_rows in (before, after):
+                    for row_index, frame_row in enumerate(frame_rows):
+                        top = 100 + row_index * 80
+                        frame_row["bubble_rect"] = [
+                            420,
+                            top,
+                            620,
+                            top + 40,
+                        ]
+                if replacement_type == "voice":
+                    after[-1].update(
+                        {
+                            "row_kind": "voice_transcript",
+                            "sender_role_source": "parent_voice",
+                            "voice_state": "transcribed",
+                            "content_clean": "邻居语音已转写",
+                            "parent_voice_anchor_key": "new-neighbor",
+                        }
+                    )
+                    after[-1]["source_message"]["content"] = (
+                        "邻居语音已转写"
+                    )
+                for index, item in enumerate(before, start=1):
+                    item["_worker_stable_id"] = (
+                        f"worker-message-{index}"
+                    )
+                    item["_worker_identity_scope"] = (
+                        "current_read_provisional"
+                        if item["message_type"] in {"voice", "image"}
+                        else "committed"
+                    )
+                initial = bridge._contractual_message_payload(
+                    {"observations": before}
+                )
+
+                def replacement_prepare(**_kwargs):
+                    prepared = bridge._contractual_message_payload(
+                        {"observations": after}
+                    )
+                    return {
+                        **prepared,
+                        "ok": True,
+                        "state": "voice_action_prepared",
+                        "voice_action_stage": "prepare",
+                        "pre_frame_id": (
+                            "fixed-neighbor-frame-" + replacement_type
+                        ),
+                        "selected_pre_observation_id": (
+                            "target-voice-next"
+                        ),
+                        "selected_action_token": (
+                            "fixed-neighbor-token-" + replacement_type
+                        ),
+                        "selected_target_fingerprint": (
+                            "fixed-neighbor-fingerprint-"
+                            + replacement_type
+                        ),
+                        "message_viewport_change_digest": str(
+                            prepared["send_context_guard"][
+                                "message_viewport_change_digest"
+                            ]
+                        ),
+                        "selected_voice_observation": after[1],
+                        "selected_physical_anchor_keys": [
+                            "fixed-neighbor-target-anchor"
+                        ],
+                        "candidate_group_count": 1,
+                        "ui_action_performed": False,
+                    }
+
+                bridge.prepare_voice_action = replacement_prepare  # type: ignore[method-assign]
+                transcript = {
+                    **after[1],
+                    "observation_id": (
+                        "target-voice-result-" + replacement_type
+                    ),
+                    "row_kind": "voice_transcript",
+                    "sender_role_source": "parent_voice",
+                    "voice_state": "transcribed",
+                    "content_clean": "当前目标实际转写结果",
+                    "parent_voice_anchor_key": "target-voice-next",
+                    "source_message": {
+                        **after[1]["source_message"],
+                        "id": "target-voice-result-" + replacement_type,
+                        "content": "当前目标实际转写结果",
+                        "voice_anchor_stable_key": "target-voice-next",
+                    },
+                }
+                post_observations = [
+                    transcript if item is after[1] else item
+                    for item in after
+                ]
+                bridge.voice_payload = {
+                    "ok": True,
+                    "state": "voice_transcribe_completed",
+                    "processed_voice_anchor_keys": [
+                        "target-voice-next"
+                    ],
+                    "failed_voice_anchor_keys": [],
+                    "transcribed_messages": [
+                        {
+                            "content": "当前目标实际转写结果",
+                            "sender_role": "customer",
+                            "voice_anchor_stable_key": (
+                                "target-voice-next"
+                            ),
+                        }
+                    ],
+                    "item_action_outcomes": [
+                        {
+                            "physical_anchor_keys": [
+                                "target-voice-next"
+                            ],
+                            "action_phase": "confirmed",
+                            "business_state": "completed",
+                            "business_result_confirmed": True,
+                        }
+                    ],
+                }
+                bridge.get_messages_payloads = [
+                    {"ok": True, "observations": post_observations}
+                ]
+                runner, _ = self.make_runner(api, bridge)
+                result = (
+                    runner._finish_new_visible_voices_in_current_chat(
+                        binding=Binding(
+                            worker_id="worker-1",
+                            worker_token="token",
+                            client_instance_id="client-1",
+                            run_status="running",
+                        ),
+                        target=target,
+                        target_label="CJREPLN2",
+                        sidecar_payload=initial,
+                        lease=unittest.mock.Mock(),
+                        action_cancel_requested=lambda: False,
+                        enforce_read_targets=False,
+                        read_run_id=(
+                            "read-fixed-neighbor-" + replacement_type
+                        ),
+                        excluded_voice_anchor_keys=set(),
+                        flow_outcomes=FlowOutcomeAccumulator(
+                            origin_read_run_id=(
+                                "read-fixed-neighbor-"
+                                + replacement_type
+                            )
+                        ),
+                        operation_phase="pre_send_refresh",
+                    )
+                )
+
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(len(bridge.voice_transcribes), 1)
+                committed = [
+                    item
+                    for item in result["payload"]["observations"]
+                    if isinstance(item, dict)
+                    and item.get("message_type") == "voice"
+                    and item.get("content_clean")
+                    == "当前目标实际转写结果"
+                    and item.get("_worker_identity_scope")
+                    == "committed"
+                ]
+                self.assertEqual(len(committed), 1)
+
+    def test_first_viewport_change_consumes_only_reidentification_budget(self):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-v0932-one-reidentification",
+            rpa_session_key="wx:v0932-one-reidentification",
+            display_name="CJREID32",
+            remark_code="CJREID32",
+            authorization_revision="revision-v0932-one-reidentification",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused")
+        )
+        existing_text = {
+            "schema_version": 3,
+            "observation_id": "existing-text-v0932",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "原有文字",
+            "native_source_message_id": "native-existing-v0932",
+            "_worker_stable_id": "worker-message-1",
+            "source_message": {
+                "id": "existing-text-v0932",
+                "type": "text",
+                "sender_role": "customer",
+                "content": "原有文字",
+            },
+            "bubble_rect": [480, 210, 650, 250],
+        }
+        voice = {
+            "schema_version": 3,
+            "observation_id": "voice-v0932",
+            "row_kind": "voice_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "voice",
+            "voice_state": "untranscribed",
+            "voice_anchor_key": "voice-anchor-v0932",
+            "voice_duration": 4,
+            "native_source_message_id": "native-voice-v0932",
+            "source_message": {
+                "id": "voice-v0932",
+                "type": "voice",
+                "sender_role": "customer",
+            },
+            "bubble_rect": [480, 280, 540, 310],
+        }
+        initial = bridge._contractual_message_payload(
+            {"observations": [existing_text, voice]}
+        )
+        new_text = {
+            "schema_version": 3,
+            "observation_id": "new-text-v0932",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "content_clean": "语音期间新增文字",
+            "source_message": {
+                "id": "new-text-v0932",
+                "type": "text",
+                "sender_role": "customer",
+                "content": "语音期间新增文字",
+            },
+            "bubble_rect": [480, 350, 720, 395],
+        }
+        prepare_calls = 0
+        execute_calls = 0
+
+        def changed_prepare(**_kwargs):
+            nonlocal prepare_calls
+            prepare_calls += 1
+            prepared = bridge._contractual_message_payload(
+                {"observations": [existing_text, voice, new_text]}
+            )
+            bridge.last_message_payload = dict(prepared)
+            viewport_digest = str(
+                prepared["send_context_guard"][
+                    "message_viewport_change_digest"
+                ]
+            )
+            return {
+                **prepared,
+                "ok": True,
+                "state": "voice_action_prepared",
+                "voice_action_stage": "prepare",
+                "pre_frame_id": "v0932-reidentified-frame",
+                "selected_pre_observation_id": "voice-v0932",
+                "selected_action_token": "v0932-action-token",
+                "selected_target_fingerprint": "v0932-target-fingerprint",
+                "message_viewport_change_digest": viewport_digest,
+                "selected_voice_observation": dict(voice),
+                "selected_physical_anchor_keys": ["voice-anchor-v0932"],
+                "candidate_group_count": 1,
+                "ui_action_performed": False,
+            }
+
+        def changed_again_execute(**kwargs):
+            nonlocal execute_calls
+            execute_calls += 1
+            base = bridge._contractual_message_payload(
+                {"observations": [existing_text, voice, new_text]}
+            )
+            return {
+                **base,
+                "ok": False,
+                "state": "voice_action_cancelled_before_trigger",
+                "error_code": "C2_VOICE_ACTION_CANCELLED",
+                "voice_action_stage": "execute",
+                "action_phase": "cancelled_before_trigger",
+                "business_state": "not_attempted",
+                "business_result_confirmed": False,
+                "ui_action_performed": False,
+                "canonical_voice_action_id": kwargs[
+                    "canonical_voice_action_id"
+                ],
+                "reserved_worker_stable_id": kwargs[
+                    "reserved_worker_stable_id"
+                ],
+                "pre_frame_id": kwargs["pre_frame_id"],
+                "selected_pre_observation_id": kwargs[
+                    "selected_pre_observation_id"
+                ],
+                "selected_action_token": kwargs["selected_action_token"],
+                "selected_target_fingerprint": kwargs[
+                    "selected_target_fingerprint"
+                ],
+                "message_viewport_change_digest": kwargs[
+                    "message_viewport_change_digest"
+                ],
+                "candidate_count": 1,
+                "matched_candidate_count": 1,
+                "post_frame_id": "v0932-changed-again-frame",
+            }
+
+        bridge.prepare_voice_action = changed_prepare  # type: ignore[method-assign]
+        bridge.execute_voice_action = changed_again_execute  # type: ignore[method-assign]
+        runner, _ = self.make_runner(api, bridge)
+        result = runner._finish_new_visible_voices_in_current_chat(
+            binding=Binding(
+                worker_id="worker-1",
+                worker_token="token",
+                client_instance_id="client-1",
+                run_status="running",
+            ),
+            target=target,
+            target_label="CJREID32",
+            sidecar_payload=initial,
+            lease=unittest.mock.Mock(),
+            action_cancel_requested=lambda: False,
+            enforce_read_targets=False,
+            read_run_id="read-v0932-one-reidentification",
+            excluded_voice_anchor_keys=set(),
+            flow_outcomes=FlowOutcomeAccumulator(
+                origin_read_run_id="read-v0932-one-reidentification"
+            ),
+            operation_phase="pre_send_refresh",
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error_code"],
+            "C2_PRE_SEND_MESSAGE_VIEWPORT_CHANGED_AGAIN",
+        )
+        self.assertEqual(prepare_calls, 1)
+        self.assertEqual(execute_calls, 1)
+        journals = list_action_journals(
+            conversation_id=target.conversation_id,
+            action_kinds=("voice",),
+        )
+        self.assertEqual(len(journals), 1)
+        journal_item = next(iter(journals[0][1]["items"].values()))
+        self.assertEqual(
+            journal_item["action_phase"],
+            "cancelled_before_trigger",
+        )
+
     def test_c2_failed_voice_waiting_is_reassembled_without_repeating_rpa(self):
         api = FakeApi(None)
         target = WechatReadTarget(
@@ -8734,26 +15945,22 @@ class TaskRunnerTest(unittest.TestCase):
                 },
             )
         )
-        failed_source_key = voice_observation_source_key(
-            target,
-            failed_observation,
+        failed_source_key = require_committed_message(
+            conversation_id=target.conversation_id,
+            observation=failed_observation,
+        ).source_message_key
+        target.raw["identity_checkpoint"] = identity_checkpoint_for_facts(
+            target.conversation_id,
+            [{
+                "stable_id": "worker-message-1",
+                "origin_read_run_id": "read-failed-old-voice",
+                "sender_role": "customer",
+                "message_type": "voice",
+                "native_source_message_id": "native-failed-voice",
+                "voice_state": "untranscribed",
+            }],
+            next_sequence_floor=2,
         )
-        target.raw["identity_checkpoint"] = {
-            "version": 2,
-            "next_sequence_floor": 2,
-            "recent_messages": [
-                {
-                    "stable_id": "worker-message-1",
-                    "source_message_key": failed_source_key,
-                    "origin_read_run_id": "read-failed-old-voice",
-                    "sender_role": "customer",
-                    "message_type": "voice",
-                    "normalized_content_hash": "",
-                    "native_source_message_id": "native-failed-voice",
-                    "frame_visual_id": "",
-                }
-            ],
-        }
         save_c2_ledger_terminal(
             conversation_id=target.conversation_id,
             source_message_key=failed_source_key,
@@ -9018,7 +16225,7 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(api.message_payloads, [])
         self.assertEqual(
             runner.c2_stats["last_error"],
-            "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            "C2_VOICE_RESULT_AMBIGUOUS",
         )
         journals = list_action_journals(
             conversation_id=target.conversation_id,
@@ -9033,7 +16240,7 @@ class TaskRunnerTest(unittest.TestCase):
         )
         self.assertEqual(
             terminal_item["error_code"],
-            "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            "C2_VOICE_RESULT_AMBIGUOUS",
         )
         self.assertEqual(
             bridge.c2_operation_order,
@@ -9061,7 +16268,7 @@ class TaskRunnerTest(unittest.TestCase):
         ]
         runner._read_state_target_queue(binding)
 
-        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(api.message_payloads, [])
         self.assertNotIn("voice_transcribe", bridge.c2_operation_order)
 
     def test_identity_failure_gate_uses_stable_key_and_empty_message_payload(self):
@@ -9189,16 +16396,16 @@ class TaskRunnerTest(unittest.TestCase):
 
         with patch(
             "chejin_worker_client.task_runner."
-            "align_committed_message_sequence",
+            "compare_business_viewport_continuity",
             return_value={
-                "pre_sequence_source": "empty_checkpoint",
-                "pre_frame_id": "checkpoint:none:conv-cross-round-ambiguous",
-                "post_frame_id": "frame:ambiguous-image",
-                "alignment_status": "ambiguous",
-                "candidate_alignment_count": 2,
+                "relation": "business_sequence_not_continuous",
+                "reason": "multiple_business_overlap_candidates",
                 "matched_pairs": [],
-                "old_tail_fully_consumed": False,
-                "new_suffix_observation_ids": [],
+                "new_suffix_indexes": [],
+                "overlap_candidates": [
+                    {"old_start": 0, "new_start": 0, "size": 1},
+                    {"old_start": 0, "new_start": 1, "size": 1},
+                ],
             },
         ), patch(
             "chejin_worker_client.omniauto_vision.process_image_slot"
@@ -9266,16 +16473,16 @@ class TaskRunnerTest(unittest.TestCase):
         )
 
         with patch(
-            "chejin_worker_client.task_runner.align_committed_message_sequence",
+            "chejin_worker_client.task_runner.compare_business_viewport_continuity",
             return_value={
-                "pre_sequence_source": "empty_checkpoint",
-                "pre_frame_id": "checkpoint:none:timing",
-                "post_frame_id": "frame:timing",
-                "alignment_status": "ambiguous",
-                "candidate_alignment_count": 2,
+                "relation": "business_sequence_not_continuous",
+                "reason": "multiple_business_overlap_candidates",
                 "matched_pairs": [],
-                "old_tail_fully_consumed": False,
-                "new_suffix_observation_ids": [],
+                "new_suffix_indexes": [],
+                "overlap_candidates": [
+                    {"old_start": 0, "new_start": 0, "size": 1},
+                    {"old_start": 0, "new_start": 1, "size": 1},
+                ],
             },
         ):
             result = runner._read_one_wechat_target(
@@ -9415,6 +16622,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "observations": [raw_payload["observation"]],
             },
         }
+        payload = with_valid_outbox_sequence_evidence(payload)
 
         from chejin_worker_client.c2_outbox_recovery import (
             split_ingest_payload as real_split_ingest_payload,
@@ -9422,7 +16630,7 @@ class TaskRunnerTest(unittest.TestCase):
 
         def assert_raw_checkpoint_exists(candidate):
             stored = load_c2_outbox_entry(
-                f"c2-outbox:{read_run_id}"
+                c2_outbox_id(payload)
             )
             self.assertIsNotNone(stored)
             self.assertEqual(
@@ -9498,7 +16706,7 @@ class TaskRunnerTest(unittest.TestCase):
         )
 
         self.assertFalse(delivery["ok"])
-        stored = load_c2_outbox_entry(f"c2-outbox:{read_run_id}")
+        stored = load_c2_outbox_entry(c2_outbox_id(payload))
         self.assertEqual(stored["status"], "capability_paused")
         self.assertEqual(
             stored["payload"]["messages"][0]["content"],
@@ -9553,12 +16761,322 @@ class TaskRunnerTest(unittest.TestCase):
             )
 
         self.assertFalse(delivery["ok"])
-        stored = load_c2_outbox_entry(f"c2-outbox:{read_run_id}")
+        stored = load_c2_outbox_entry(c2_outbox_id(payload))
         self.assertEqual(stored["status"], "capability_paused")
         self.assertEqual(stored["payload"]["messages"], messages)
         self.assertEqual(api.message_payloads, [])
 
-    def test_c2_voice_click_failed_still_closes_current_screen_in_one_ingest(self):
+    def test_c2_outbox_restart_prepares_incomplete_partition_without_requiring_final_frame(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(
+                    ok=True,
+                    result_code="invite_sent",
+                    message="unused",
+                )
+            ),
+        )
+        unique = str(time.time_ns())
+        read_run_id = f"read-split-restart-{unique}"
+        observations = []
+        messages = []
+        for index in range(1, 31):
+            observation_id = f"split-restart-observation-{index}-{unique}"
+            observation = {
+                "schema_version": 3,
+                "observation_id": observation_id,
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "message_type": "text",
+                "voice_state": "not_voice",
+                "content_clean": f"第 {index} 条混合链路拆包事实",
+                "screen_order": index,
+            }
+            observations.append(observation)
+            messages.append(
+                {
+                    "source_message_key": f"split-restart-source-{index}-{unique}",
+                    "dedupe_key": f"split-restart-dedupe-{index}-{unique}",
+                    "sender_role_hint": "customer",
+                    "message_type": "text",
+                    "content": observation["content_clean"],
+                    "item_state": "completed",
+                    "flow_state": "completed",
+                    "raw_payload": {
+                        "observation": copy.deepcopy(observation),
+                        "voice_transcription_meta": {
+                            "transport_padding": "x" * 80_000,
+                        },
+                    },
+                }
+            )
+        payload = {
+            "read_run_id": read_run_id,
+            "conversation_id": f"conv-split-restart-{unique}",
+            "authorization_revision": f"revision-split-restart-{unique}",
+            "messages": messages,
+            "evidence": {
+                "observations": observations,
+                "sequence_alignment_evidence": {
+                    "pre_sequence_source": "empty_checkpoint",
+                    "pre_frame_id": f"checkpoint:none:{unique}",
+                    "post_frame_id": f"frame:split-restart:{unique}",
+                    "alignment_status": "not_required",
+                    "candidate_alignment_count": 0,
+                    "matched_pairs": [],
+                    "old_tail_fully_consumed": True,
+                    "new_suffix_observation_ids": [
+                        item["observation_id"] for item in observations
+                    ],
+                },
+            },
+        }
+        parent_id = enqueue_c2_outbox(payload)
+
+        prepared = runner._prepare_persisted_c2_outbox(
+            outbox_id=parent_id,
+            payload=payload,
+        )
+
+        self.assertIsNotNone(prepared)
+        self.assertGreater(len(prepared), 1)
+        first_child_id, first_partition = prepared[0]
+        partition_meta = first_partition["evidence"]["ingest_partition"]
+        self.assertLess(partition_meta["index"], partition_meta["count"])
+        self.assertLess(
+            len(first_partition["evidence"]["observations"]),
+            len(observations),
+        )
+
+        restarted = runner._prepare_persisted_c2_outbox(
+            outbox_id=first_child_id,
+            payload=first_partition,
+        )
+
+        self.assertEqual(restarted, [(first_child_id, first_partition)])
+        child = load_c2_outbox_entry(first_child_id)
+        self.assertNotEqual(child["status"], "capability_paused")
+        self.assertEqual(api.message_payloads, [])
+
+    def test_same_read_run_submits_each_new_fact_set_through_a_new_outbox(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(
+                    ok=True,
+                    result_code="invite_sent",
+                    message="unused",
+                )
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        base = {
+            "read_run_id": "read-multi-outbox-production",
+            "conversation_id": "conv-multi-outbox-production",
+            "authorization_revision": "revision-multi-outbox-production",
+            "evidence": {"observations": []},
+        }
+        message_a = {
+            "source_message_key": "source-a",
+            "dedupe_key": "dedupe-a",
+            "sender_role_hint": "customer",
+            "message_type": "text",
+            "content": "A",
+            "item_state": "completed",
+            "flow_state": "completed",
+        }
+        message_b = {
+            "source_message_key": "source-b",
+            "dedupe_key": "dedupe-b",
+            "sender_role_hint": "customer",
+            "message_type": "voice",
+            "content": "B",
+            "item_state": "completed",
+            "flow_state": "completed",
+            "raw_payload": {
+                "voice_transcription_meta": {
+                    "state": "voice_transcribe_completed",
+                    "canonical_voice_action_id": "voice-action-b",
+                    "artifact_dir": "C:/diagnostic-only",
+                }
+            },
+        }
+        first_payload = with_valid_outbox_sequence_evidence(
+            {**base, "messages": [message_a]}
+        )
+        second_payload = with_valid_outbox_sequence_evidence(
+            {**base, "messages": [message_a, message_b]}
+        )
+
+        first = runner._submit_c2_outbox_payload(
+            binding=binding,
+            payload=first_payload,
+            operation="message_ingest",
+        )
+        second = runner._submit_c2_outbox_payload(
+            binding=binding,
+            payload=second_payload,
+            operation="message_ingest",
+        )
+
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(second["ok"], second)
+        self.assertNotEqual(first["outbox_id"], second["outbox_id"])
+        self.assertEqual(len(api.message_payloads), 2)
+        self.assertEqual(
+            [len(payload["messages"]) for payload in api.message_payloads],
+            [1, 2],
+        )
+        with db_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT outbox_id, status
+                FROM c2_ingest_outbox
+                WHERE read_run_id = ?
+                ORDER BY created_at
+                """,
+                (base["read_run_id"],),
+            ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["status"] for row in rows}, {"confirmed"})
+
+    def test_outbox_fact_collision_blocks_backend_delivery(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(
+                    ok=True,
+                    result_code="invite_sent",
+                    message="unused",
+                )
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        message = {
+            "source_message_key": "source-collision",
+            "dedupe_key": "dedupe-collision",
+            "sender_role_hint": "customer",
+            "message_type": "text",
+            "content": "original",
+            "item_state": "completed",
+            "flow_state": "completed",
+        }
+        payload = {
+            "read_run_id": "read-collision-production",
+            "conversation_id": "conv-collision-production",
+            "authorization_revision": "revision-collision-production",
+            "messages": [message],
+            "evidence": {"observations": []},
+        }
+        payload = with_valid_outbox_sequence_evidence(payload)
+        first = runner._submit_c2_outbox_payload(
+            binding=binding,
+            payload=payload,
+            operation="message_ingest",
+        )
+        collision = runner._submit_c2_outbox_payload(
+            binding=binding,
+            payload={
+                **payload,
+                "messages": [{**message, "content": "changed"}],
+            },
+            operation="message_ingest",
+        )
+
+        self.assertTrue(first["ok"], first)
+        self.assertFalse(collision["ok"], collision)
+        self.assertEqual(
+            collision["error_code"],
+            "C2_OUTBOX_LOGICAL_FACT_COLLISION",
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        stored = load_c2_outbox_entry(first["outbox_id"])
+        self.assertEqual(
+            stored["payload"]["messages"][0]["content"],
+            "original",
+        )
+
+    def test_confirmed_outbox_retry_reuses_id_without_second_backend_call(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(
+                    ok=True,
+                    result_code="invite_sent",
+                    message="unused",
+                )
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        message = {
+            "source_message_key": "source-retry-confirmed",
+            "dedupe_key": "dedupe-retry-confirmed",
+            "sender_role_hint": "customer",
+            "message_type": "text",
+            "content": "same fact",
+            "item_state": "completed",
+            "flow_state": "completed",
+        }
+        payload = {
+            "read_run_id": "read-retry-confirmed",
+            "conversation_id": "conv-retry-confirmed",
+            "authorization_revision": "revision-original",
+            "messages": [message],
+            "evidence": {
+                "observations": [],
+                "timing": {"elapsed": 1.0},
+            },
+        }
+        payload = with_valid_outbox_sequence_evidence(payload)
+        first = runner._submit_c2_outbox_payload(
+            binding=binding,
+            payload=payload,
+            operation="message_ingest",
+        )
+        retried = runner._submit_c2_outbox_payload(
+            binding=binding,
+            payload={
+                **payload,
+                "authorization_revision": "revision-retried",
+                "evidence": {
+                    **payload["evidence"],
+                    "timing": {"elapsed": 99.0},
+                },
+            },
+            operation="message_ingest",
+        )
+
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(retried["ok"], retried)
+        self.assertEqual(first["outbox_id"], retried["outbox_id"])
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(
+            load_c2_outbox_entry(first["outbox_id"])["status"],
+            "confirmed",
+        )
+
+    def test_c2_voice_click_failed_faults_without_ingest(self):
         api = FakeApi(None)
         api.read_targets = [
             WechatReadTarget(
@@ -9625,6 +17143,7 @@ class TaskRunnerTest(unittest.TestCase):
         }
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
+        runner.binding = binding
 
         runner._read_state_target_queue(binding)
 
@@ -9639,24 +17158,11 @@ class TaskRunnerTest(unittest.TestCase):
         )
         self.assertEqual(len(bridge.locate_chats), 1)
         self.assertEqual(len(bridge.message_reads), 1)
-        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(api.message_payloads, [])
+        self.assertIn("faulted", api.run_status_updates)
         self.assertEqual(
-            {
-                (item["message_type"], item["sender_role_hint"])
-                for item in api.message_payloads[0]["messages"]
-            },
-            {("voice", "customer"), ("text", "self")},
-        )
-        self.assertEqual(api.message_payloads[0]["evidence"]["flow_gate_errors"], ["C2_VOICE_TRANSCRIBE_FAILED"])
-        failed_voice = next(
-            item
-            for item in api.message_payloads[0]["messages"]
-            if item["message_type"] == "voice"
-        )
-        self.assertEqual(failed_voice["item_state"], "failed")
-        self.assertEqual(
-            failed_voice["raw_payload"]["error_code"],
-            "VOICE_TRANSCRIBE_CLICK_FAILED",
+            list_c2_ledger_entries("conv-1", message_type="voice"),
+            [],
         )
 
     def test_c2_voice_sidecar_timeout_fails_closed_without_reclick_or_ingest(self):
@@ -9740,7 +17246,7 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(api.message_payloads, [])
         self.assertEqual(
             runner.c2_stats["last_error"],
-            "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            "RPA_SIDECAR_TIMEOUT",
         )
         journals = list_action_journals(
             conversation_id="conv-1",
@@ -9887,7 +17393,7 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(len(bridge.get_messages_payloads), 1)
         self.assertEqual(
             runner.c2_stats["last_error"],
-            "C2_VOICE_IDENTITY_CONTRACT_INVALID",
+            "RPA_SIDECAR_TIMEOUT",
         )
         journals = list_action_journals(
             conversation_id=target.conversation_id,
@@ -10028,13 +17534,7 @@ class TaskRunnerTest(unittest.TestCase):
             ocr_confidence=0.98,
             read_reason="waiting_user_reply",
             authorization_revision="revision-conv-1",
-            raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 1,
-                    "recent_messages": [],
-                }
-            },
+            raw={"identity_checkpoint": identity_checkpoint()},
         )
         bridge = FakeBridge(RpaResult(ok=True, result_code="invite_sent", message="unused"), message_sender_role="customer")
         runner, _ = self.make_runner(api, bridge)
@@ -10091,13 +17591,7 @@ class TaskRunnerTest(unittest.TestCase):
             remark_code="CJFRAME01",
             read_reason="waiting_user_reply",
             authorization_revision="revision-frame-reuse",
-            raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 1,
-                    "recent_messages": [],
-                }
-            },
+            raw={"identity_checkpoint": identity_checkpoint()},
         )
         bridge = FakeBridge(RpaResult(ok=True, result_code="unused", message="unused"))
         snapshot = bridge._contractual_message_payload(
@@ -10445,16 +17939,22 @@ class TaskRunnerTest(unittest.TestCase):
             )
             raise RuntimeError("adapter_crashed_after_trigger")
 
+        action_payload = {
+            "frame_id": f"frame-image-adapter-{unique}",
+            "observations": [observation],
+        }
+        action_payload["send_context_guard"] = (
+            FakeBridge._send_context_guard([observation])
+        )
+        FakeBridge._attach_image_frame_action_bindings(action_payload)
+
         with patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
             side_effect=crash_after_trigger,
         ):
             result = runner._execute_one_image_slot_vision(
                 target=target,
-                payload={
-                    "frame_id": f"frame-image-adapter-{unique}",
-                    "observations": [observation],
-                },
+                payload=action_payload,
                 observation=observation,
                 action_local_id=source_key,
                 cancel_check=None,
@@ -10471,18 +17971,18 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(len(journals), 1)
         item = journals[0][1]["items"][source_key]
         self.assertEqual(item["action_phase"], "quarantined")
-        self.assertEqual(item["business_state"], "failed")
+        self.assertEqual(item["business_state"], "technical_failed")
         self.assertEqual(
             item["error_code"],
             "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
         )
         self.assertEqual(
             item["terminal_payload"]["state"],
-            "failed",
+            "technical_failed",
         )
         self.assertEqual(
             item["terminal_payload"]["media_action_terminal"],
-            "identity_unresolved",
+            "technical_failed",
         )
 
     def test_c2_recent_visible_hit_survives_one_ocr_miss(self):
@@ -10561,6 +18061,11 @@ class TaskRunnerTest(unittest.TestCase):
 
         runner._run_c2_scan_round(binding, reason="unit")
 
+        self.assertEqual(
+            bridge.calibration_prepare_calls,
+            2,
+            "C2 scan and subsequent read are two UI transactions and must each reuse the startup calibration gate",
+        )
         self.assertEqual(len(bridge.message_reads), 1)
         self.assertEqual(bridge.locate_chats[0]["target_mode"], "visible")
         self.assertEqual(bridge.locate_chats[0]["rpa_session_key"], "wx:rpa:v1:a")
@@ -11187,6 +18692,62 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(bridge.message_reads[0]["target_mode"], "current")
         self.assertIn("ingest:1", api.events)
 
+    def test_c2_visible_sidecar_consumes_merged_search_without_second_process(self):
+        api = FakeApi(None)
+        api.read_targets = [
+            WechatReadTarget(
+                conversation_id="conv-merged-search",
+                rpa_session_key="wx:rpa:v1:a",
+                display_name="CJTEST01 许聪",
+                remark_code="CJTEST01",
+                row_fingerprint={"title_text": "CJTEST01 许聪"},
+                ocr_confidence=0.98,
+                read_reason="waiting_user_reply",
+            )
+        ]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="invite_sent", message="unused")
+        )
+
+        def locate_chat(
+            *, display_name: str, rpa_session_key: str, **kwargs
+        ):
+            bridge.c2_operation_order.append("locate_chat")
+            bridge.locate_chats.append(
+                {
+                    "display_name": display_name,
+                    "rpa_session_key": rpa_session_key,
+                    **kwargs,
+                }
+            )
+            return {
+                "ok": False,
+                "adapter": "mock",
+                "state": "remark_code_search_no_match",
+                "error_code": "TARGET_NOT_CONFIRMED",
+                "sidecar_run_id": "locate-visible-merged-search",
+                "target_mode": "visible",
+                "open_chat_timing": {
+                    "open_chat_merged_remark_search_attempted": True,
+                    "open_chat_merged_remark_search_baseline_reused": True,
+                },
+            }
+
+        bridge.locate_chat = locate_chat  # type: ignore[method-assign]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+
+        runner._run_c2_scan_round(binding, reason="unit")
+
+        self.assertEqual(len(bridge.locate_chats), 1)
+        self.assertEqual(bridge.locate_chats[0]["target_mode"], "visible")
+        self.assertEqual(bridge.message_reads, [])
+
     def test_c2_visible_stale_after_click_reauthorizes_and_relocates_once(self):
         api = FakeApi(None)
         target = WechatReadTarget(
@@ -11567,6 +19128,7 @@ class TaskRunnerTest(unittest.TestCase):
             ocr_confidence=0.98,
             read_reason="visible_unread",
             authorization_revision="revision-visible-unread-empty",
+            raw={"identity_checkpoint": identity_checkpoint()},
         )
         api.read_targets = [target]
         bridge = FakeBridge(
@@ -11575,11 +19137,20 @@ class TaskRunnerTest(unittest.TestCase):
         bridge.get_messages_payloads = [
             {
                 "ok": True,
+                "frame_id": "frame-visible-unread-empty",
                 "observation_schema_version": 3,
                 "observations": [],
+                "tail_complete": True,
+                "send_context_guard": production_send_context_guard(
+                    [],
+                    layout_ok=True,
+                ),
                 "state": "messages_ocr",
                 "sidecar_run_id": "visible-unread-empty-run",
             }
+        ]
+        bridge.locate_payloads = [
+            confirmed_private_target_payload("CJEMPTY01")
         ]
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(
@@ -11614,6 +19185,7 @@ class TaskRunnerTest(unittest.TestCase):
             remark_code="CJEMPTY02",
             read_reason="waiting_user_reply",
             authorization_revision="revision-waiting-empty",
+            raw={"identity_checkpoint": identity_checkpoint()},
         )
         api.read_targets = [target]
         bridge = FakeBridge(
@@ -11622,11 +19194,20 @@ class TaskRunnerTest(unittest.TestCase):
         bridge.get_messages_payloads = [
             {
                 "ok": True,
+                "frame_id": "frame-waiting-empty",
                 "observation_schema_version": 3,
                 "observations": [],
+                "tail_complete": True,
+                "send_context_guard": production_send_context_guard(
+                    [],
+                    layout_ok=True,
+                ),
                 "state": "messages_ocr",
                 "sidecar_run_id": "waiting-empty-run",
             }
+        ]
+        bridge.locate_payloads = [
+            confirmed_private_target_payload("CJEMPTY02")
         ]
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(
@@ -11651,6 +19232,60 @@ class TaskRunnerTest(unittest.TestCase):
                 "authorization_read_reason"
             ],
             "waiting_user_reply",
+        )
+
+    def test_c2_empty_read_without_private_viewport_proof_is_rejected(self):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-empty-proof-missing",
+            rpa_session_key="wx:rpa:v1:empty-proof-missing",
+            display_name="CJEMPTY03 客户",
+            remark_code="CJEMPTY03",
+            read_reason="waiting_user_reply",
+            authorization_revision="revision-empty-proof-missing",
+            raw={"identity_checkpoint": identity_checkpoint()},
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.get_messages_payloads = [
+            {
+                "ok": True,
+                "frame_id": "frame-empty-proof-missing",
+                "observations": [],
+                "tail_complete": True,
+                "send_context_guard": production_send_context_guard(
+                    [],
+                    layout_ok=True,
+                ),
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+
+        result = runner._read_one_wechat_target(
+            binding,
+            target,
+            current_step="state_target_message_read",
+            enforce_read_targets=False,
+        )
+
+        self.assertFalse(result.get("ok"), result)
+        self.assertEqual(
+            result.get("error_code"),
+            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
+        )
+        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(api.message_payloads[0]["messages"], [])
+        self.assertEqual(
+            api.message_payloads[0]["evidence"]["flow_gate_errors"],
+            ["MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"],
         )
 
     def test_c2_visible_unread_all_duplicate_result_still_reports_completion(self):
@@ -12158,13 +19793,40 @@ class TaskRunnerTest(unittest.TestCase):
                     run_status="running",
                 )
 
-                runner._read_state_target_queue(binding, targets=[target])
+                emitted_timings: list[dict] = []
+                with (
+                    patch(
+                        "chejin_worker_client.task_runner.load_process_run",
+                        return_value="process-run-c2-locate-failure",
+                    ),
+                    patch(
+                        "chejin_worker_client.task_runner.enqueue_c2_flow_timing_stages",
+                        side_effect=lambda **kwargs: emitted_timings.append(
+                            kwargs["flow_timing"]
+                        )
+                        or [],
+                    ),
+                    patch(
+                        "chejin_worker_client.task_runner.schedule_stage_event_upload"
+                    ),
+                ):
+                    runner._read_state_target_queue(binding, targets=[target])
 
                 self.assertEqual(
                     [item["target_mode"] for item in bridge.locate_chats],
                     ["visible", "search_by_remark_code"],
                 )
                 self.assertEqual(bridge.message_reads, [])
+                locate_phases = [
+                    phase
+                    for timing in emitted_timings
+                    for phase in timing.get("phases", [])
+                    if phase.get("name") == "target_chat_locate"
+                ]
+                self.assertEqual(len(locate_phases), 2)
+                self.assertTrue(all(phase.get("failed") is True for phase in locate_phases))
+                self.assertTrue(all(phase.get("completed") is False for phase in locate_phases))
+                self.assertEqual(locate_phases[-1].get("error_code"), error_code)
                 self.assertEqual(api.message_payloads, [])
 
     def test_c2_backend_ignored_message_is_not_reported_as_success(self):
@@ -12842,6 +20504,33 @@ class TaskRunnerTest(unittest.TestCase):
                     "batch_id": "batch-friend-pre-send",
                     "token": "continuation-batch-friend-pre-send",
                 },
+                "pre_send_fact_checkpoint_context": {
+                    "schema_version": 1,
+                    "checkpoint": (
+                        pre_send_fact_checkpoint_response(
+                            conversation_id="conv-friend-pre-send",
+                            batch_id="batch-friend-pre-send",
+                            reply_action_id=(
+                                "reply-action-friend-pre-send"
+                            ),
+                            facts=[],
+                            baseline_kind="friend_welcome_empty",
+                            authoritative_frame_source="control_empty",
+                        )["pre_send_fact_checkpoint"]
+                    ),
+                    "binding": (
+                        pre_send_fact_checkpoint_response(
+                            conversation_id="conv-friend-pre-send",
+                            batch_id="batch-friend-pre-send",
+                            reply_action_id=(
+                                "reply-action-friend-pre-send"
+                            ),
+                            facts=[],
+                            baseline_kind="friend_welcome_empty",
+                            authoritative_frame_source="control_empty",
+                        )["pre_send_fact_checkpoint_binding"]
+                    ),
+                },
             },
         )
         api.read_targets = [target]
@@ -12979,6 +20668,181 @@ class TaskRunnerTest(unittest.TestCase):
             result["error_code"],
             "OMNIAUTO_OBSERVATION_CONTRACT_INVALID",
         )
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(bridge.voice_transcribes, [])
+
+    def test_sidecar_same_row_voice_conflict_is_zero_click_and_zero_ingest(
+        self,
+    ):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-voice-row-conflict",
+            rpa_session_key="wx:rpa:v1:voice-row-conflict",
+            display_name="CJVOICECF",
+            remark_code="CJVOICECF",
+            row_fingerprint={"title_text": "CJVOICECF"},
+            read_reason="waiting_user_reply",
+            authorization_revision="revision-voice-row-conflict",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.locate_payloads = [
+            {
+                "ok": True,
+                "state": "chat_target_confirmed",
+                "conversation_type": "private",
+                "conversation_type_evidence": {
+                    "matched": True,
+                    "short_code_confirmed": True,
+                    "admission_allowed": True,
+                    "conversation_type": "private",
+                    "raw_title": "CJVOICECF",
+                },
+            }
+        ]
+        sidecar = production_sidecar_module()
+        observations = sidecar.build_message_observations_v3(
+            [
+                {
+                    "id": "voice-row-conflict",
+                    "type": "voice",
+                    "sender_role": "customer",
+                    "voice_duration": 3,
+                    "voice_duration_text": '3"',
+                    "bubble_rect": [478, 402, 524, 427],
+                    "avatar_alignment": {"role": "customer"},
+                    "quality_flags": [
+                        "untranscribed_voice_placeholder"
+                    ],
+                }
+            ],
+            {
+                "detected": True,
+                "sender_role": "self",
+                "voice_duration": 3,
+                "anchor_stable_key": "voice-stable:conflict",
+                "bubble_rect": [478, 402, 524, 427],
+            },
+        )
+        observation_errors = [
+            {
+                "observation_id": item["observation_id"],
+                "row_kind": item["row_kind"],
+                "error_codes": list(item.get("contract_errors") or []),
+            }
+            for item in observations
+            if item.get("contract_errors")
+        ]
+        bridge.get_messages_payloads = [
+            {
+                "ok": True,
+                "observations": observations,
+                "observation_validation_errors": observation_errors,
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+
+        result = runner._read_one_wechat_target(
+            binding,
+            target,
+            current_step="state_target_message_read",
+            enforce_read_targets=True,
+        )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error_code"],
+            "OMNIAUTO_OBSERVATION_CONTRACT_INVALID",
+        )
+        self.assertEqual(bridge.voice_transcribes, [])
+        self.assertEqual(api.message_payloads, [])
+
+    def test_sidecar_message_identity_claim_is_rejected_before_media_or_ingest(self):
+        api = FakeApi(None)
+        target = WechatReadTarget(
+            conversation_id="conv-sidecar-identity-overreach",
+            rpa_session_key="wx:rpa:v1:sidecar-identity-overreach",
+            display_name="CJSIDE01",
+            remark_code="CJSIDE01",
+            row_fingerprint={"title_text": "CJSIDE01"},
+            read_reason="waiting_user_reply",
+            authorization_revision="revision-sidecar-identity-overreach",
+        )
+        api.read_targets = [target]
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="unused", message="unused")
+        )
+        bridge.locate_payloads = [
+            {
+                "ok": True,
+                "state": "chat_target_confirmed",
+                "conversation_type": "private",
+                "conversation_type_evidence": {
+                    "matched": True,
+                    "short_code_confirmed": True,
+                    "admission_allowed": True,
+                    "conversation_type": "private",
+                    "raw_title": "CJSIDE01",
+                },
+            }
+        ]
+        bridge.get_messages_payloads = [
+            {
+                "ok": True,
+                "observations": [
+                    {
+                        "schema_version": 3,
+                        "observation_id": "win32_ocr:voice-1",
+                        "row_kind": "voice_bubble",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "message_type": "voice",
+                        "voice_state": "untranscribed",
+                        "worker_stable_id": "worker-message-forged",
+                        "source_message": {
+                            "id": "win32_ocr:voice-1",
+                            "source_adapter": "win32_ocr",
+                            "native_source_message_id": "",
+                        },
+                    }
+                ],
+            }
+        ]
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+
+        with patch.object(
+            runner, "_finish_new_visible_voices_in_current_chat"
+        ) as voice_actions, patch.object(
+            runner, "_process_final_image_slots"
+        ) as image_actions:
+            result = runner._read_one_wechat_target(
+                binding,
+                target,
+                current_step="state_target_message_read",
+                enforce_read_targets=True,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error_code"],
+            "C2_SIDECAR_IDENTITY_CONTRACT_INVALID",
+        )
+        voice_actions.assert_not_called()
+        image_actions.assert_not_called()
         self.assertEqual(api.message_payloads, [])
         self.assertEqual(bridge.voice_transcribes, [])
 
@@ -13125,7 +20989,7 @@ class TaskRunnerTest(unittest.TestCase):
         original_read_run_id = (
             f"read-outbox-expired-{time.time_ns()}"
         )
-        outbox_id = enqueue_c2_outbox(
+        outbox_id = enqueue_c2_outbox(with_valid_outbox_sequence_evidence(
             {
                 "read_run_id": original_read_run_id,
                 "conversation_id": "conv-outbox-expired",
@@ -13137,7 +21001,7 @@ class TaskRunnerTest(unittest.TestCase):
                     }
                 ],
             }
-        )
+        ))
 
         assert runner._replay_c2_outbox(binding) is False
         waiting = next(
@@ -13212,7 +21076,7 @@ class TaskRunnerTest(unittest.TestCase):
             ingest_state="waiting",
             result={"state": "completed"},
         )
-        outbox_id = enqueue_c2_outbox(
+        outbox_id = enqueue_c2_outbox(with_valid_outbox_sequence_evidence(
             {
                 "read_run_id": f"read-collision-{time.time_ns()}",
                 "conversation_id": "conv-collision",
@@ -13234,7 +21098,7 @@ class TaskRunnerTest(unittest.TestCase):
                     }
                 ],
             }
-        )
+        ))
 
         self.assertFalse(runner._replay_c2_outbox(binding))
         quarantined = load_c2_outbox_entry(outbox_id)
@@ -13283,7 +21147,7 @@ class TaskRunnerTest(unittest.TestCase):
             run_status="running",
         )
         conversation_id = f"conv-nonrekeyable-{time.time_ns()}"
-        outbox_id = enqueue_c2_outbox(
+        outbox_id = enqueue_c2_outbox(with_valid_outbox_sequence_evidence(
             {
                 "read_run_id": f"read-{time.time_ns()}",
                 "conversation_id": conversation_id,
@@ -13298,7 +21162,7 @@ class TaskRunnerTest(unittest.TestCase):
                     }
                 ],
             }
-        )
+        ))
 
         self.assertFalse(runner._replay_c2_outbox(binding))
         self.assertEqual(attempts, 1)
@@ -13316,36 +21180,41 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertTrue(runner._replay_c2_outbox(binding))
         self.assertEqual(attempts, 1)
 
-    def test_same_frame_ocr_and_visual_voice_aliases_collapse_once(self):
+    def test_worker_contract_accepts_shared_structural_alias_on_distinct_rows(self):
         common = {
             "row_kind": "voice_bubble",
             "sender_role": "customer",
             "sender_role_source": "same_row_avatar",
             "message_type": "voice",
             "voice_state": "untranscribed",
-            "bubble_rect": [400, 100, 600, 140],
         }
-        collapsed = collapse_same_frame_voice_aliases(
-            [
+        payload = {
+            "observation_schema_version": 3,
+            "observations": [
                 {
                     **common,
                     "observation_id": "ocr-voice",
-                    "voice_anchor_stable_key": "stable-anchor",
+                    "bubble_rect": [400, 100, 600, 140],
+                    "voice_anchor_stable_key": "voice-stable:upper",
+                    "voice_anchor_structural_key": (
+                        "voice-structural:shared"
+                    ),
                 },
                 {
                     **common,
                     "observation_id": "visual-voice",
-                    "voice_anchor_structural_key": "structural-anchor",
-                    "quality_flags": ["visual_voice_hint"],
+                    "bubble_rect": [400, 180, 600, 220],
+                    "voice_anchor_stable_key": "voice-stable:lower",
+                    "voice_anchor_structural_key": (
+                        "voice-structural:shared"
+                    ),
                 },
-            ]
-        )
+            ],
+        }
 
-        self.assertEqual(len(collapsed), 1)
-        self.assertEqual(
-            set(collapsed[0]["_voice_action_anchor_keys"]),
-            {"stable-anchor", "structural-anchor"},
-        )
+        # Worker validates the envelope; it does not treat a structural alias
+        # as a second message identity system or merge the physical rows.
+        self.assertEqual(sidecar_contract_error(payload), "")
 
     def test_identity_quarantine_skips_only_affected_conversation(self):
         api = FakeApi(None)
@@ -13635,29 +21504,55 @@ class TaskRunnerTest(unittest.TestCase):
             ingest_state="waiting",
             result={"state": "completed"},
         )
-        outbox_id = enqueue_c2_outbox(
-            {
-                "read_run_id": f"read-rollback-{time.time_ns()}",
-                "conversation_id": conversation_id,
-                "authorization_revision": "revision-1",
-                "messages": [],
-            }
+        old_ledger_before = load_c2_ledger_entry(
+            conversation_id,
+            old_source_key,
         )
+        read_run_id = f"read-rollback-{time.time_ns()}"
+        original_payload = {
+            "read_run_id": read_run_id,
+            "conversation_id": conversation_id,
+            "authorization_revision": "revision-1",
+            "messages": [
+                {
+                    "source_message_key": old_source_key,
+                    "dedupe_key": "dedupe-old",
+                    "sender_role_hint": "customer",
+                    "message_type": "text",
+                    "content": "original fact",
+                    "item_state": "completed",
+                    "flow_state": "completed",
+                    "raw_payload": {},
+                }
+            ],
+        }
+        outbox_id = enqueue_c2_outbox(
+            original_payload
+        )
+        outbox_before = load_c2_outbox_entry(outbox_id)
 
-        with self.assertRaisesRegex(ValueError, "C2_OUTBOX_NOT_WAITING"):
+        with self.assertRaisesRegex(
+            ValueError,
+            "C2_OUTBOX_IDENTITY_MISMATCH",
+        ):
             refresh_c2_outbox_payload(
                 outbox_id,
                 {
                     "read_run_id": "read-rollback-refreshed",
                     "conversation_id": conversation_id,
                     "authorization_revision": "revision-2",
-                    "messages": [],
+                    "messages": original_payload["messages"],
                 },
                 next_status="waiting",
             )
 
-        self.assertIsNotNone(
-            load_c2_ledger_entry(conversation_id, old_source_key)
+        self.assertEqual(
+            load_c2_outbox_entry(outbox_id),
+            outbox_before,
+        )
+        self.assertEqual(
+            load_c2_ledger_entry(conversation_id, old_source_key),
+            old_ledger_before,
         )
         self.assertIsNone(
             load_c2_ledger_entry(conversation_id, new_source_key)
@@ -13705,7 +21600,7 @@ class TaskRunnerTest(unittest.TestCase):
             ingest_state="waiting",
             result={"state": "completed"},
         )
-        outbox_id = enqueue_c2_outbox(
+        outbox_id = enqueue_c2_outbox(with_valid_outbox_sequence_evidence(
             {
                 "read_run_id": original_read_run_id,
                 "conversation_id": "conv-outbox-invalid",
@@ -13772,7 +21667,7 @@ class TaskRunnerTest(unittest.TestCase):
                     ],
                 },
             }
-        )
+        ))
 
         original_payload = copy.deepcopy(
             load_c2_outbox_entry(outbox_id)["payload"]
@@ -13912,7 +21807,7 @@ class TaskRunnerTest(unittest.TestCase):
             ingest_state="waiting",
             result={"state": "completed"},
         )
-        outbox_id = enqueue_c2_outbox(
+        outbox_id = enqueue_c2_outbox(with_valid_outbox_sequence_evidence(
             {
                 "read_run_id": f"read-validation-paused-{time.time_ns()}",
                 "conversation_id": conversation_id,
@@ -13924,7 +21819,7 @@ class TaskRunnerTest(unittest.TestCase):
                     }
                 ],
             }
-        )
+        ))
 
         self.assertFalse(runner._replay_c2_outbox(binding))
         self.assertEqual(
@@ -13938,6 +21833,7 @@ class TaskRunnerTest(unittest.TestCase):
             )["ingest_state"],
             "waiting",
         )
+        self.assertEqual(binding.run_status, "paused")
         incident_log = next(
             row
             for row in read_logs(limit=50)
@@ -13956,16 +21852,161 @@ class TaskRunnerTest(unittest.TestCase):
             "capability_paused",
         )
 
-    def test_c2_outbox_replay_confirms_exact_source_key_without_rerunning_rpa(self):
+    def test_uat_malformed_persisted_alignment_never_reaches_http_and_pauses(self):
+        api = FakeApi(None)
+        runner, _ = self.make_runner(
+            api,
+            FakeBridge(
+                RpaResult(ok=True, result_code="ok", message="unused")
+            ),
+        )
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        read_run_id = f"read-uat-malformed-{time.time_ns()}"
+        begin_runtime_flow(read_run_id, "c2_read")
+        runner._restart_recovery_flow_id = read_run_id
+        api.inflight_flow_id = read_run_id
+        api.inflight_flow_state = {
+            "status": "draining",
+            "flow_id": read_run_id,
+            "flow_kind": "c2_read",
+        }
+        runner._backend_inflight_flow_state = dict(api.inflight_flow_state)
+        save_c2_ledger_terminal(
+            conversation_id="conv-uat-malformed-alignment",
+            source_message_key="source:uat-voice",
+            origin_read_run_id=read_run_id,
+            dedupe_key="dedupe:uat-voice",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={"state": "completed"},
+        )
+        outbox_id = enqueue_c2_outbox(
+            {
+                "contract_version": 3,
+                # Preserve the exact released client revision from the
+                # Windows incident.  Local preflight must quarantine this
+                # persisted row before any HTTP/version negotiation.
+                "contract_revision": "0.9.45",
+                "read_run_id": read_run_id,
+                "conversation_id": "conv-uat-malformed-alignment",
+                "authorization_revision": "revision-uat-malformed",
+                "messages": [
+                    {
+                        "source_message_key": "source:uat-voice",
+                        "dedupe_key": "dedupe:uat-voice",
+                        "sender_role_hint": "customer",
+                        "message_type": "voice",
+                        "content": "有10万左右的二手车推荐吗？",
+                        "item_state": "completed",
+                        "flow_state": "completed",
+                    }
+                ],
+                "evidence": {
+                    "observations": [
+                        {
+                            "observation_id": f"uat-observation-{index}",
+                            "row_kind": row_kind,
+                            "sender_role": "customer",
+                            "message_type": message_type,
+                        }
+                        for index, (row_kind, message_type) in enumerate(
+                            (
+                                ("text_bubble", "text"),
+                                ("voice_transcript", "voice"),
+                                ("image_bubble", "image"),
+                            )
+                        )
+                    ],
+                    # Exact malformed shape captured in the Windows 0.9.45
+                    # Outbox: top-level keys existed, nested HTTP fields did
+                    # not, and both frame ids were empty.
+                    "sequence_alignment_evidence": {
+                        "pre_sequence_source": (
+                            "worker_business_viewport_continuity"
+                        ),
+                        "pre_frame_id": "",
+                        "post_frame_id": "",
+                        "alignment_status": "unique",
+                        "candidate_alignment_count": 1,
+                        "matched_pairs": [
+                            {"old_index": 0, "new_index": 0},
+                            {"old_index": 1, "new_index": 1},
+                            {"old_index": 2, "new_index": 2},
+                        ],
+                        "old_tail_fully_consumed": True,
+                        "new_suffix_observation_ids": [],
+                    },
+                },
+            }
+        )
+
+        self.assertFalse(runner._replay_c2_outbox(binding))
+        stored = load_c2_outbox_entry(outbox_id)
+        self.assertEqual(stored["status"], "capability_paused")
+        self.assertIn(
+            "C2_SEQUENCE_ALIGNMENT_EVIDENCE_INVALID",
+            str(stored["last_error"]),
+        )
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(binding.run_status, "paused")
+
+        # The released 0.9.45 database may already be in ``draining``.  The
+        # immutable malformed fact remains quarantined for diagnosis, while
+        # the old backend/local Flow is explicitly closed as technical_failed
+        # so the UI no longer lies about an in-progress operation.
+        runner._finish_restart_recovery_flow_if_settled(binding)
+        self.assertIsNone(load_runtime_control().get("inflight_flow_id"))
+        self.assertIsNone(runner._restart_recovery_flow_id)
+        self.assertTrue(
+            any(
+                event.startswith(
+                    f"finish:{read_run_id}:technical_failed:"
+                    "conv-uat-malformed-alignment:"
+                )
+                for event in api.inflight_flow_events
+            )
+        )
+        self.assertEqual(
+            load_c2_outbox_entry(outbox_id)["status"],
+            "capability_paused",
+        )
+        self.assertEqual(
+            load_c2_ledger_entry(
+                "conv-uat-malformed-alignment",
+                "source:uat-voice",
+            )["ingest_state"],
+            "waiting",
+        )
+
+    def test_c2_outbox_missing_sequence_evidence_is_quarantined_before_http(self):
         api = FakeApi(None)
         bridge = FakeBridge(RpaResult(ok=True, result_code="ok", message="unused"))
         runner, _ = self.make_runner(api, bridge)
         binding = Binding(worker_id="worker-1", worker_token="token", client_instance_id="client-1", run_status="running")
+        runner.binding = binding
         source_key = f"source-outbox-{time.time_ns()}"
         conversation_id = f"conv-outbox-{time.time_ns()}"
+        read_run_id = f"read-outbox-{time.time_ns()}"
+        begin_runtime_flow(read_run_id, "c2_read")
+        runner._restart_recovery_flow_id = read_run_id
+        api.inflight_flow_id = read_run_id
+        api.inflight_flow_state = {
+            "status": "draining",
+            "flow_id": read_run_id,
+            "flow_kind": "c2_read",
+        }
+        runner._backend_inflight_flow_state = dict(api.inflight_flow_state)
         save_c2_ledger_terminal(
             conversation_id=conversation_id,
             source_message_key=source_key,
+            origin_read_run_id=read_run_id,
             dedupe_key=f"dedupe:{source_key}",
             message_type="image",
             terminal_state="completed",
@@ -13974,7 +22015,7 @@ class TaskRunnerTest(unittest.TestCase):
         )
         outbox_id = enqueue_c2_outbox(
             {
-                "read_run_id": f"read-outbox-{time.time_ns()}",
+                "read_run_id": read_run_id,
                 "conversation_id": conversation_id,
                 "authorization_revision": "revision-current",
                 "messages": [
@@ -13987,11 +22028,104 @@ class TaskRunnerTest(unittest.TestCase):
             }
         )
 
-        assert runner._replay_c2_outbox(binding) is True
+        assert runner._replay_c2_outbox(binding) is False
 
-        assert load_c2_ledger_entry(conversation_id, source_key)["ingest_state"] == "confirmed"
-        assert all(item["outbox_id"] != outbox_id for item in list_c2_outbox_waiting(limit=100))
+        stored = load_c2_outbox_entry(outbox_id)
+        assert stored["status"] == "capability_paused"
+        assert "C2_SEQUENCE_ALIGNMENT_EVIDENCE_INVALID" in str(
+            stored["last_error"]
+        )
+        assert api.message_payloads == []
+        assert binding.run_status == "paused"
+        assert load_c2_ledger_entry(
+            conversation_id,
+            source_key,
+        )["ingest_state"] == "waiting"
         assert bridge.c2_operation_order == []
+
+        runner._finish_restart_recovery_flow_if_settled(binding)
+        assert load_runtime_control().get("inflight_flow_id") is None
+        assert runner._restart_recovery_flow_id is None
+        assert any(
+            event.startswith(
+                f"finish:{read_run_id}:technical_failed:{conversation_id}:"
+            )
+            for event in api.inflight_flow_events
+        )
+
+    def test_c2_outbox_with_only_waiting_ledger_still_requires_sequence_evidence(self):
+        api = FakeApi(None)
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="ok", message="unused")
+        )
+        runner, _ = self.make_runner(api, bridge)
+        binding = Binding(
+            worker_id="worker-1",
+            worker_token="token",
+            client_instance_id="client-1",
+            run_status="running",
+        )
+        runner.binding = binding
+        unique = str(time.time_ns())
+        read_run_id = f"read-ledger-only-{unique}"
+        conversation_id = f"conv-ledger-only-{unique}"
+        source_key = f"source-ledger-only-{unique}"
+        begin_runtime_flow(read_run_id, "c2_read")
+        runner._restart_recovery_flow_id = read_run_id
+        api.inflight_flow_id = read_run_id
+        api.inflight_flow_state = {
+            "status": "draining",
+            "flow_id": read_run_id,
+            "flow_kind": "c2_read",
+        }
+        runner._backend_inflight_flow_state = dict(api.inflight_flow_state)
+        save_c2_ledger_terminal(
+            conversation_id=conversation_id,
+            source_message_key=source_key,
+            origin_read_run_id=read_run_id,
+            dedupe_key=f"dedupe:{source_key}",
+            message_type="voice",
+            terminal_state="completed",
+            ingest_state="waiting",
+            result={"state": "completed"},
+        )
+        outbox_id = enqueue_c2_outbox(
+            {
+                "read_run_id": read_run_id,
+                "conversation_id": conversation_id,
+                "authorization_revision": "revision-ledger-only",
+                "messages": [],
+                "evidence": {
+                    "observations": [],
+                    "slot_ledger_states": [],
+                },
+            }
+        )
+
+        assert runner._replay_c2_outbox(binding) is False
+
+        stored = load_c2_outbox_entry(outbox_id)
+        assert stored["status"] == "capability_paused"
+        assert "C2_SEQUENCE_ALIGNMENT_EVIDENCE_INVALID" in str(
+            stored["last_error"]
+        )
+        assert api.message_payloads == []
+        assert binding.run_status == "paused"
+        assert load_c2_ledger_entry(
+            conversation_id,
+            source_key,
+        )["ingest_state"] == "waiting"
+        assert bridge.c2_operation_order == []
+
+        runner._finish_restart_recovery_flow_if_settled(binding)
+        assert load_runtime_control().get("inflight_flow_id") is None
+        assert runner._restart_recovery_flow_id is None
+        assert any(
+            event.startswith(
+                f"finish:{read_run_id}:technical_failed:{conversation_id}:"
+            )
+            for event in api.inflight_flow_events
+        )
 
     def test_c2_image_terminal_result_is_cached_without_second_vision_call(self):
         api = FakeApi(None)
@@ -14009,6 +22143,22 @@ class TaskRunnerTest(unittest.TestCase):
             "frame_id": f"frame-image-cache-{unique}",
             "authoritative_frame_source": "initial_read",
             "observations": [
+                {
+                    "schema_version": 3,
+                    "observation_id": f"text-anchor-{unique}",
+                    "row_kind": "text_bubble",
+                    "sender_role": "customer",
+                    "sender_role_source": "same_row_avatar",
+                    "message_type": "text",
+                    "content_clean": f"唯一图片前锚点-{unique}",
+                    "_worker_stable_id": "worker-message-99",
+                    "_worker_identity_scope": "committed",
+                    "bubble_rect": [420, 120, 650, 160],
+                    "source_message": {
+                        "id": f"text-message-{unique}",
+                        "type": "text",
+                    },
+                },
                 {
                     "schema_version": 3,
                     "observation_id": f"image-observation-{unique}",
@@ -14035,6 +22185,7 @@ class TaskRunnerTest(unittest.TestCase):
                 }
             ]
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
         completed = {
             "state": "completed",
             "action_phase": "confirmed",
@@ -14050,8 +22201,24 @@ class TaskRunnerTest(unittest.TestCase):
             "visual_bridge_input": {"summary": "车辆外观图"},
             "transaction": {
                 "action_phase": "confirmed",
-                "slot_identity_confirmed": True,
-                "clipboard_image_matches_target": True,
+                "ui_action_performed": True,
+                "current_frame_target_selected": True,
+                "physical_identity_inherited_from_prepare": False,
+                "trigger_observation_id": (
+                    f"image-observation-{unique}"
+                ),
+                "trigger_business_screen_order": 1,
+                "action_frame_observations": copy.deepcopy(
+                    sidecar_payload["observations"]
+                ),
+                "action_frame_layout_snapshot_id": (
+                    f"layout-image-cache-{unique}"
+                ),
+                "right_click_ok": True,
+                "menu_opened": True,
+                "copy_click_ok": True,
+                "clipboard_content_read": True,
+                "clipboard_image_valid": True,
                 "image_sha256": "a" * 64,
                 "image_bytes": "must-not-persist",
             },
@@ -14080,33 +22247,63 @@ class TaskRunnerTest(unittest.TestCase):
         ), patch("chejin_worker_client.omniauto_vision.process_image_slot", return_value=completed) as vision, patch(
             "chejin_worker_client.task_runner.append_log"
         ) as logger:
+            flow_outcomes = FlowOutcomeAccumulator(
+                origin_read_run_id="read-image-cache"
+            )
             first, first_stats = runner._process_final_image_slots(
                 binding=binding,
                 target=target,
                 sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
-                flow_outcomes=FlowOutcomeAccumulator(
-                    origin_read_run_id="read-image-cache"
-                ),
+                allowed_new_observation_ids={
+                    f"image-observation-{unique}"
+                },
+                flow_outcomes=flow_outcomes,
             )
+            assert isinstance(first.get("_pending_image_action"), dict)
+            assert first_stats["completed"] == 0
+            assert list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ) == []
+            finalized = runner._finalize_pending_image_action_after_reread(
+                target=target,
+                target_label=target.remark_code or target.display_name,
+                pre_payload=first,
+                post_observations=sidecar_payload["observations"],
+                flow_outcomes=flow_outcomes,
+                stats=first_stats,
+                cancel_check=None,
+                operation_phase="authorized_read",
+            )
+            assert finalized["ok"] is True, finalized
+            finalized_payload = finalized["payload"]
             second, second_stats = runner._process_final_image_slots(
                 binding=binding,
                 target=target,
-                sidecar_payload=first,
+                sidecar_payload=finalized_payload,
                 enforce_read_targets=False,
-                flow_outcomes=FlowOutcomeAccumulator(
-                    origin_read_run_id="read-image-cache"
-                ),
+                flow_outcomes=flow_outcomes,
             )
 
         assert vision.call_count == 1
         assert first_stats["completed"] == 1
         assert second_stats["cached"] == 1
-        assert first["observations"][0]["content_clean"] == "客户发来一张车辆外观图"
-        assert second["observations"][0]["content_clean"] == "客户发来一张车辆外观图"
+        finalized_image = next(
+            item
+            for item in finalized_payload["observations"]
+            if item.get("row_kind") == "image_bubble"
+        )
+        second_image = next(
+            item
+            for item in second["observations"]
+            if item.get("row_kind") == "image_bubble"
+        )
+        assert finalized_image["content_clean"] == "客户发来一张车辆外观图"
+        assert second_image["content_clean"] == "客户发来一张车辆外观图"
         source_key = image_observation_source_key(
             target,
-            first["observations"][0],
+            finalized_image,
         )
         persisted = load_c2_ledger_entry(target.conversation_id, source_key)
         assert persisted is not None
@@ -14120,9 +22317,395 @@ class TaskRunnerTest(unittest.TestCase):
         assert "c2_image_authorization_checked" in events
         assert "c2_image_slot_started" in events
         assert "c2_image_stage" in events
-        assert "c2_image_slot_finished" in events
-        assert "c2_image_slot_terminalized" in events
+        assert "c2_image_action_result_waiting_full_reread" in events
+        assert "c2_image_flow_action_slot_processed" in events
         assert "c2_image_slot_cached" in events
+
+    def test_image_receipt_binds_actual_action_frame_tail_append_not_planned_row(
+        self,
+    ):
+        """Copied C bytes must never be formalized as prepare-frame D."""
+
+        from contextlib import nullcontext
+
+        from PIL import Image
+
+        from apps.wechat_ai_customer_service.optional_plugins.vision.capture import (
+            transaction as image_transaction,
+        )
+        from apps.wechat_ai_customer_service.optional_plugins.vision.ports import (
+            VisionHostPorts,
+        )
+
+        unique = str(time.time_ns())
+
+        def text_observation(name: str, content: str, top: int) -> dict:
+            return {
+                "schema_version": 3,
+                "observation_id": f"text-{name}-{unique}",
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "message_type": "text",
+                "voice_state": "not_voice",
+                "content_clean": content,
+                "bubble_rect": [420, top, 650, top + 35],
+                "source_message": {
+                    "id": f"text-source-{name}-{unique}",
+                    "type": "text",
+                    "content": content,
+                    "sender_role": "customer",
+                },
+            }
+
+        def image_observation(name: str, top: int) -> dict:
+            observation_id = f"image-{name}-{unique}"
+            return {
+                "schema_version": 3,
+                "observation_id": observation_id,
+                "row_kind": "image_bubble",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "message_type": "image",
+                "voice_state": "not_voice",
+                "item_state": "discovered",
+                "bubble_rect": [420, top, 650, top + 90],
+                "image_physical_anchor": {
+                    "sender_role": "customer",
+                    "occurrence_index": 0,
+                    "audit_observation_id": observation_id,
+                },
+                "source_message": {
+                    "id": f"image-source-{name}-{unique}",
+                    "type": "image",
+                    "sender_role": "customer",
+                },
+            }
+
+        pre_a = text_observation("A", "文字A", 80)
+        pre_b = image_observation("B", 130)
+        pre_y = text_observation("Y", "文字Y", 235)
+        pre_y["_worker_stable_id"] = "worker-message-90"
+        pre_y["_worker_identity_scope"] = "committed"
+        pre_y["_worker_committed_message"] = committed_identity_record(
+            worker_stable_id="worker-message-90",
+            commit_basis=MessageCommitBasis.NEW_SUFFIX,
+            observation_id=pre_y["observation_id"],
+            sender_role="customer",
+            message_type="text",
+            proof={
+                "alignment_status": "unique",
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_id": pre_y["observation_id"],
+            },
+        )
+        pre_d = image_observation("D", 285)
+        pre_payload = {
+            "frame_id": f"prepare-frame-{unique}",
+            "authoritative_frame_source": "final_read",
+            "observations": [pre_a, pre_b, pre_y, pre_d],
+        }
+        FakeBridge._attach_image_frame_action_bindings(pre_payload)
+
+        action_b = image_observation("B", 80)
+        action_y = text_observation("Y", "文字Y", 185)
+        action_d = image_observation("D", 235)
+        action_c = image_observation("C", 340)
+        action_observations = [
+            action_b,
+            action_y,
+            action_d,
+            action_c,
+        ]
+
+        action_messages: list[dict] = []
+        for screen_order, observation in enumerate(
+            action_observations
+        ):
+            if observation["row_kind"] != "image_bubble":
+                continue
+            left, top, right, bottom = observation["bubble_rect"]
+            action_messages.append(
+                {
+                    "id": observation["observation_id"],
+                    "message_id": observation["observation_id"],
+                    "type": "image",
+                    "message_type": "image",
+                    "sender_role": "customer",
+                    "side": "customer",
+                    "bounds": [left, top, right, bottom],
+                    "bubble_rect": [left, top, right, bottom],
+                    "anchor": {
+                        "x": int((left + right) / 2),
+                        "y": int((top + bottom) / 2),
+                    },
+                    "image_physical_anchor": {
+                        "sender_role": "customer",
+                    },
+                    "_current_business_screen_order": screen_order,
+                }
+            )
+
+        surface = Image.new("RGB", (900, 650), "white")
+        copied_c = Image.new("RGB", (80, 60), (25, 85, 210))
+        captured_transaction: dict[str, Any] = {}
+
+        class Frames:
+            def capture_frame(self, context):
+                if context.get("phase") == "image_candidate":
+                    return {
+                        "ok": True,
+                        "image": surface.copy(),
+                        "image_size": surface.size,
+                        "messages": copy.deepcopy(action_messages),
+                        "observations": copy.deepcopy(
+                            action_observations
+                        ),
+                        "time_markers": [],
+                        "layout_snapshot_id": (
+                            f"action-layout-{unique}"
+                        ),
+                    }
+                return {
+                    "ok": True,
+                    "image": surface.copy(),
+                    "image_size": surface.size,
+                    "ocr_items": [{"text": "复制"}],
+                    "menu_panel_bounds": [580, 400, 700, 500],
+                    "screen_origin": [0, 0],
+                }
+
+        class Actions:
+            right_click_bounds: list[list[int]] = []
+
+            def right_click(self, _x, _y, *, bounds):
+                self.right_click_bounds.append(list(bounds))
+                return {"screen_x": _x, "screen_y": _y}
+
+            def click_screen(self, _x, _y, *, bounds):
+                return {"screen_x": _x, "screen_y": _y}
+
+        class Clipboard:
+            sequence = iter([10, 11, 11])
+            read_count = 0
+
+            def sequence_number(self):
+                return next(self.sequence)
+
+            def read_current_bitmap(self):
+                self.read_count += 1
+                return copied_c.copy()
+
+            def clear_current(self, expected_sequence):
+                return {"ok": expected_sequence == 11}
+
+        actions = Actions()
+        clipboard = Clipboard()
+        ports = VisionHostPorts(
+            rpa_lease=type(
+                "Lease",
+                (),
+                {"lease": lambda *_args, **_kwargs: nullcontext()},
+            )(),
+            conversation_target=type(
+                "Target",
+                (),
+                {"confirm_target": lambda *_args, **_kwargs: {"ok": True}},
+            )(),
+            window_frame=Frames(),
+            ui_action=actions,
+            clipboard=clipboard,
+        )
+
+        def run_real_transaction(**kwargs):
+            binding_payload = kwargs["frame_action_binding"]
+            acquired = image_transaction.acquire_current_image_via_ports(
+                ports,
+                {
+                    "sender_role": kwargs["observation"][
+                        "sender_role"
+                    ],
+                    "bubble_rect": kwargs["observation"][
+                        "bubble_rect"
+                    ],
+                    "image_physical_anchor": kwargs["observation"].get(
+                        "image_physical_anchor"
+                    ),
+                    "expected_business_screen_order": int(
+                        binding_payload[
+                            "selected_business_screen_order"
+                        ]
+                    ),
+                },
+            )
+            assert acquired["ok"] is True, acquired
+            clipboard_payload = acquired.pop(
+                "_ephemeral_clipboard_image"
+            )
+            try:
+                transaction_payload = dict(acquired["transaction"])
+                captured_transaction.update(transaction_payload)
+            finally:
+                clipboard_payload.release()
+            return {
+                "state": "completed",
+                "action_phase": "confirmed",
+                "business_state": "completed",
+                "business_result_confirmed": True,
+                "reason": "vision_ready",
+                "customer_image_understanding": {
+                    "schema_version": 1,
+                    "vision_summary": "图片C的识别结果",
+                },
+                "visual_bridge_input": {"summary": "图片C"},
+                "transaction": transaction_payload,
+                "diagnostics": {
+                    "events": [],
+                    "image_persisted": False,
+                },
+            }
+
+        runner, _ = self.make_runner(
+            FakeApi(None),
+            FakeBridge(RpaResult(ok=True, result_code="ok")),
+        )
+        target = WechatReadTarget(
+            conversation_id=f"conv-image-action-frame-{unique}",
+            rpa_session_key="wx:rpa:v1:image-action-frame",
+            display_name="CJIMGACT",
+            remark_code="CJIMGACT",
+            authorization_revision=f"revision-{unique}",
+        )
+        binding = Binding(
+            worker_id="worker-image-action-frame",
+            worker_token="token",
+            client_instance_id="client-image-action-frame",
+            run_status="running",
+        )
+        flow_outcomes = FlowOutcomeAccumulator(
+            origin_read_run_id=f"read-image-action-frame-{unique}"
+        )
+
+        try:
+            with patch(
+                "chejin_worker_client.omniauto_vision."
+                "vision_configuration_status",
+                return_value={
+                    "ready": True,
+                    "config": {
+                        "customer_image_understanding": {
+                            "enabled": True
+                        }
+                    },
+                },
+            ), patch(
+                "chejin_worker_client.omniauto_vision.process_image_slot",
+                side_effect=run_real_transaction,
+            ), patch.object(
+                image_transaction,
+                "find_copy_menu_item",
+                return_value={
+                    "x": 620,
+                    "y": 445,
+                    "bounds": [600, 420, 660, 470],
+                },
+            ), patch.object(
+                image_transaction,
+                "_classify_context_menu",
+                return_value={
+                    "kind": "image",
+                    "labels": ["复制", "编辑"],
+                    "copy_item": {
+                        "x": 620,
+                        "y": 445,
+                        "bounds": [600, 420, 660, 470],
+                    },
+                },
+            ):
+                pending_payload, stats = (
+                    runner._process_final_image_slots(
+                        binding=binding,
+                        target=target,
+                        sidecar_payload=pre_payload,
+                        enforce_read_targets=False,
+                        allowed_new_observation_ids={
+                            pre_b["observation_id"],
+                            pre_d["observation_id"],
+                        },
+                        flow_outcomes=flow_outcomes,
+                    )
+                )
+                assert isinstance(
+                    pending_payload.get("_pending_image_action"),
+                    dict,
+                )
+                finalized = (
+                    runner._finalize_pending_image_action_after_reread(
+                        target=target,
+                        target_label=target.remark_code,
+                        pre_payload=pending_payload,
+                        post_observations=copy.deepcopy(
+                            action_observations
+                        ),
+                        flow_outcomes=flow_outcomes,
+                        stats=stats,
+                        cancel_check=None,
+                        operation_phase="authorized_read",
+                    )
+                )
+        finally:
+            copied_c.close()
+            surface.close()
+
+        assert finalized["ok"] is True, json.dumps(
+            finalized.get("continuity_evidence") or {},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        assert actions.right_click_bounds == [action_c["bubble_rect"]]
+        assert clipboard.read_count == 1
+        continuity = finalized["continuity_evidence"]
+        assert continuity["actual_action_observation_id"] == (
+            action_c["observation_id"]
+        )
+        assert continuity["mapping_source"] == (
+            "actual_image_action_frame"
+        )
+        observations = finalized["payload"]["observations"]
+        committed_c = next(
+            item
+            for item in observations
+            if item.get("observation_id") == action_c["observation_id"]
+        )
+        pending_d = next(
+            item
+            for item in observations
+            if item.get("observation_id") == action_d["observation_id"]
+        )
+        assert committed_c["content_clean"] == "图片C的识别结果"
+        assert committed_c["item_state"] == "completed"
+        assert committed_c["_worker_identity_scope"] == "committed"
+        assert (
+            committed_c["_worker_image_action_summary"]["image_sha256"]
+            == captured_transaction["image_sha256"]
+        )
+        assert pending_d.get("content_clean") in {None, ""}
+        assert pending_d.get("_worker_identity_scope") != "committed"
+        assert pending_d.get("_worker_stable_id") != (
+            committed_c["_worker_stable_id"]
+        )
+        receipt = committed_c["_worker_image_action_summary"][
+            "confirmed_action_mapping"
+        ]
+        assert receipt["pre_observation_id"] == pre_d[
+            "observation_id"
+        ]
+        assert receipt["post_observation_id"] == action_c[
+            "observation_id"
+        ]
+        assert receipt["trigger_observation_id"] == action_c[
+            "observation_id"
+        ]
 
     def test_completed_image_without_confirmed_receipt_never_reaches_ledger(self):
         runner, _ = self.make_runner(
@@ -14164,6 +22747,7 @@ class TaskRunnerTest(unittest.TestCase):
             "authoritative_frame_source": "initial_read",
             "observations": [observation],
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
         completed_without_identity = {
             "state": "completed",
             "action_phase": "confirmed",
@@ -14387,12 +22971,17 @@ class TaskRunnerTest(unittest.TestCase):
                 observation["_worker_committed_message"]["object_type"] = (
                     object_type
                 )
+                sidecar_observation = {
+                    key: value
+                    for key, value in observation.items()
+                    if not str(key).startswith("_worker")
+                }
                 frame = {
                     "ok": True,
                     "frame_id": f"frame-object-{unique}",
                     "observation_schema_version": 3,
                     "authoritative_frame_source": "initial_read",
-                    "observations": [observation],
+                    "observations": [sidecar_observation],
                     "sequence_alignment_evidence": {
                         "pre_sequence_source": "empty_checkpoint",
                         "pre_frame_id": "checkpoint:none",
@@ -14403,6 +22992,10 @@ class TaskRunnerTest(unittest.TestCase):
                         "old_tail_fully_consumed": True,
                         "new_suffix_observation_ids": [],
                     },
+                }
+                aligned_frame = {
+                    **frame,
+                    "observations": [observation],
                 }
                 bridge = FakeBridge(
                     RpaResult(ok=True, result_code="ok", message="unused")
@@ -14426,7 +23019,7 @@ class TaskRunnerTest(unittest.TestCase):
                 with patch.object(
                     runner,
                     "_align_initial_identity_frame",
-                    return_value=(frame, []),
+                    return_value=(aligned_frame, []),
                 ), patch(
                     "chejin_worker_client.task_runner.load_c2_ledger_entry",
                     side_effect=AssertionError(
@@ -14456,8 +23049,12 @@ class TaskRunnerTest(unittest.TestCase):
                 self.assertEqual(ledger.call_count, 0)
                 self.assertEqual(outbox.call_count, 0)
                 brain.assert_not_called()
-                self.assertEqual(len(api.message_payloads), 1)
-                self.assertEqual(api.message_payloads[0]["messages"], [])
+                self.assertEqual(api.message_payloads, [])
+                self.assertEqual(
+                    result.get("flow_terminal_kind"),
+                    "technical_failed",
+                )
+                self.assertFalse(result.get("handoff_created", False))
                 self.assertEqual(
                     list_c2_ledger_entries(target.conversation_id),
                     [],
@@ -14553,7 +23150,7 @@ class TaskRunnerTest(unittest.TestCase):
             [],
         )
 
-    def test_completed_image_pushed_out_is_restored_and_ingested_once(self):
+    def test_image_pushed_out_before_full_reread_is_technical_failed(self):
         api = FakeApi(None)
         runner, _ = self.make_runner(
             api,
@@ -14639,29 +23236,10 @@ class TaskRunnerTest(unittest.TestCase):
             "authoritative_frame_source": "final_read",
             "observations": reconciled,
         }
-        completed = {
-            "state": "completed",
-            "action_phase": "confirmed",
-            "business_state": "completed",
-            "business_result_confirmed": True,
-            "reason": "vision_ready",
-            "customer_image_understanding": {
-                "schema_version": 1,
-                "vision_summary": "已完成且后来被顶出屏幕的车辆图片",
-            },
-            "visual_bridge_input": {
-                "summary": "车辆图片",
-            },
-            "transaction": {
-                "action_phase": "confirmed",
-                "slot_identity_confirmed": True,
-                "image_sha256": "d" * 64,
-            },
-            "diagnostics": {
-                "events": [],
-                "image_persisted": False,
-            },
-        }
+        FakeBridge._attach_image_frame_action_bindings(initial_payload)
+        flow_outcomes = FlowOutcomeAccumulator(
+            origin_read_run_id="read-image-pushed-out"
+        )
         with patch(
             "chejin_worker_client.omniauto_vision."
             "vision_configuration_status",
@@ -14673,16 +23251,41 @@ class TaskRunnerTest(unittest.TestCase):
             },
         ), patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
-            return_value=completed,
+            side_effect=completed_image_process_result(
+                content="已完成且后来被顶出屏幕的车辆图片",
+                image_sha256="d" * 64,
+            ),
         ) as vision:
             processed, first_stats = runner._process_final_image_slots(
                 binding=binding,
                 target=target,
                 sidecar_payload=initial_payload,
                 enforce_read_targets=False,
-                flow_outcomes=FlowOutcomeAccumulator(
-                    origin_read_run_id="read-image-pushed-out"
+                allowed_new_observation_ids={
+                    observation["observation_id"]
+                },
+                flow_outcomes=flow_outcomes,
+            )
+            processed_image = next(
+                item
+                for item in processed["observations"]
+                if item.get("row_kind") == "image_bubble"
+            )
+            self.assertEqual(
+                processed_image.get("_worker_identity_scope"),
+                "current_read_provisional",
+            )
+            self.assertIsInstance(
+                processed.get("_pending_image_action"),
+                dict,
+            )
+            self.assertEqual(first_stats["completed"], 0)
+            self.assertEqual(
+                list_c2_ledger_entries(
+                    target.conversation_id,
+                    message_type="image",
                 ),
+                [],
             )
             shifted_context = {
                 **context_text,
@@ -14709,88 +23312,222 @@ class TaskRunnerTest(unittest.TestCase):
                     "content": "图片被顶出后出现的新文字",
                 },
             }
-            current_observations, sequence_evidence = (
-                align_post_action_observations(
-                    reconciled,
-                    [shifted_context, new_text],
-                )
-            )
-            self.assertEqual(
-                sequence_evidence["alignment_status"],
-                "unique",
-            )
-            current_observations = (
-                runner._assign_sequence_new_suffix_identities(
-                    target=target,
-                    observations=current_observations,
-                    evidence=sequence_evidence,
-                    read_run_id=f"read-restored-{unique}",
-                )
-            )
-            pushed_out_payload = {
-                "observation_schema_version": 3,
-                "authoritative_frame_source": "final_read",
-                "observations": current_observations,
-                "sequence_alignment_evidence": sequence_evidence,
-            }
-            restored = runner._merge_waiting_image_facts(
+            finalized = runner._finalize_pending_image_action_after_reread(
                 target=target,
-                sidecar_payload=pushed_out_payload,
-            )
-            restored, second_stats = runner._process_final_image_slots(
-                binding=binding,
-                target=target,
-                sidecar_payload=restored,
-                enforce_read_targets=False,
-                flow_outcomes=FlowOutcomeAccumulator(
-                    origin_read_run_id="read-image-pushed-out"
-                ),
+                target_label=target.remark_code or target.display_name,
+                pre_payload=processed,
+                post_observations=[shifted_context, new_text],
+                flow_outcomes=flow_outcomes,
+                stats=first_stats,
+                cancel_check=None,
+                operation_phase="authorized_read",
             )
 
         self.assertEqual(vision.call_count, 1)
-        self.assertEqual(first_stats["completed"], 1)
-        self.assertEqual(second_stats["cached"], 1)
-        self.assertEqual(len(restored["observations"]), 3)
-        restored_images = [
-            item
-            for item in restored["observations"]
-            if item.get("row_kind") == "image_bubble"
+        self.assertFalse(finalized["ok"])
+        self.assertEqual(
+            finalized["error_code"],
+            "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+        )
+        self.assertTrue(finalized["terminal_gate"]["technical_failure"])
+        self.assertFalse(finalized["terminal_gate"]["handoff_required"])
+        self.assertEqual(
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ),
+            [],
+        )
+        journal_path = processed["_pending_image_action"]["journal_path"]
+        journal_item_id = processed["_pending_image_action"][
+            "journal_item_id"
         ]
-        self.assertEqual(len(restored_images), 1)
+        journal_item = read_action_journal(journal_path)["items"][
+            journal_item_id
+        ]
         self.assertEqual(
-            restored_images[0]["content_clean"],
-            "已完成且后来被顶出屏幕的车辆图片",
-        )
-        self.assertNotIn("bubble_rect", restored_images[0])
-        ingest = build_message_ingest_payload(
-            target,
-            restored,
-            read_run_id=f"read-restored-{unique}",
-        )
-        self.assertEqual(len(ingest["messages"]), 3, ingest)
-        self.assertEqual(
-            ingest["messages"][0]["message_type"],
-            "image",
+            journal_item["business_state"],
+            "technical_failed",
         )
         self.assertEqual(
-            ingest["messages"][0]["item_state"],
-            "completed",
-        )
-        source_key = ingest["messages"][0]["source_message_key"]
-        ledger = load_c2_ledger_entry(
-            target.conversation_id,
-            source_key,
-        )
-        self.assertEqual(ledger["ingest_state"], "waiting")
-        serialized = json.dumps(ledger["result"], ensure_ascii=False)
-        self.assertNotIn("image_bytes", serialized)
-        self.assertNotIn("image_local_path", serialized)
-        self.assertEqual(
-            processed["observations"][0]["_worker_stable_id"],
-            restored_images[0]["_worker_stable_id"],
+            journal_item["terminal_payload"][
+                "image_flow_action_slot_status"
+            ],
+            "technical_failed",
         )
 
-    def test_completed_image_survives_final_read_failure_and_restart(self):
+    def test_post_image_non_continuous_sequences_never_formalize(self):
+        def text_row(observation_id: str, content: str, top: int) -> dict:
+            return {
+                "schema_version": 3,
+                "observation_id": observation_id,
+                "row_kind": "text_bubble",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "message_type": "text",
+                "voice_state": "not_voice",
+                "content_clean": content,
+                "bubble_rect": [420, top, 680, top + 45],
+                "source_message": {
+                    "id": observation_id,
+                    "type": "text",
+                    "sender_role": "customer",
+                    "content": content,
+                },
+            }
+
+        cases = {
+            "replacement": lambda before, image: [
+                text_row("before-replaced", "完全不同的头部", 100),
+                image,
+            ],
+            "middle_insertion": lambda before, image: [
+                before,
+                text_row("middle-new", "插入到中间的新消息", 160),
+                image,
+            ],
+            "reorder": lambda before, image: [
+                {**image, "bubble_rect": [420, 100, 650, 160]},
+                {**before, "bubble_rect": [420, 180, 680, 225]},
+            ],
+        }
+        for case_name, post_builder in cases.items():
+            with self.subTest(case=case_name):
+                runner, _ = self.make_runner(
+                    FakeApi(None),
+                    FakeBridge(
+                        RpaResult(ok=True, result_code="ok", message="unused")
+                    ),
+                )
+                unique = f"{case_name}-{time.time_ns()}"
+                target = WechatReadTarget(
+                    conversation_id=f"conv-image-continuity-{unique}",
+                    rpa_session_key="wx:rpa:v1:image-continuity",
+                    display_name="CJIMGCONT",
+                    remark_code="CJIMGCONT",
+                    authorization_revision=f"revision-{unique}",
+                )
+                before = text_row(
+                    f"before-{unique}",
+                    "图片前的消息",
+                    100,
+                )
+                image = {
+                    "schema_version": 3,
+                    "observation_id": f"image-{unique}",
+                    "row_kind": "image_bubble",
+                    "sender_role": "customer",
+                    "sender_role_source": "same_row_avatar",
+                    "message_type": "image",
+                    "voice_state": "not_voice",
+                    "item_state": "discovered",
+                    "bubble_rect": [420, 180, 650, 300],
+                    "image_physical_anchor": {
+                        "sender_role": "customer",
+                        "visual_side": "customer",
+                        "preceding_stable_message": f"before-{unique}",
+                        "following_stable_message": "",
+                        "bubble_visual_fingerprint": (
+                            "dhash64:0123456789abcdef"
+                        ),
+                        "occurrence_index": 0,
+                        "occurrence_count": 1,
+                    },
+                    "source_message": {
+                        "id": f"image-source-{unique}",
+                        "type": "image",
+                        "sender_role": "customer",
+                    },
+                }
+                pre_payload = {
+                    "frame_id": f"frame-{unique}",
+                    "authoritative_frame_source": "final_read",
+                    # The image is the current actionable tail target. The
+                    # negative cases vary only the mandatory post-action
+                    # full reread, not the pre-action selection policy.
+                    "observations": [before, image],
+                }
+                pre_payload = attach_sequence_identity_fixture(
+                    pre_payload,
+                    frame_id=f"frame-{unique}",
+                )
+                before, image = [
+                    copy.deepcopy(item)
+                    for item in pre_payload["observations"]
+                ]
+                FakeBridge._attach_image_frame_action_bindings(pre_payload)
+                flow_outcomes = FlowOutcomeAccumulator(
+                    origin_read_run_id=f"read-{unique}"
+                )
+                with patch(
+                    "chejin_worker_client.omniauto_vision."
+                    "vision_configuration_status",
+                    return_value={
+                        "ready": True,
+                        "config": {
+                            "customer_image_understanding": {"enabled": True}
+                        },
+                    },
+                ), patch(
+                    "chejin_worker_client.omniauto_vision.process_image_slot",
+                    side_effect=completed_image_process_result(
+                        content="已复制的车辆图片",
+                        image_sha256="b" * 64,
+                    ),
+                ) as vision:
+                    pending_payload, phase_result = (
+                        runner._process_final_image_slots(
+                            binding=Binding(
+                                worker_id="worker-1",
+                                worker_token="token",
+                                client_instance_id="client-1",
+                                run_status="running",
+                            ),
+                            target=target,
+                            sidecar_payload=pre_payload,
+                            enforce_read_targets=False,
+                            allowed_new_observation_ids={
+                                image["observation_id"]
+                            },
+                            flow_outcomes=flow_outcomes,
+                        )
+                    )
+                    finalized = (
+                        runner._finalize_pending_image_action_after_reread(
+                            target=target,
+                            target_label=(
+                                target.remark_code or target.display_name
+                            ),
+                            pre_payload=pending_payload,
+                            post_observations=post_builder(
+                                copy.deepcopy(before),
+                                copy.deepcopy(image),
+                            ),
+                            flow_outcomes=flow_outcomes,
+                            stats=phase_result,
+                            cancel_check=None,
+                            operation_phase="authorized_read",
+                        )
+                    )
+
+                self.assertEqual(vision.call_count, 1, phase_result)
+                self.assertFalse(finalized["ok"])
+                self.assertEqual(
+                    finalized["error_code"],
+                    "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                )
+                self.assertFalse(
+                    finalized["terminal_gate"]["handoff_required"]
+                )
+                self.assertEqual(
+                    list_c2_ledger_entries(
+                        target.conversation_id,
+                        message_type="image",
+                    ),
+                    [],
+                )
+
+    def test_image_receipt_without_final_reread_faults_on_restart(self):
         api = FakeApi(None)
         bridge = FakeBridge(
             RpaResult(ok=True, result_code="ok", message="unused")
@@ -14850,6 +23587,7 @@ class TaskRunnerTest(unittest.TestCase):
             "authoritative_frame_source": "final_read",
             "observations": reconciled,
         }
+        FakeBridge._attach_image_frame_action_bindings(initial_payload)
         completed = {
             "state": "completed",
             "action_phase": "confirmed",
@@ -14880,6 +23618,11 @@ class TaskRunnerTest(unittest.TestCase):
         def vision_completes_with_identity_receipt(**kwargs):
             journal_path = Path(kwargs["action_journal_path"])
             journal = read_action_journal(journal_path)
+            frame_binding = kwargs["frame_action_binding"]
+            self.assertEqual(
+                frame_binding,
+                journal["prepare_evidence"]["frame_action_binding"],
+            )
             selected = [
                 item
                 for item in journal["pre_action_identity_sequence"]
@@ -14911,20 +23654,58 @@ class TaskRunnerTest(unittest.TestCase):
                     "confirmed_action_mapping": {
                         "canonical_action_id": action_id,
                         "reserved_worker_stable_id": reserved_id,
+                        "selected_action_token": frame_binding[
+                            "selected_action_token"
+                        ],
                         "pre_observation_id": observation[
+                            "observation_id"
+                        ],
+                        "trigger_observation_id": observation[
                             "observation_id"
                         ],
                         "post_observation_id": observation[
                             "observation_id"
                         ],
+                        "physical_identity_inherited_from_prepare": False,
+                        "result_screen_order": frame_binding[
+                            "selected_business_screen_order"
+                        ],
                         "binding_confirmed": True,
+                        "image_sha256": "e" * 64,
                     },
-                    "image_visual_fingerprint": (
-                        "dhash64:fedcba9876543210"
+                    "image_sha256": "e" * 64,
+                    "action_frame_observations": [
+                        copy.deepcopy(observation)
+                    ],
+                    "action_frame_layout_snapshot_id": (
+                        f"layout-image-restart-{unique}"
                     ),
                 },
             )
-            return completed
+            return {
+                **completed,
+                "transaction": {
+                    **completed["transaction"],
+                    "ui_action_performed": True,
+                    "current_frame_target_selected": True,
+                    "physical_identity_inherited_from_prepare": False,
+                    "trigger_observation_id": observation[
+                        "observation_id"
+                    ],
+                    "trigger_business_screen_order": 0,
+                    "action_frame_observations": [
+                        copy.deepcopy(observation)
+                    ],
+                    "action_frame_layout_snapshot_id": (
+                        f"layout-image-restart-{unique}"
+                    ),
+                    "right_click_ok": True,
+                    "menu_opened": True,
+                    "copy_click_ok": True,
+                    "clipboard_content_read": True,
+                    "clipboard_image_valid": True,
+                },
+            }
 
         with patch(
             "chejin_worker_client.omniauto_vision."
@@ -14944,6 +23725,9 @@ class TaskRunnerTest(unittest.TestCase):
                 target=target,
                 sidecar_payload=initial_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    observation["observation_id"]
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-preflight"
                 ),
@@ -14970,41 +23754,6 @@ class TaskRunnerTest(unittest.TestCase):
                     reason="restart_test_before_recovery",
                 )
             )
-            second_target = WechatReadTarget(
-                conversation_id=f"conv-image-second-{unique}",
-                rpa_session_key="wx:rpa:v1:image-second",
-                display_name="CJSECOND1",
-                remark_code="CJSECOND1",
-                authorization_revision=f"revision-image-second-{unique}",
-            )
-            api.read_targets = [second_target]
-            api.read_authorization_overrides[
-                target.conversation_id
-            ] = {
-                "allowed": False,
-                "recovery_decision": "settle_without_ui",
-                "settlement_mode": "fact_only",
-                "settlement_token": "restart-settlement-token",
-                "conversation_id": target.conversation_id,
-                "authorization_revision": (
-                    target.authorization_revision
-                ),
-                "read_reason": target.read_reason or "",
-                "target": {
-                    "conversation_id": target.conversation_id,
-                    "rpa_session_key": target.rpa_session_key,
-                    "display_name": target.display_name,
-                    "remark_code": target.remark_code,
-                    "row_fingerprint": target.row_fingerprint,
-                    "ocr_confidence": target.ocr_confidence,
-                    "lead_id": target.lead_id,
-                    "sales_id": target.sales_id,
-                    "read_reason": target.read_reason or "",
-                    "authorization_revision": (
-                        target.authorization_revision
-                    ),
-                },
-            }
             recovery_bridge = FakeBridge(
                 RpaResult(
                     ok=True,
@@ -15025,28 +23774,10 @@ class TaskRunnerTest(unittest.TestCase):
             restarted_runner.binding = binding
             restarted_runner.last_rpa_component_status = "ready"
             restarted_runner.last_wechat_status = "logged_in"
-            post_messages_ingest = api.post_wechat_messages_ingest
-
-            def confirm_ingest_then_stop(
-                current_binding,
-                payload,
-                *,
-                settlement_token=None,
-            ):
-                result = post_messages_ingest(
-                    current_binding,
-                    payload,
-                    settlement_token=settlement_token,
-                )
-                restarted_runner.stop_event.set()
-                return result
-
-            api.post_wechat_messages_ingest = confirm_ingest_then_stop
-            restarted_runner._c2_loop()
-            recovered = (
-                target.conversation_id
-                not in restarted_runner
-                ._pending_image_recovery_conversation_ids()
+            recovered = restarted_runner._recover_pending_image_transaction(
+                binding,
+                conversation_id=target.conversation_id,
+                allow_ui_resume=False,
             )
 
         self.assertFalse(convergence["ok"])
@@ -15054,47 +23785,37 @@ class TaskRunnerTest(unittest.TestCase):
             convergence["error_code"],
             "final_frame_capture_failed",
         )
-        self.assertTrue(recovered)
+        self.assertFalse(recovered)
         self.assertEqual(vision.call_count, 1)
         self.assertNotIn("sessions", recovery_bridge.c2_operation_order)
         self.assertEqual(
             [item["display_name"] for item in recovery_bridge.locate_chats],
             [],
         )
-        self.assertNotIn(
-            second_target.remark_code,
-            [
-                item["display_name"]
-                for item in recovery_bridge.locate_chats
-            ],
-        )
-        self.assertEqual(len(api.message_payloads), 1)
+        self.assertEqual(len(api.message_payloads), 0)
         self.assertEqual(
-            api.message_payloads[0]["evidence"][
-                "authoritative_frame_source"
-            ],
-            "action_journal_recovery",
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ),
+            [],
         )
-        image_messages = [
-            item
-            for item in api.message_payloads[0]["messages"]
-            if item.get("message_type") == "image"
+        self.assertEqual(
+            binding.run_status,
+            "faulted",
+        )
+        self.assertEqual(api.run_status_updates[-1], "faulted")
+        journal_path = Path(
+            processed["_pending_image_action"]["journal_path"]
+        )
+        self.assertTrue(journal_path.exists())
+        journal = read_action_journal(journal_path)
+        journal_item_id = processed["_pending_image_action"][
+            "journal_item_id"
         ]
-        self.assertEqual(len(image_messages), 1)
         self.assertEqual(
-            image_messages[0]["content"],
-            "重启后仍需上报的车辆图片",
-        )
-        ledger = load_c2_ledger_entry(
-            target.conversation_id,
-            image_messages[0]["source_message_key"],
-        )
-        self.assertEqual(ledger["ingest_state"], "confirmed")
-        self.assertTrue(
-            restarted_runner._worker_transaction_barrier_ready(
-                binding,
-                reason="restart_test_after_recovery",
-            )
+            journal["items"][journal_item_id]["business_state"],
+            "technical_failed",
         )
 
     def test_not_attempted_image_journal_is_removed_before_global_barrier(self):
@@ -15218,12 +23939,10 @@ class TaskRunnerTest(unittest.TestCase):
 
     def test_not_attempted_journal_with_failed_fact_is_never_discarded(self):
         api = FakeApi(None)
-        runner, _ = self.make_runner(
-            api,
-            FakeBridge(
-                RpaResult(ok=True, result_code="ok", message="unused")
-            ),
+        bridge = FakeBridge(
+            RpaResult(ok=True, result_code="ok", message="unused")
         )
+        runner, _ = self.make_runner(api, bridge)
         conversation_id = f"conv-not-attempted-fact-{time.time_ns()}"
         binding = Binding(
             worker_id="worker-not-attempted-fact",
@@ -15242,95 +23961,35 @@ class TaskRunnerTest(unittest.TestCase):
         api.read_targets = [target]
         transaction_id = f"image-not-attempted-fact-{time.time_ns()}"
         path = action_journal_path("image", transaction_id)
-        physical_anchor = {
-            "sender_role": "customer",
-            "preceding_stable_message": "before-failed-menu",
-            "following_stable_message": "after-failed-menu",
-            "bubble_visual_fingerprint": "failed-menu-fingerprint",
-            "occurrence_index": 0,
-        }
-        observation = {
-            "schema_version": 3,
-            "observation_id": "not-attempted-failed-observation",
-            "row_kind": "image_bubble",
-            "sender_role": "customer",
-            "sender_role_source": "same_row_avatar",
-            "message_type": "image",
-            "voice_state": "not_voice",
-            "item_state": "failed",
-            "_worker_stable_id": "worker-message-91",
-            "_worker_identity_scope": "current_read_provisional",
-            "image_physical_anchor": physical_anchor,
-            "error_code": "C2_IMAGE_SOURCE_INVALID",
-            "reason_detail": "text_context_menu_rejected",
-            "source_message": {
-                "sender_role": "customer",
-                "type": "image",
-                "image_physical_anchor": physical_anchor,
-            },
-        }
-        receipt = {
-            "canonical_action_id": transaction_id,
-            "reserved_worker_stable_id": "worker-message-91",
-            "pre_observation_id": observation["observation_id"],
-            "post_observation_id": observation["observation_id"],
-            "binding_confirmed": True,
-            "image_visual_fingerprint": "failed-menu-fingerprint",
-        }
-        observation = apply_image_terminal_result(
-            observation,
-            {
-                "state": "failed",
-                "reason": "C2_IMAGE_SOURCE_INVALID",
-                "action_phase": "not_attempted",
-                "_confirmed_image_action_receipt": receipt,
-            },
-        )
-        source_key = image_observation_source_key(target, observation)
-        journal_item_id = transaction_id
         initialize_action_journal(
             path,
             action_kind="image",
             transaction_id=transaction_id,
             conversation_id=conversation_id,
             origin_read_run_id="read-image-physical-alias",
+            canonical_action_id=transaction_id,
+            reserved_worker_stable_id="worker-message-91",
             items=[
                 {
-                    "journal_item_id": journal_item_id,
-                    "physical_anchor_keys": ["image-anchor"],
-                    "replayable_observation": observation,
+                    "journal_item_id": transaction_id,
+                    "physical_anchor_keys": [
+                        "not-attempted-failed-observation"
+                    ],
                 }
             ],
         )
-        commit_action_journal_item_identity(
-            path,
-            journal_item_id=journal_item_id,
-            source_message_key=source_key,
-        )
         update_action_journal_item(
             path,
-            journal_item_id=journal_item_id,
+            journal_item_id=transaction_id,
             action_phase="not_attempted",
-            business_state="failed",
+            business_state="technical_failed",
             business_result_confirmed=False,
             error_code="C2_IMAGE_SOURCE_INVALID",
             terminal_payload={
+                "state": "technical_failed",
                 "error_code": "C2_IMAGE_SOURCE_INVALID",
                 "reason_detail": "text_context_menu_rejected",
-                "media_action_terminal": "committed_failed",
-                "confirmed_action_mapping": {
-                    key: receipt[key]
-                    for key in (
-                        "canonical_action_id",
-                        "reserved_worker_stable_id",
-                        "pre_observation_id",
-                        "post_observation_id",
-                        "binding_confirmed",
-                    )
-                },
-                "image_visual_fingerprint": receipt[
-                    "image_visual_fingerprint"
-                ],
+                "media_action_terminal": "technical_failed",
             },
         )
 
@@ -15339,32 +23998,23 @@ class TaskRunnerTest(unittest.TestCase):
             0,
         )
         self.assertTrue(path.exists())
-        self.assertIsNone(
-            load_c2_ledger_entry(conversation_id, source_key)
+        unresolved = runner._recover_physical_action_journals(
+            target,
+            image_identity_commit_only=True,
         )
-        recovered = runner._recover_pending_image_transaction(binding)
-        self.assertTrue(
-            recovered,
-            json.dumps(
-                {
-                    "ledger": load_c2_ledger_entry(
-                        conversation_id,
-                        source_key,
-                    ),
-                    "payloads": api.message_payloads,
-                    "logs": read_logs(limit=20),
-                },
-                ensure_ascii=False,
-                default=str,
-            ),
-        )
+        self.assertEqual(len(unresolved), 1)
         self.assertEqual(
-            load_c2_ledger_entry(conversation_id, source_key)[
-                "ingest_state"
-            ],
-            "confirmed",
+            unresolved[0]["error_code"],
+            "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
         )
-        self.assertFalse(path.exists())
+        self.assertTrue(path.exists())
+        self.assertEqual(
+            list_c2_ledger_entries(conversation_id),
+            [],
+        )
+        self.assertEqual(api.message_payloads, [])
+        self.assertEqual(bridge.locate_chats, [])
+        self.assertEqual(bridge.message_reads, [])
 
     def test_image_recovery_retry_later_keeps_exact_transaction_blocking(self):
         api = FakeApi(None)
@@ -15447,100 +24097,49 @@ class TaskRunnerTest(unittest.TestCase):
             authorization_revision="revision-invalid-image",
         )
         api.read_targets = [target]
-        cases = (
-            ("C2_IMAGE_SOURCE_INVALID", "text_context_menu_rejected"),
-            ("C2_IMAGE_SOURCE_INVALID", "voice_context_menu_rejected"),
-            ("C2_IMAGE_MENU_OPERATION_FAILED", "menu_panel_unconfirmed"),
-            ("C2_IMAGE_MENU_OPERATION_FAILED", "menu_evidence_incomplete"),
-            ("C2_IMAGE_MENU_OPERATION_FAILED", "menu_evidence_conflict"),
-            ("C2_IMAGE_MENU_OPERATION_FAILED", "menu_copy_item_unsafe"),
-            (
-                "C2_IMAGE_SOURCE_INVALID",
-                "clipboard_current_content_not_bitmap",
-            ),
+        cases = tuple(
+            (f"图片恢复事实 {index}", f"worker-message-{100 + index}")
+            for index in range(3)
         )
         source_keys = []
         journal_items = []
         journal_item_ids = []
-        for index, (formal_reason, reason_detail) in enumerate(cases):
-            physical_anchor = {
-                "sender_role": "self",
-                "preceding_stable_message": f"before-{index}",
-                "following_stable_message": f"after-{index}",
-                "bubble_visual_fingerprint": f"fingerprint-{index}",
-                "occurrence_index": index,
-            }
-            stable_id = f"worker-message-{100 + index}"
-            observation = {
-                "schema_version": 3,
-                "observation_id": f"invalid-image-observation-{index}",
-                "row_kind": "image_bubble",
-                "sender_role": "self",
-                "sender_role_source": "same_row_avatar",
-                "message_type": "image",
-                "voice_state": "not_voice",
-                "item_state": "failed",
-                "_worker_stable_id": stable_id,
-                "_worker_identity_scope": "current_read_provisional",
-                "image_physical_anchor": physical_anchor,
-                "error_code": formal_reason,
-                "reason_detail": reason_detail,
-                "source_message": {
-                    "sender_role": "self",
-                    "type": "image",
-                    "image_physical_anchor": physical_anchor,
-                },
-            }
-            observation = apply_image_terminal_result(
-                observation,
-                {
-                    "state": "failed",
-                    "reason": formal_reason,
-                    "action_phase": "confirmed",
-                    "_confirmed_image_action_receipt": {
-                        "canonical_action_id": (
-                            f"image-invalid-action-{index}"
-                        ),
-                        "reserved_worker_stable_id": stable_id,
-                        "pre_observation_id": observation[
-                            "observation_id"
-                        ],
-                        "post_observation_id": observation[
-                            "observation_id"
-                        ],
-                        "binding_confirmed": True,
-                        "image_visual_fingerprint": physical_anchor[
-                            "bubble_visual_fingerprint"
-                        ],
-                    },
-                },
+        observations = []
+        for index, (content, stable_id) in enumerate(cases):
+            action_id = f"image-recovery-action-{index}"
+            observation, source_key = committed_image_observation(
+                conversation_id=conversation_id,
+                observation_id=f"recovered-image-observation-{index}",
+                stable_id=stable_id,
+                action_id=action_id,
+                result_screen_order=index,
+                content=content,
+                top=100 + index * 120,
             )
-            source_key = image_observation_source_key(target, observation)
+            observations.append(observation)
             source_keys.append(source_key)
-            journal_item_id = f"image-invalid-action-{index}"
+            journal_item_id = action_id
             journal_item_ids.append(journal_item_id)
             journal_items.append(
                 {
                     "journal_item_id": journal_item_id,
-                    "physical_anchor_keys": [
-                        physical_anchor["bubble_visual_fingerprint"]
-                    ],
+                    "physical_anchor_keys": [observation["observation_id"]],
                     "replayable_observation": observation,
                 }
             )
             save_c2_ledger_terminal(
                 conversation_id=conversation_id,
                 source_message_key=source_key,
-                dedupe_key=f"invalid-image-dedupe-{index}",
+                origin_read_run_id="read-image-ledger-before-outbox",
+                dedupe_key=f"recovered-image-dedupe-{index}",
                 message_type="image",
-                terminal_state="failed",
+                terminal_state="completed",
                 ingest_state="waiting",
                 result={
-                    "state": "failed",
-                    "reason": formal_reason,
-                    "reason_detail": reason_detail,
+                    "state": "completed",
+                    "reason": "vision_ready",
                     "transaction": {
-                        "status": reason_detail,
+                        "status": "completed",
                     },
                     "replayable_observation": observation,
                 },
@@ -15566,15 +24165,23 @@ class TaskRunnerTest(unittest.TestCase):
             update_action_journal_item(
                 journal_path,
                 journal_item_id=journal_item_id,
-                action_phase=(
-                    "trigger_attempted" if index == 3 else "not_attempted"
-                ),
-                business_state="failed",
-                business_result_confirmed=False,
-                error_code=cases[index][0],
+                action_phase="confirmed",
+                business_state="completed",
+                business_result_confirmed=True,
                 terminal_payload={
-                    "error_code": cases[index][0],
-                    "reason_detail": cases[index][1],
+                    "state": "completed",
+                    "customer_image_understanding": observations[index][
+                        "customer_image_understanding"
+                    ],
+                    "visual_bridge_input": observations[index][
+                        "visual_bridge_input"
+                    ],
+                    "confirmed_action_mapping": observations[index][
+                        "_worker_image_action_summary"
+                    ]["confirmed_action_mapping"],
+                    "image_sha256": observations[index][
+                        "_worker_image_action_summary"
+                    ]["image_sha256"],
                 },
             )
         self.assertEqual(
@@ -15614,11 +24221,8 @@ class TaskRunnerTest(unittest.TestCase):
             sorted(source_keys),
         )
         self.assertEqual(
-            {
-                message["raw_payload"]["reason_detail"]
-                for message in payload["messages"]
-            },
-            {reason_detail for _formal, reason_detail in cases},
+            [message["content"] for message in payload["messages"]],
+            [content for content, _stable_id in cases],
         )
         self.assertEqual(
             payload["evidence"]["flow_gate_errors"],
@@ -15639,11 +24243,11 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertTrue(
             runner._worker_transaction_barrier_ready(
                 binding,
-                reason="invalid_image_failure_settled",
+                reason="confirmed_image_facts_settled",
             )
         )
 
-    def test_invalid_image_recovery_requires_per_message_backend_confirmation(self):
+    def test_invalid_image_receipt_cannot_enter_recovery_or_backend(self):
         api = FakeApi(None)
         api.message_ingest_result = "ignored"
         bridge = FakeBridge(
@@ -15731,33 +24335,21 @@ class TaskRunnerTest(unittest.TestCase):
                 "image_physical_anchor": physical_anchor,
             },
         }
-        source_key = image_observation_source_key(target, observation)
-        save_c2_ledger_terminal(
-            conversation_id=target.conversation_id,
-            source_message_key=source_key,
-            dedupe_key="invalid-unconfirmed-dedupe",
-            message_type="image",
-            terminal_state="failed",
-            ingest_state="waiting",
-            result={
-                "state": "failed",
-                "reason": "C2_IMAGE_SOURCE_INVALID",
-                "reason_detail": "text_context_menu_rejected",
-                "transaction": {
-                    "status": "text_context_menu_rejected",
-                },
-                "replayable_observation": observation,
-            },
-        )
-
-        self.assertFalse(runner._recover_pending_image_transaction(binding))
+        with self.assertRaisesRegex(
+            ValueError,
+            "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+        ):
+            image_observation_source_key(target, observation)
+        self.assertTrue(runner._recover_pending_image_transaction(binding))
         self.assertEqual(bridge.locate_chats, [])
         self.assertEqual(bridge.message_reads, [])
+        self.assertEqual(api.message_payloads, [])
         self.assertEqual(
-            load_c2_ledger_entry(target.conversation_id, source_key)[
-                "ingest_state"
-            ],
-            "waiting",
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ),
+            [],
         )
 
     def test_legacy_target_terminated_cannot_delete_image_fact(self):
@@ -15856,6 +24448,8 @@ class TaskRunnerTest(unittest.TestCase):
         observation = {
             "schema_version": 3,
             "observation_id": f"image-journal-{unique}",
+            "source_adapter": "win32_ocr",
+            "native_source_message_id": "",
             "row_kind": "image_bubble",
             "sender_role": "customer",
             "sender_role_source": "same_row_avatar",
@@ -15874,9 +24468,29 @@ class TaskRunnerTest(unittest.TestCase):
             "bubble_rect": [420, 180, 650, 320],
             "source_message": {
                 "id": f"image-message-{unique}",
+                "source_adapter": "win32_ocr",
+                "native_source_message_id": "",
                 "frame_visual_id": f"canonical-image-{unique}",
                 "type": "image",
                 "sender_role": "customer",
+            },
+        }
+        text_arriving_during_image = {
+            "schema_version": 3,
+            "observation_id": f"text-during-image-{unique}",
+            "row_kind": "text_bubble",
+            "sender_role": "customer",
+            "sender_role_source": "same_row_avatar",
+            "message_type": "text",
+            "voice_state": "not_voice",
+            "item_state": "completed",
+            "content_clean": "图片处理期间新增的文字",
+            "bubble_rect": [420, 340, 680, 390],
+            "source_message": {
+                "id": f"text-message-during-image-{unique}",
+                "type": "text",
+                "sender_role": "customer",
+                "content": "图片处理期间新增的文字",
             },
         }
         bridge = FakeBridge(
@@ -15889,7 +24503,10 @@ class TaskRunnerTest(unittest.TestCase):
             },
             {
                 "authoritative_frame_source": "final_read",
-                "observations": [observation],
+                "observations": [
+                    observation,
+                    text_arriving_during_image,
+                ],
             },
         ]
         runner, _ = self.make_runner(api, bridge)
@@ -15902,16 +24519,36 @@ class TaskRunnerTest(unittest.TestCase):
         observed_phases: list[str] = []
         journal_observations: list[dict] = []
         journal_source_keys: list[str] = []
+        journal_slots: list[dict] = []
 
         def vision_boundary(**kwargs):
             journal_path = Path(kwargs["action_journal_path"])
             journal_item_id = str(kwargs["action_local_id"])
             journal_source_keys.append(journal_item_id)
             journal_payload = read_action_journal(journal_path)
+            journal_slots.append(
+                dict(
+                    journal_payload["prepare_evidence"][
+                        "image_flow_action_slot"
+                    ]
+                )
+            )
             action_id = str(journal_payload["canonical_action_id"])
             reserved_id = str(
                 journal_payload["reserved_worker_stable_id"]
             )
+            selected_action_token = str(
+                journal_payload["prepare_evidence"][
+                    "frame_action_binding"
+                ]["selected_action_token"]
+            )
+            self.assertEqual(
+                kwargs["frame_action_binding"],
+                journal_payload["prepare_evidence"][
+                    "frame_action_binding"
+                ],
+            )
+            self.assertTrue(selected_action_token)
             journal_observations.append(
                 dict(
                     journal_payload["items"][journal_item_id][
@@ -15931,6 +24568,11 @@ class TaskRunnerTest(unittest.TestCase):
                 "schema_version": 1,
                 "vision_summary": "客户发来一张车辆外观图。",
             }
+            result_screen_order = int(
+                kwargs["frame_action_binding"][
+                    "selected_business_screen_order"
+                ]
+            )
             update_action_journal_item(
                 journal_path,
                 journal_item_id=journal_item_id,
@@ -15946,20 +24588,39 @@ class TaskRunnerTest(unittest.TestCase):
                     "confirmed_action_mapping": {
                         "canonical_action_id": action_id,
                         "reserved_worker_stable_id": reserved_id,
+                        "selected_action_token": (
+                            selected_action_token
+                        ),
                         "pre_observation_id": observation[
                             "observation_id"
                         ],
                         "post_observation_id": observation[
                             "observation_id"
                         ],
+                        "trigger_observation_id": observation[
+                            "observation_id"
+                        ],
+                        "physical_identity_inherited_from_prepare": False,
+                        "result_screen_order": result_screen_order,
                         "binding_confirmed": True,
                     },
-                    "image_visual_fingerprint": observation[
-                        "image_physical_anchor"
-                    ]["bubble_visual_fingerprint"],
+                    "image_sha256": "c" * 64,
+                    "action_frame_observations": [
+                        copy.deepcopy(observation)
+                    ],
+                    "action_frame_layout_snapshot_id": (
+                        f"layout-image-journal-{unique}"
+                    ),
                 },
             )
             observed_phases.append(action_journal_phase(journal_path))
+            self.assertEqual(
+                list_c2_ledger_entries(
+                    target.conversation_id,
+                    message_type="image",
+                ),
+                [],
+            )
             return {
                 "state": "completed",
                 "action_phase": "confirmed",
@@ -15970,8 +24631,24 @@ class TaskRunnerTest(unittest.TestCase):
                 "visual_bridge_input": {"summary": "车辆外观图"},
                 "transaction": {
                     "action_phase": "confirmed",
-                    "slot_identity_confirmed": True,
-                    "clipboard_image_matches_target": True,
+                    "ui_action_performed": True,
+                    "current_frame_target_selected": True,
+                    "physical_identity_inherited_from_prepare": False,
+                    "trigger_observation_id": observation[
+                        "observation_id"
+                    ],
+                    "trigger_business_screen_order": result_screen_order,
+                    "action_frame_observations": [
+                        copy.deepcopy(observation)
+                    ],
+                    "action_frame_layout_snapshot_id": (
+                        f"layout-image-journal-{unique}"
+                    ),
+                    "right_click_ok": True,
+                    "menu_opened": True,
+                    "copy_click_ok": True,
+                    "clipboard_content_read": True,
+                    "clipboard_image_valid": True,
                     "image_sha256": "c" * 64,
                 },
                 "diagnostics": {
@@ -15993,7 +24670,7 @@ class TaskRunnerTest(unittest.TestCase):
         ), patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
             side_effect=vision_boundary,
-        ):
+        ) as process_image:
             result = runner._read_one_wechat_target(
                 binding,
                 target,
@@ -16010,11 +24687,28 @@ class TaskRunnerTest(unittest.TestCase):
             },
         )
         self.assertNotIn("voice_prepare", bridge.c2_operation_order)
+        self.assertEqual(process_image.call_count, 1)
         self.assertEqual(
             observed_phases,
             ["not_attempted", "trigger_attempted", "confirmed"],
         )
         self.assertEqual(len(journal_observations), 1)
+        self.assertEqual(len(journal_slots), 1)
+        self.assertEqual(
+            set(journal_slots[0]),
+            {
+                "read_run_id",
+                "action_plan_revision",
+                "selected_sequence_ordinal",
+                "pre_action_business_projection_digest",
+            },
+        )
+        self.assertEqual(journal_slots[0]["action_plan_revision"], 1)
+        self.assertEqual(journal_slots[0]["selected_sequence_ordinal"], 0)
+        self.assertRegex(
+            journal_slots[0]["pre_action_business_projection_digest"],
+            r"^[0-9a-f]{64}$",
+        )
         self.assertEqual(
             journal_observations[0]["sender_role"],
             "customer",
@@ -16032,7 +24726,12 @@ class TaskRunnerTest(unittest.TestCase):
             ],
             "final_read",
         )
-        image_message = api.message_payloads[0]["messages"][0]
+        final_messages = api.message_payloads[0]["messages"]
+        self.assertEqual(
+            [message["message_type"] for message in final_messages],
+            ["image", "text"],
+        )
+        image_message = final_messages[0]
         self.assertNotEqual(
             image_message["source_message_key"],
             journal_source_keys[0],
@@ -16043,18 +24742,28 @@ class TaskRunnerTest(unittest.TestCase):
             image_message["content"],
             "客户发来一张车辆外观图。",
         )
+        self.assertEqual(
+            final_messages[1]["content"],
+            "图片处理期间新增的文字",
+        )
         ledger = load_c2_ledger_entry(
             target.conversation_id,
             image_message["source_message_key"],
         )
         self.assertEqual(ledger["terminal_state"], "completed")
         self.assertEqual(ledger["ingest_state"], "confirmed")
+        text_ledger = load_c2_ledger_entry(
+            target.conversation_id,
+            final_messages[1]["source_message_key"],
+        )
+        self.assertEqual(text_ledger["terminal_state"], "completed")
+        self.assertEqual(text_ledger["ingest_state"], "confirmed")
         self.assertEqual(
             list_c2_action_journal(target.conversation_id),
             [],
         )
 
-    def test_scheduler_recovers_confirmed_image_journal_after_process_exit(
+    def test_scheduler_faults_unsettled_image_journal_after_process_exit(
         self,
     ):
         api = FakeApi(None)
@@ -16123,6 +24832,11 @@ class TaskRunnerTest(unittest.TestCase):
         def vision_finishes_then_process_exits(**kwargs):
             journal_path = Path(kwargs["action_journal_path"])
             journal = read_action_journal(journal_path)
+            frame_binding = kwargs["frame_action_binding"]
+            self.assertEqual(
+                frame_binding,
+                journal["prepare_evidence"]["frame_action_binding"],
+            )
             selected = [
                 item
                 for item in journal["pre_action_identity_sequence"]
@@ -16161,20 +24875,42 @@ class TaskRunnerTest(unittest.TestCase):
                     "confirmed_action_mapping": {
                         "canonical_action_id": action_id,
                         "reserved_worker_stable_id": reserved_id,
+                        "selected_action_token": frame_binding[
+                            "selected_action_token"
+                        ],
                         "pre_observation_id": observation[
+                            "observation_id"
+                        ],
+                        "trigger_observation_id": observation[
                             "observation_id"
                         ],
                         "post_observation_id": observation[
                             "observation_id"
                         ],
+                        "physical_identity_inherited_from_prepare": False,
+                        "result_screen_order": frame_binding[
+                            "selected_business_screen_order"
+                        ],
                         "binding_confirmed": True,
+                        "image_sha256": "f" * 64,
                     },
-                    "image_visual_fingerprint": (
-                        "dhash64:1234567890abcdef"
-                    ),
+                    "image_sha256": "f" * 64,
                 },
             )
             raise SystemExit("simulated hard process exit")
+
+        action_payload = {
+            "frame_id": f"frame-image-journal-{unique}",
+            "observations": reconciled,
+            "window_context": {
+                "hwnd": 100,
+                "capture_source": "confirmed_c2_window",
+            },
+        }
+        action_payload["send_context_guard"] = (
+            FakeBridge._send_context_guard(reconciled)
+        )
+        FakeBridge._attach_image_frame_action_bindings(action_payload)
 
         with patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
@@ -16183,14 +24919,7 @@ class TaskRunnerTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 runner._execute_one_image_slot_vision(
                     target=target,
-                    payload={
-                        "frame_id": f"frame-image-journal-{unique}",
-                        "observations": reconciled,
-                        "window_context": {
-                            "hwnd": 100,
-                            "capture_source": "confirmed_c2_window",
-                        }
-                    },
+                    payload=action_payload,
                     observation=reconciled[0],
                     action_local_id=action_key,
                     cancel_check=lambda: False,
@@ -16233,14 +24962,34 @@ class TaskRunnerTest(unittest.TestCase):
                 api,
                 recovery_bridge,
             )
-            recovered = (
-                restarted_runner._recover_pending_image_transaction(
-                    binding
-                )
+            restart_flow_id = "read-flow-outcomes"
+            begin_runtime_flow(restart_flow_id, "c2_read")
+            restarted_runner.binding = binding
+            restarted_runner._restart_recovery_flow_id = restart_flow_id
+            api.inflight_flow_id = restart_flow_id
+            api.inflight_flow_state = {
+                "status": "active",
+                "flow_id": restart_flow_id,
+                "flow_kind": "c2_read",
+            }
+            restarted_runner._backend_inflight_flow_state = dict(
+                api.inflight_flow_state
+            )
+            save_c2_state(
+                f"inflight_finish_receipt:{restart_flow_id}",
+                {
+                    "terminal_kind": "read_confirmed",
+                    "conversation_id": target.conversation_id,
+                },
             )
 
-        self.assertTrue(recovered)
+            restarted_runner.tick_once()
+
         self.assertEqual(vision.call_count, 1)
+        self.assertIsNone(load_runtime_control()["inflight_flow_id"])
+        self.assertNotIn("pull", api.events)
+        self.assertEqual(binding.run_status, "faulted")
+        self.assertEqual(api.run_status_updates[-1], "faulted")
         self.assertNotIn("sessions", recovery_bridge.c2_operation_order)
         self.assertEqual(
             [item["display_name"] for item in recovery_bridge.locate_chats],
@@ -16248,28 +24997,26 @@ class TaskRunnerTest(unittest.TestCase):
         )
         self.assertEqual(
             api.settlement_tokens,
-            ["test-settlement-token"],
+            [],
         )
-        self.assertEqual(len(api.message_payloads), 1)
-        image_messages = [
-            item
-            for item in api.message_payloads[0]["messages"]
-            if item.get("message_type") == "image"
+        self.assertEqual(len(api.message_payloads), 0)
+        self.assertIsNone(
+            load_c2_ledger_entry(
+                target.conversation_id,
+                durable_source_key,
+            )
+        )
+        journal_path = action_journal_path("image", action_key)
+        self.assertTrue(journal_path.exists())
+        journal_item = read_action_journal(journal_path)["items"][
+            action_key
         ]
-        self.assertEqual(len(image_messages), 1)
+        self.assertEqual(journal_item["business_state"], "technical_failed")
         self.assertEqual(
-            image_messages[0]["content"],
-            "进程退出前已识别的车辆图片",
-        )
-        self.assertEqual(image_messages[0]["item_state"], "completed")
-        ledger = load_c2_ledger_entry(
-            target.conversation_id,
-            durable_source_key,
-        )
-        self.assertEqual(ledger["ingest_state"], "confirmed")
-        self.assertNotIn(
-            target.conversation_id,
-            restarted_runner._pending_image_recovery_conversation_ids(),
+            journal_item["terminal_payload"][
+                "image_flow_action_slot_status"
+            ],
+            "technical_failed",
         )
 
     def test_image_recovery_rejects_mismatched_confirmed_fingerprint(self):
@@ -16442,15 +25189,9 @@ class TaskRunnerTest(unittest.TestCase):
 
         recovered = runner._recover_pending_image_transaction(binding)
 
-        self.assertTrue(recovered)
+        self.assertFalse(recovered)
         self.assertEqual(bridge.c2_operation_order, [])
-        self.assertEqual(len(api.message_payloads), 1)
-        gate_payload = api.message_payloads[0]
-        self.assertEqual(gate_payload["messages"], [])
-        self.assertIn(
-            "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
-            gate_payload["evidence"]["flow_gate_errors"],
-        )
+        self.assertEqual(api.message_payloads, [])
         self.assertEqual(
             list_c2_ledger_entries(
                 target.conversation_id,
@@ -16458,10 +25199,7 @@ class TaskRunnerTest(unittest.TestCase):
             ),
             [],
         )
-        self.assertEqual(
-            list_c2_action_journal(target.conversation_id),
-            [],
-        )
+        self.assertTrue(path.exists())
 
     def test_c2_cancelled_vision_is_not_terminalized_in_local_ledger(self):
         api = FakeApi(None)
@@ -16511,6 +25249,7 @@ class TaskRunnerTest(unittest.TestCase):
             "frame_id": f"frame-image-cancel-{unique}",
             "observations": [observation],
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
 
         with patch(
             "chejin_worker_client.omniauto_vision.vision_configuration_status",
@@ -16531,6 +25270,9 @@ class TaskRunnerTest(unittest.TestCase):
                 target=target,
                 sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    observation["observation_id"]
+                },
                 cancel_check=lambda: True,
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-cancelled"
@@ -16607,6 +25349,7 @@ class TaskRunnerTest(unittest.TestCase):
             "window_context": window_context,
             "observations": [observation],
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
         failed = {
             "state": "failed",
             "reason": "capture_wechat_failed",
@@ -16643,6 +25386,9 @@ class TaskRunnerTest(unittest.TestCase):
                 target=target,
                 sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    observation["observation_id"]
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-window-failure"
                 ),
@@ -16711,6 +25457,7 @@ class TaskRunnerTest(unittest.TestCase):
             "frame_id": f"frame-image-moved-{unique}",
             "observations": [observation],
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
         with patch(
             "chejin_worker_client.omniauto_vision.vision_configuration_status",
             return_value={
@@ -16734,6 +25481,9 @@ class TaskRunnerTest(unittest.TestCase):
                 target=target,
                 sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    observation["observation_id"]
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-removed"
                 ),
@@ -16753,7 +25503,7 @@ class TaskRunnerTest(unittest.TestCase):
         )
         vision.assert_called_once()
 
-    def test_cached_failed_and_new_completed_image_requires_final_refresh(self):
+    def test_cached_completed_and_new_completed_image_requires_final_refresh(self):
         runner, _ = self.make_runner(
             FakeApi(None),
             FakeBridge(
@@ -16817,57 +25567,124 @@ class TaskRunnerTest(unittest.TestCase):
 
         old_failed = image_observation("old-failed", 120)
         new_image = image_observation("new-completed", 300)
-        old_failed = apply_image_terminal_result(
-            old_failed,
-            {
-                "state": "failed",
-                "reason": "image_copy_failed",
-                "action_phase": "confirmed",
-                "_confirmed_image_action_receipt": {
-                    "canonical_action_id": f"image-old-action-{unique}",
-                    "reserved_worker_stable_id": "worker-message-1",
-                    "pre_observation_id": old_failed["observation_id"],
-                    "post_observation_id": old_failed["observation_id"],
-                    "binding_confirmed": True,
-                    "image_visual_fingerprint": (
-                        "dhash64:0123456789abcdef"
-                    ),
-                },
-            },
+        old_failed, old_source_key = committed_image_observation(
+            conversation_id=target.conversation_id,
+            observation_id=old_failed["observation_id"],
+            stable_id="worker-message-50",
+            action_id=f"image-old-action-{unique}",
+            result_screen_order=0,
+            content="旧图片已识别",
+            top=120,
         )
-        old_source_key = image_observation_source_key(
-            target,
-            old_failed,
-        )
+        new_image.pop("_worker_stable_id", None)
+        new_image.pop("_worker_identity_scope", None)
         save_c2_ledger_terminal(
             conversation_id=target.conversation_id,
             source_message_key=old_source_key,
             dedupe_key=None,
             message_type="image",
-            terminal_state="failed",
+            terminal_state="completed",
             ingest_state="confirmed",
             result={
-                "state": "failed",
-                "reason": "C2_IMAGE_SLOT_RECONFIRM_FAILED",
+                "state": "completed",
+                "reason": "vision_ready",
             },
         )
-        completed = {
-            "state": "completed",
-            "action_phase": "confirmed",
-            "business_state": "completed",
-            "business_result_confirmed": True,
-            "reason": "vision_ready",
-            "customer_image_understanding": {
-                "schema_version": 1,
-                "vision_summary": "新图片已识别",
-            },
-            "visual_bridge_input": {"summary": "新图片"},
-            "transaction": {
+
+        def completed_image_result(**kwargs):
+            journal_path = Path(kwargs["action_journal_path"])
+            journal = read_action_journal(journal_path)
+            action_id = str(journal["canonical_action_id"])
+            reserved_id = str(journal["reserved_worker_stable_id"])
+            binding_payload = kwargs["frame_action_binding"]
+            observation_id = str(
+                kwargs["observation"]["observation_id"]
+            )
+            image_sha256 = "d" * 64
+            update_action_journal_item(
+                journal_path,
+                journal_item_id=action_id,
+                action_phase="confirmed",
+                business_state="completed",
+                business_result_confirmed=True,
+                terminal_payload={
+                    "state": "completed",
+                    "customer_image_understanding": {
+                        "schema_version": 1,
+                        "vision_summary": "新图片已识别",
+                    },
+                    "visual_bridge_input": {"summary": "新图片"},
+                    "confirmed_action_mapping": {
+                        "canonical_action_id": action_id,
+                        "reserved_worker_stable_id": reserved_id,
+                        "selected_action_token": binding_payload[
+                            "selected_action_token"
+                        ],
+                        "pre_observation_id": observation_id,
+                        "post_observation_id": observation_id,
+                        "trigger_observation_id": observation_id,
+                        "physical_identity_inherited_from_prepare": False,
+                        "result_screen_order": binding_payload[
+                            "selected_business_screen_order"
+                        ],
+                        "binding_confirmed": True,
+                    },
+                    "image_sha256": image_sha256,
+                    "action_frame_observations": [
+                        copy.deepcopy(old_failed),
+                        copy.deepcopy(new_image),
+                    ],
+                    "action_frame_layout_snapshot_id": (
+                        f"layout-image-refresh-{unique}"
+                    ),
+                },
+            )
+            return {
+                "state": "completed",
                 "action_phase": "confirmed",
-                "slot_identity_confirmed": True,
-            },
-            "diagnostics": {"events": [], "image_persisted": False},
+                "business_state": "completed",
+                "business_result_confirmed": True,
+                "reason": "vision_ready",
+                "customer_image_understanding": {
+                    "schema_version": 1,
+                    "vision_summary": "新图片已识别",
+                },
+                "visual_bridge_input": {"summary": "新图片"},
+                "transaction": {
+                    "action_phase": "confirmed",
+                    "ui_action_performed": True,
+                    "current_frame_target_selected": True,
+                    "physical_identity_inherited_from_prepare": False,
+                    "trigger_observation_id": observation_id,
+                    "trigger_business_screen_order": int(
+                        binding_payload[
+                            "selected_business_screen_order"
+                        ]
+                    ),
+                    "action_frame_observations": [
+                        copy.deepcopy(old_failed),
+                        copy.deepcopy(new_image),
+                    ],
+                    "action_frame_layout_snapshot_id": (
+                        f"layout-image-refresh-{unique}"
+                    ),
+                    "right_click_ok": True,
+                    "menu_opened": True,
+                    "copy_click_ok": True,
+                    "clipboard_content_read": True,
+                    "clipboard_image_valid": True,
+                    "image_sha256": image_sha256,
+                },
+                "diagnostics": {
+                    "events": [],
+                    "image_persisted": False,
+                },
+            }
+        mixed_payload = {
+            "sidecar_run_id": f"image-refresh-{unique}",
+            "observations": [old_failed, new_image],
         }
+        FakeBridge._attach_image_frame_action_bindings(mixed_payload)
         with patch(
             "chejin_worker_client.omniauto_vision."
             "vision_configuration_status",
@@ -16879,27 +25696,43 @@ class TaskRunnerTest(unittest.TestCase):
             },
         ), patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
-            return_value=completed,
+            side_effect=completed_image_result,
         ) as vision:
-            _, phase_result = runner._process_final_image_slots(
+            pending_payload, phase_result = runner._process_final_image_slots(
                 binding=binding,
                 target=target,
-                sidecar_payload={
-                    "sidecar_run_id": f"image-refresh-{unique}",
-                    "observations": [old_failed, new_image]
-                },
+                sidecar_payload=mixed_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    new_image["observation_id"]
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-mixed-cache"
                 ),
             )
 
         self.assertEqual(vision.call_count, 1)
-        self.assertEqual(phase_result["cached"], 1)
-        self.assertEqual(phase_result["failed"], 1)
-        self.assertEqual(phase_result["completed"], 1)
+        self.assertEqual(phase_result["cached"], 0)
+        self.assertEqual(phase_result["failed"], 0)
+        # The newest image is actioned first and the frame is immediately
+        # invalidated. The earlier committed image remains durable in Ledger,
+        # but is not reprojected until the mandatory full-frame reread.
+        self.assertEqual(phase_result["completed"], 0)
         self.assertEqual(phase_result["new_action_count"], 1)
         self.assertTrue(phase_result["requires_final_refresh"])
+        self.assertIsInstance(
+            pending_payload.get("_pending_image_action"),
+            dict,
+        )
+        self.assertEqual(
+            len(
+                list_c2_ledger_entries(
+                    target.conversation_id,
+                    message_type="image",
+                )
+            ),
+            1,
+        )
 
     def test_incremental_plan_routes_untrusted_image_to_identity_gate(self):
         runner, _ = self.make_runner(
@@ -16999,7 +25832,252 @@ class TaskRunnerTest(unittest.TestCase):
             [],
         )
 
-    def test_post_vision_refresh_processes_new_image_in_same_ui_lease(self):
+    def test_incremental_plan_keeps_new_images_in_current_screen_order(self):
+        runner, _ = self.make_runner(
+            FakeApi(None),
+            FakeBridge(
+                RpaResult(ok=True, result_code="ok", message="unused")
+            ),
+        )
+        unique = str(time.time_ns())
+        target = WechatReadTarget(
+            conversation_id=f"conv-image-order-{unique}",
+            rpa_session_key="wx:rpa:v1:image-order",
+            display_name="CJORDER01",
+            remark_code="CJORDER01",
+            authorization_revision=f"revision-image-order-{unique}",
+        )
+
+        def image_observation(
+            observation_id: str,
+            top: int,
+        ) -> dict[str, Any]:
+            return {
+                "schema_version": 3,
+                "observation_id": observation_id,
+                "row_kind": "image_bubble",
+                "message_type": "image",
+                "voice_state": "not_voice",
+                "item_state": "discovered",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "bubble_rect": [420, top, 650, top + 80],
+                "source_message": {
+                    "id": observation_id,
+                    "type": "image",
+                    "sender_role": "customer",
+                },
+            }
+
+        top_image = image_observation("z-top-image", 180)
+        bottom_image = image_observation("a-bottom-image", 360)
+        payload = {
+            "observation_schema_version": 3,
+            "authoritative_frame_source": "final_read",
+            # Deliberately reverse the raw list and the lexical ID order.
+            "observations": [bottom_image, top_image],
+            "sequence_alignment_evidence": {
+                "pre_sequence_source": "empty_checkpoint",
+                "pre_frame_id": f"checkpoint:none:{target.conversation_id}",
+                "post_frame_id": f"frame:image-order-{unique}",
+                "alignment_status": "not_required",
+                "candidate_alignment_count": 0,
+                "matched_pairs": [],
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_ids": [
+                    top_image["observation_id"],
+                    bottom_image["observation_id"],
+                ],
+            },
+        }
+
+        plan = runner._build_final_slot_incremental_plan(
+            target=target,
+            sidecar_payload=payload,
+            read_run_id=f"read-image-order-{unique}",
+        )
+
+        self.assertEqual(
+            plan["new_image_observation_ids_in_screen_order"],
+            ["z-top-image", "a-bottom-image"],
+        )
+        self.assertEqual(
+            plan["new_image_observation_ids"],
+            {"z-top-image", "a-bottom-image"},
+        )
+
+    def test_equal_media_rows_never_inherit_committed_worker_identity(self):
+        pre_image = {
+            "schema_version": 3,
+            "observation_id": "old-image-a",
+            "row_kind": "image_bubble",
+            "message_type": "image",
+            "sender_role": "customer",
+            "item_state": "completed",
+            "_worker_stable_id": "worker-message-11",
+            "_worker_sequence_number": 11,
+            "_worker_identity_scope": "committed",
+            "_worker_image_action_summary": {
+                "canonical_action_id": "image-action-a",
+                "image_sha256": "a" * 64,
+            },
+            "_worker_committed_message": committed_identity_record(
+                worker_stable_id="worker-message-11",
+                commit_basis=MessageCommitBasis.CONFIRMED_IMAGE_ACTION,
+                observation_id="old-image-a",
+                sender_role="customer",
+                message_type="image",
+                proof={
+                    "canonical_action_id": "image-action-a",
+                    "image_sha256": "a" * 64,
+                    "binding_confirmed": True,
+                },
+            ),
+        }
+        post_image = {
+            "schema_version": 3,
+            "observation_id": "new-image-b-same-row-shape",
+            "row_kind": "image_bubble",
+            "message_type": "image",
+            "sender_role": "customer",
+            "item_state": "discovered",
+        }
+
+        continuity = compare_business_viewport_continuity(
+            normalized_business_message_sequence(
+                [pre_image],
+                message_viewport_bounds=None,
+            ),
+            normalized_business_message_sequence(
+                [post_image],
+                message_viewport_bounds=None,
+            ),
+        )
+
+        self.assertEqual(
+            continuity["relation"],
+            "continuity_context_expansion_required",
+        )
+        for forbidden in (
+            "_worker_stable_id",
+            "_worker_sequence_number",
+            "_worker_identity_scope",
+            "_worker_image_action_summary",
+            "_worker_committed_message",
+        ):
+            self.assertNotIn(forbidden, post_image)
+
+    def test_confirmed_media_receipt_carries_only_inside_same_read_flow(self):
+        continuity = {
+            "relation": "business_sequence_equal",
+            "reason": "unique_strong_boundary_equal",
+            "matched_pairs": [{"old_index": 0, "new_index": 0}],
+            "new_suffix_indexes": [],
+        }
+        for media_type in ("voice", "image"):
+            with self.subTest(media_type=media_type):
+                stable_id = (
+                    "worker-message-81"
+                    if media_type == "voice"
+                    else "worker-message-82"
+                )
+                observation_id = f"old-{media_type}"
+                action_id = f"action-{media_type}"
+                old = {
+                    "observation_id": observation_id,
+                    "row_kind": (
+                        "voice_transcript"
+                        if media_type == "voice"
+                        else "image_bubble"
+                    ),
+                    "sender_role": "customer",
+                    "message_type": media_type,
+                    "content_clean": (
+                        "同一流程语音结果"
+                        if media_type == "voice"
+                        else ""
+                    ),
+                    "voice_state": (
+                        "transcribed"
+                        if media_type == "voice"
+                        else "not_voice"
+                    ),
+                    "item_state": "completed",
+                    "bubble_rect": [420, 100, 620, 160],
+                    "_worker_stable_id": stable_id,
+                    "_worker_identity_scope": "committed",
+                }
+                if media_type == "voice":
+                    old["_worker_voice_action_summary"] = {
+                        "origin_read_run_id": "read-current-flow",
+                        "confirmed_action_mapping": {
+                            "canonical_action_id": action_id,
+                            "reserved_worker_stable_id": stable_id,
+                            "binding_confirmed": True,
+                        },
+                    }
+                    basis = MessageCommitBasis.CONFIRMED_VOICE_ACTION
+                else:
+                    old["_worker_image_action_summary"] = {
+                        "image_flow_action_slot": {
+                            "read_run_id": "read-current-flow",
+                        },
+                        "image_flow_action_slot_status": "processed",
+                    }
+                    basis = MessageCommitBasis.CONFIRMED_IMAGE_ACTION
+                old["_worker_committed_message"] = (
+                    committed_identity_record(
+                        worker_stable_id=stable_id,
+                        commit_basis=basis,
+                        observation_id=observation_id,
+                        sender_role="customer",
+                        message_type=media_type,
+                        proof={"canonical_action_id": action_id},
+                    )
+                )
+                current = {
+                    **{
+                        key: value
+                        for key, value in old.items()
+                        if not key.startswith("_worker_")
+                    },
+                    "observation_id": f"current-{media_type}",
+                    "bubble_rect": [425, 104, 625, 164],
+                }
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "C2_CONTINUITY_MAPPING_INVALID",
+                ):
+                    _apply_worker_identity_from_continuity(
+                        [old],
+                        [current],
+                        continuity,
+                        current_flow_read_run_id="read-other-flow",
+                    )
+
+                carried = _apply_worker_identity_from_continuity(
+                    [old],
+                    [current],
+                    continuity,
+                    current_flow_read_run_id="read-current-flow",
+                )
+                self.assertEqual(
+                    carried[0]["_worker_stable_id"],
+                    stable_id,
+                )
+                self.assertEqual(
+                    carried[0]["bubble_rect"],
+                    [425, 104, 625, 164],
+                )
+                self.assertEqual(
+                    carried[0]["_worker_committed_message"]["proof"][
+                        "match_basis"
+                    ],
+                    "prior_confirmed_action",
+                )
+
+    def test_post_vision_refresh_selects_bottommost_new_image_in_same_ui_lease(self):
         runner, _ = self.make_runner(
             FakeApi(None),
             FakeBridge(
@@ -17030,6 +26108,19 @@ class TaskRunnerTest(unittest.TestCase):
             "sender_role_source": "same_row_avatar",
             "content_clean": "图片动作前已存在的文字",
             "_worker_stable_id": "worker-message-1",
+            "_worker_identity_scope": "committed",
+            "_worker_committed_message": committed_identity_record(
+                worker_stable_id="worker-message-1",
+                commit_basis=MessageCommitBasis.NEW_SUFFIX,
+                observation_id="existing-text",
+                sender_role="customer",
+                message_type="text",
+                proof={
+                    "alignment_status": "unique",
+                    "old_tail_fully_consumed": True,
+                    "new_suffix_observation_id": "existing-text",
+                },
+            ),
             "bubble_rect": [420, 100, 650, 150],
             "source_message": {
                 "id": "existing-text",
@@ -17053,7 +26144,7 @@ class TaskRunnerTest(unittest.TestCase):
                     "dhash64:1234567890abcdef"
                 ),
                 "occurrence_index": 0,
-                "occurrence_count": 1,
+                "occurrence_count": 2,
             },
             "bubble_rect": [420, 200, 650, 320],
             "source_message": {
@@ -17063,10 +26154,30 @@ class TaskRunnerTest(unittest.TestCase):
                 "frame_visual_id": "visual-new-image",
             },
         }
+        lower_new_image = {
+            **new_image,
+            "observation_id": "new-image-bottom",
+            "frame_visual_id": "visual-new-image-bottom",
+            "bubble_rect": [420, 360, 650, 480],
+            "image_physical_anchor": {
+                "sender_role": "customer",
+                "bubble_visual_fingerprint": (
+                    "dhash64:1234567890abcdef"
+                ),
+                "occurrence_index": 1,
+                "occurrence_count": 2,
+            },
+            "source_message": {
+                "id": "new-image-bottom",
+                "type": "image",
+                "sender_role": "customer",
+                "frame_visual_id": "visual-new-image-bottom",
+            },
+        }
         refreshed_payload = {
             "ok": True,
             "frame_id": "frame-post-vision-new-image",
-            "observations": [existing_text, new_image],
+            "observations": [existing_text, new_image, lower_new_image],
         }
         runner.bridge.get_messages = unittest.mock.Mock(
             side_effect=[
@@ -17079,20 +26190,29 @@ class TaskRunnerTest(unittest.TestCase):
             {
                 "history_gap": False,
                 "identity_errors": [],
-                "new_image_observation_ids": {"new-image"},
+                "new_image_observation_ids": {
+                    "new-image",
+                    "new-image-bottom",
+                },
+                "new_image_observation_ids_in_screen_order": [
+                    "new-image",
+                    "new-image-bottom",
+                ],
             },
             {
                 "history_gap": False,
                 "identity_errors": [],
                 "new_image_observation_ids": set(),
+                "new_image_observation_ids_in_screen_order": [],
             },
         ]
         processed_payload = {
             **refreshed_payload,
             "observations": [
                 existing_text,
+                new_image,
                 {
-                    **new_image,
+                    **lower_new_image,
                     "item_state": "completed",
                     "_worker_stable_id": "worker-message-2",
                     "_worker_identity_scope": "committed",
@@ -17102,14 +26222,54 @@ class TaskRunnerTest(unittest.TestCase):
                             "reserved_worker_stable_id": (
                                 "worker-message-2"
                             ),
-                            "pre_observation_id": "new-image",
-                            "post_observation_id": "new-image",
+                            "selected_action_token": (
+                                "selected-image-action-token"
+                            ),
+                            "pre_observation_id": "new-image-bottom",
+                            "post_observation_id": "new-image-bottom",
+                            "trigger_observation_id": "new-image-bottom",
+                            "physical_identity_inherited_from_prepare": (
+                                False
+                            ),
+                            "result_screen_order": 2,
                             "binding_confirmed": True,
                         },
-                        "image_visual_fingerprint": (
-                            "dhash64:1234567890abcdef"
-                        ),
+                        "result_screen_order": 2,
+                        "image_sha256": "c" * 64,
+                        "image_flow_action_slot": {
+                            "read_run_id": "read-image-flow-1",
+                            "action_plan_revision": 1,
+                            "selected_sequence_ordinal": 2,
+                            "pre_action_business_projection_digest": (
+                                "d" * 64
+                            ),
+                        },
+                        "image_flow_action_slot_status": "processed",
                     },
+                    "_worker_committed_message": committed_identity_record(
+                        worker_stable_id="worker-message-2",
+                        commit_basis=(
+                            MessageCommitBasis.CONFIRMED_IMAGE_ACTION
+                        ),
+                        observation_id="new-image-bottom",
+                        sender_role="customer",
+                        message_type="image",
+                        proof={
+                            "canonical_action_id": "image-action-1",
+                            "reserved_worker_stable_id": (
+                                "worker-message-2"
+                            ),
+                            "pre_observation_id": "new-image-bottom",
+                            "post_observation_id": "new-image-bottom",
+                            "trigger_observation_id": "new-image-bottom",
+                            "physical_identity_inherited_from_prepare": (
+                                False
+                            ),
+                            "result_screen_order": 2,
+                            "binding_confirmed": True,
+                            "image_sha256": "c" * 64,
+                        },
+                    ),
                 }
             ],
         }
@@ -17182,7 +26342,7 @@ class TaskRunnerTest(unittest.TestCase):
         first_call = process_images.call_args_list[0].kwargs
         self.assertEqual(
             first_call["allowed_new_observation_ids"],
-            {"new-image"},
+            {"new-image-bottom"},
         )
         for read_call in runner.bridge.get_messages.call_args_list:
             self.assertEqual(
@@ -17237,10 +26397,12 @@ class TaskRunnerTest(unittest.TestCase):
         }
         refreshed_payload = {
             "ok": True,
+            "frame_id": "frame-post-image-new-voice",
             "observations": [existing_text, voice],
         }
         transcribed_payload = {
             "ok": True,
+            "frame_id": "frame-post-image-new-voice-transcribed",
             "observations": [
                 existing_text,
                 {
@@ -17277,6 +26439,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "history_gap": False,
                 "identity_errors": [],
                 "new_image_observation_ids": set(),
+                "new_image_observation_ids_in_screen_order": [],
             },
         ):
             result = runner._converge_current_screen_after_images(
@@ -17285,6 +26448,7 @@ class TaskRunnerTest(unittest.TestCase):
                 target_label="CJPOST02",
                 sidecar_payload={
                     "ok": True,
+                    "frame_id": "frame-before-post-image-new-voice",
                     "observations": [existing_text],
                 },
                 lease=unittest.mock.Mock(),
@@ -17342,10 +26506,12 @@ class TaskRunnerTest(unittest.TestCase):
         }
         refreshed_payload = {
             "ok": True,
+            "frame_id": "frame-post-image-voice-gate",
             "observations": [existing_text, new_voice],
         }
         terminal_gate = {
-            "error_code": "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
+            "error_code": "C2_VOICE_RESULT_AMBIGUOUS",
+            "technical_failure": True,
             "identity_errors": [
                 {
                     "row_kind": "voice_bubble",
@@ -17384,6 +26550,7 @@ class TaskRunnerTest(unittest.TestCase):
                 target_label="CJPOST04",
                 sidecar_payload={
                     "ok": True,
+                    "frame_id": "frame-before-post-image-voice-gate",
                     "observations": [existing_text],
                 },
                 lease=unittest.mock.Mock(),
@@ -17398,7 +26565,7 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(result["terminal_gate"], terminal_gate)
         self.assertEqual(
             result["error_code"],
-            "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
+            "C2_VOICE_RESULT_AMBIGUOUS",
         )
         finish_voice.assert_called_once()
         build_plan.assert_not_called()
@@ -17440,20 +26607,14 @@ class TaskRunnerTest(unittest.TestCase):
             return_value=None,
         ), patch(
             "chejin_worker_client.task_runner."
-            "align_post_action_observations",
-            return_value=(
-                [],
-                {
-                    "pre_sequence_source": "action_frame",
-                    "pre_frame_id": "frame-before-ambiguous",
-                    "post_frame_id": "frame-after-ambiguous",
-                    "alignment_status": "ambiguous",
-                    "candidate_alignment_count": 2,
-                    "matched_pairs": [],
-                    "old_tail_fully_consumed": False,
-                    "new_suffix_observation_ids": [],
-                },
-            ),
+            "compare_business_viewport_continuity",
+            return_value={
+                "relation": "business_sequence_not_continuous",
+                "reason": "test_post_vision_ambiguous",
+                "matched_pairs": [],
+                "new_suffix_indexes": [],
+                "overlap_candidates": [],
+            },
         ), patch.object(
             runner,
             "_process_final_image_slots",
@@ -17544,7 +26705,7 @@ class TaskRunnerTest(unittest.TestCase):
                 item["observation_id"]
                 for item in filtered["evidence"]["observations"]
             ],
-            ["observation-new-sales"],
+            ["observation-old-trigger", "observation-new-sales"],
         )
         self.assertEqual(
             [
@@ -17586,9 +26747,12 @@ class TaskRunnerTest(unittest.TestCase):
             filtered = runner._filter_confirmed_messages(payload)
 
         self.assertEqual(filtered["messages"], [])
-        self.assertEqual(filtered["evidence"]["observations"], [])
+        self.assertEqual(
+            filtered["evidence"]["observations"],
+            [{"observation_id": "terminal-observation"}],
+        )
 
-    def test_c2_history_gap_blocks_brain_but_still_terminalizes_image(self):
+    def test_c2_history_gap_and_incomplete_image_receipt_fail_closed(self):
         api = FakeApi(None)
         bridge = FakeBridge(RpaResult(ok=True, result_code="ok", message="unused"))
         runner, _ = self.make_runner(api, bridge)
@@ -17673,6 +26837,10 @@ class TaskRunnerTest(unittest.TestCase):
                 for item in payload["observations"]
             ],
         }
+        payload.pop("image_frame_action_bindings", None)
+        payload.pop("send_context_guard", None)
+        payload.pop("message_viewport_change_evidence", None)
+        FakeBridge._attach_image_frame_action_bindings(payload)
         current_read_run_id = f"read-history-gap-{unique}"
         first_plan = runner._build_final_slot_incremental_plan(
             target=target,
@@ -17739,34 +26907,27 @@ class TaskRunnerTest(unittest.TestCase):
             plan["flow_gate_details"][0]["position_source"],
             "slot_ledger_visual_top",
         )
-        self.assertEqual(stats["failed"], 1)
-        terminal_image = next(
-            item
-            for item in processed_payload["observations"]
-            if item.get("row_kind") == "image_bubble"
-        )
-        image_source_key = image_observation_source_key(
-            target,
-            terminal_image,
-        )
+        self.assertEqual(stats["failed"], 0)
         self.assertEqual(
-            load_c2_ledger_entry(
-                target.conversation_id, image_source_key
-            )["terminal_state"],
-            "failed",
+            stats["terminal_gate"]["error_code"],
+            "C2_IMAGE_UNDERSTANDING_FAILED",
         )
-        incident_log = next(
-            row
-            for row in read_logs(limit=50)
-            if row.get("event") == "c2_image_slot_terminalized"
-            and (row.get("metadata") or {}).get("conversation_id")
-            == target.conversation_id
+        self.assertTrue(stats["terminal_gate"]["technical_failure"])
+        self.assertEqual(
+            list_c2_ledger_entries(
+                target.conversation_id,
+                message_type="image",
+            ),
+            [],
         )
-        incident_path = wait_for_incident(
-            incident_log["metadata"]["incident_id"],
-            timeout=10.0,
+        self.assertFalse(
+            any(
+                isinstance(item, dict)
+                and item.get("row_kind") == "image_bubble"
+                and item.get("item_state") in {"completed", "failed"}
+                for item in processed_payload["observations"]
+            )
         )
-        self.assertIsNotNone(incident_path)
         vision.assert_called_once()
 
     def test_backend_checkpoint_prevents_false_history_gap_after_local_cleanup(self):
@@ -17964,12 +27125,12 @@ class TaskRunnerTest(unittest.TestCase):
             historical_read_run_id,
         )
 
-    def test_current_read_media_waiting_between_new_text_and_voice_is_not_history_gap(self):
+    def test_current_read_completed_media_waiting_between_new_text_and_voice_is_not_history_gap(self):
         bridge = FakeBridge(
             RpaResult(ok=True, result_code="ok", message="unused")
         )
         runner, _ = self.make_runner(FakeApi(None), bridge)
-        for terminal_state in ("completed", "failed"):
+        for terminal_state in ("completed",):
             with self.subTest(terminal_state=terminal_state):
                 unique = f"{terminal_state}-{time.time_ns()}"
                 read_run_id = f"read-current-media-{unique}"
@@ -18012,7 +27173,15 @@ class TaskRunnerTest(unittest.TestCase):
                     {
                         "row_kind": "image_bubble",
                         "message_type": "image",
-                        "content_clean": "",
+                        "item_state": "completed",
+                        "content_clean": "已识别车辆图片",
+                        "customer_image_understanding": {
+                            "schema_version": 1,
+                            "vision_summary": "已识别车辆图片",
+                        },
+                        "visual_bridge_input": {
+                            "summary": "已识别车辆图片",
+                        },
                         "image_physical_anchor": {
                             "sender_role": "customer",
                             "preceding_stable_message": f"text-{unique}",
@@ -18052,10 +27221,20 @@ class TaskRunnerTest(unittest.TestCase):
                                 "canonical_action_id": action_id,
                                 "reserved_worker_stable_id": stable_id,
                                 "pre_observation_id": observation_id,
+                                "trigger_observation_id": observation_id,
                                 "post_observation_id": observation_id,
                                 "selected_action_token": (
                                     f"voice-token-{unique}"
                                 ),
+                                "physical_identity_inherited_from_prepare": False,
+                                "physical_action_count": 1,
+                                "result_candidate_count": 1,
+                                "stable_business_content_signature": (
+                                    stable_business_content_signature(
+                                        observation
+                                    )
+                                ),
+                                "result_screen_order": 2,
                                 "binding_confirmed": True,
                             }
                         }
@@ -18077,6 +27256,9 @@ class TaskRunnerTest(unittest.TestCase):
                         )
                     )
                 image_observation = payload["observations"][1]
+                image_sha256 = hashlib.sha256(
+                    f"image-bytes:{unique}".encode("utf-8")
+                ).hexdigest()
                 image_observation["_worker_image_action_summary"] = {
                     "confirmed_action_mapping": {
                         "canonical_action_id": f"image-action-{unique}",
@@ -18084,16 +27266,17 @@ class TaskRunnerTest(unittest.TestCase):
                         "pre_observation_id": str(
                             image_observation["observation_id"]
                         ),
+                        "trigger_observation_id": str(
+                            image_observation["observation_id"]
+                        ),
                         "post_observation_id": str(
                             image_observation["observation_id"]
                         ),
+                        "physical_identity_inherited_from_prepare": False,
+                        "result_screen_order": 1,
                         "binding_confirmed": True,
                     },
-                    "image_visual_fingerprint": str(
-                        image_observation["image_physical_anchor"][
-                            "bubble_visual_fingerprint"
-                        ]
-                    ),
+                    "image_sha256": image_sha256,
                 }
                 image_observation["_worker_committed_message"] = (
                     committed_identity_record(
@@ -18110,11 +27293,7 @@ class TaskRunnerTest(unittest.TestCase):
                             **image_observation[
                                 "_worker_image_action_summary"
                             ]["confirmed_action_mapping"],
-                            "image_visual_fingerprint": str(
-                                image_observation[
-                                    "image_physical_anchor"
-                                ]["bubble_visual_fingerprint"]
-                            ),
+                            "image_sha256": image_sha256,
                         },
                     )
                 )
@@ -18123,7 +27302,7 @@ class TaskRunnerTest(unittest.TestCase):
                     "pre_frame_id": f"checkpoint:none:{unique}",
                     "post_frame_id": f"frame:{unique}",
                     "alignment_status": "not_required",
-                    "candidate_alignment_count": 1,
+                    "candidate_alignment_count": 0,
                     "matched_pairs": [],
                     "old_tail_fully_consumed": True,
                     "new_suffix_observation_ids": [
@@ -18364,19 +27543,30 @@ class TaskRunnerTest(unittest.TestCase):
         image_observation = payload["observations"][0]
         image_observation["_worker_stable_id"] = "worker-message-1"
         image_observation["_worker_identity_scope"] = "committed"
+        image_sha256 = hashlib.sha256(
+            f"actual-image-bytes:{unique}".encode("utf-8")
+        ).hexdigest()
         image_observation["_worker_image_action_summary"] = {
             "confirmed_action_mapping": {
                 "canonical_action_id": f"image-action-{unique}",
                 "reserved_worker_stable_id": "worker-message-1",
+                "selected_action_token": f"image-token-{unique}",
                 "pre_observation_id": str(
                     image_observation["observation_id"]
                 ),
                 "post_observation_id": str(
                     image_observation["observation_id"]
                 ),
+                "trigger_observation_id": str(
+                    image_observation["observation_id"]
+                ),
+                "physical_identity_inherited_from_prepare": False,
+                "result_screen_order": 0,
                 "binding_confirmed": True,
+                "image_sha256": image_sha256,
             },
-            "image_visual_fingerprint": "dhash64:0123456789abcdef",
+            "result_screen_order": 0,
+            "image_sha256": image_sha256,
         }
         image_observation["_worker_committed_message"] = (
             committed_identity_record(
@@ -18389,9 +27579,7 @@ class TaskRunnerTest(unittest.TestCase):
                     **image_observation[
                         "_worker_image_action_summary"
                     ]["confirmed_action_mapping"],
-                    "image_visual_fingerprint": (
-                        "dhash64:0123456789abcdef"
-                    )
+                    "image_sha256": image_sha256,
                 },
             )
         )
@@ -19007,24 +28195,33 @@ class TaskRunnerTest(unittest.TestCase):
             side_effect=results,
         ) as vision:
             stats_by_frame = []
-            for observation in payload["observations"]:
+            for index, observation in enumerate(payload["observations"]):
+                frame_payload = {
+                    **payload,
+                    "sidecar_run_id": (
+                        f"image-frame-{observation['observation_id']}"
+                    ),
+                    "observations": [observation],
+                }
+                frame_payload.pop("image_frame_action_bindings", None)
+                frame_payload.pop("send_context_guard", None)
+                frame_payload.pop(
+                    "message_viewport_change_evidence", None
+                )
+                FakeBridge._attach_image_frame_action_bindings(
+                    frame_payload
+                )
                 _, frame_stats = runner._process_final_image_slots(
                     binding=binding,
                     target=target,
-                    sidecar_payload={
-                        **payload,
-                        "sidecar_run_id": (
-                            f"image-frame-{observation['observation_id']}"
-                        ),
-                        "observations": [observation],
-                    },
+                    sidecar_payload=frame_payload,
                     enforce_read_targets=False,
                     allowed_new_observation_ids={
                         str(observation["observation_id"])
                     },
                     flow_outcomes=FlowOutcomeAccumulator(
                         origin_read_run_id=(
-                            f"read-image-failures-{unique}"
+                            f"read-image-failures-{index}-{unique}"
                         )
                     ),
                 )
@@ -19035,13 +28232,24 @@ class TaskRunnerTest(unittest.TestCase):
             0,
         )
         # A failure before the irreversible trigger is a burned reservation,
-        # not an image failure fact.  The three attempted actions have no
-        # confirmed receipt and therefore close as identity_unresolved.
+        # not an image failure fact. The three attempted actions are client
+        # technical failures with their original, specific error codes.
         self.assertNotIn("terminal_gate", stats_by_frame[0])
+        expected_error_codes = {
+            "C2_IMAGE_MENU_OPERATION_FAILED",
+            "C2_IMAGE_CLIPBOARD_TRANSACTION_FAILED",
+            "C2_IMAGE_UNDERSTANDING_FAILED",
+        }
+        self.assertEqual(
+            {
+                stats["terminal_gate"]["error_code"]
+                for stats in stats_by_frame[1:]
+            },
+            expected_error_codes,
+        )
         self.assertTrue(
             all(
-                stats["terminal_gate"]["error_code"]
-                == "C2_IMAGE_IDENTITY_CONTRACT_INVALID"
+                stats["terminal_gate"]["technical_failure"] is True
                 for stats in stats_by_frame[1:]
             )
         )
@@ -19050,14 +28258,14 @@ class TaskRunnerTest(unittest.TestCase):
             row
             for row in read_logs(limit=100)
             if row.get("event")
-            == "c2_image_identity_receipt_rejected"
+            == "c2_image_action_technical_failed"
             and (row.get("metadata") or {}).get("conversation_id")
             == target.conversation_id
         ]
         self.assertEqual(len(incident_logs), 3)
         self.assertEqual(
             sorted(row.get("error_code") for row in incident_logs),
-            ["C2_IMAGE_IDENTITY_CONTRACT_INVALID"] * 3,
+            sorted(expected_error_codes),
         )
         for row in incident_logs:
             incident_path = wait_for_incident(
@@ -19095,7 +28303,7 @@ class TaskRunnerTest(unittest.TestCase):
                     )
             self.assertEqual(
                 manifest["error_code"],
-                "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+                row["error_code"],
             )
 
     def test_c2_image_method_fails_closed_if_global_preflight_is_bypassed(self):
@@ -19139,6 +28347,7 @@ class TaskRunnerTest(unittest.TestCase):
                 }
             ]
         }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
         with patch(
             "chejin_worker_client.omniauto_vision.process_image_slot",
             return_value={
@@ -19153,6 +28362,13 @@ class TaskRunnerTest(unittest.TestCase):
                 target=target,
                 sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    str(
+                        sidecar_payload["observations"][0][
+                            "observation_id"
+                        ]
+                    )
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-preflight-bypass"
                 ),
@@ -19162,6 +28378,13 @@ class TaskRunnerTest(unittest.TestCase):
                 target=target,
                 sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
+                allowed_new_observation_ids={
+                    str(
+                        sidecar_payload["observations"][0][
+                            "observation_id"
+                        ]
+                    )
+                },
                 flow_outcomes=FlowOutcomeAccumulator(
                     origin_read_run_id="read-image-preflight-bypass"
                 ),
@@ -19368,13 +28591,7 @@ class TaskRunnerTest(unittest.TestCase):
             display_name="CJIMAGE05",
             remark_code="CJIMAGE05",
             authorization_revision="revision-image-unreconfirmed-mixed",
-            raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 1,
-                    "recent_messages": [],
-                }
-            },
+            raw={"identity_checkpoint": identity_checkpoint()},
         )
 
         with patch(
@@ -19590,7 +28807,7 @@ class TaskRunnerTest(unittest.TestCase):
             reserved_id,
         )
 
-    def test_ai_send_receipt_rejects_concurrent_message_before_send(self):
+    def test_ai_send_receipt_records_only_physical_action_when_history_cannot_align(self):
         pre = [
             self._ai_send_observation(
                 "old-a",
@@ -19634,15 +28851,19 @@ class TaskRunnerTest(unittest.TestCase):
             confirmed_at="2026-08-11T00:00:00+00:00",
         )
 
-        self.assertFalse(recorded)
-        self.assertNotIn("ai_reply_receipts", load_c2_state(state_key))
-        possible = load_c2_state(
-            f"possible_ai_sends:{target.conversation_id}"
-        )["sends"][0]
-        self.assertTrue(possible["physical_send_confirmed"])
-        self.assertEqual(
-            possible["reconciliation_state"],
-            "identity_unconfirmed_possible_sent",
+        self.assertTrue(recorded)
+        state = load_c2_state(state_key)
+        receipt = state["ai_reply_receipts"][0]
+        evidence = receipt["sequence_alignment_evidence"]
+        self.assertTrue(evidence["action_identity_only"])
+        self.assertFalse(evidence["historical_identity_inherited"])
+        self.assertEqual(evidence["matched_pairs"][0]["worker_stable_id"], _reserved_id)
+        self.assertNotIn(
+            "worker-message-20",
+            {
+                str(pair.get("worker_stable_id") or "")
+                for pair in evidence["matched_pairs"]
+            },
         )
 
     def test_ai_send_receipt_identifies_same_text_only_by_confirmed_action(self):
@@ -19750,10 +28971,18 @@ class TaskRunnerTest(unittest.TestCase):
                     "matched_pairs"
                 ]
             ],
-            ["worker-message-42", "worker-message-43"],
+            [reserved_id],
+        )
+        self.assertTrue(
+            receipt["sequence_alignment_evidence"]["action_identity_only"]
+        )
+        self.assertFalse(
+            receipt["sequence_alignment_evidence"][
+                "historical_identity_inherited"
+            ]
         )
 
-    def test_ai_send_receipt_aligns_live_scroll_when_all_ocr_ids_rebuild(self):
+    def test_ai_send_receipt_records_only_actual_send_when_ocr_ids_rebuild(self):
         pre_specs = [
             ("pre-top", "self", "好嘞，有需要随时跟我说。"),
             ("pre-long", "self", "这是一条保留在窗口里的较长历史消息"),
@@ -19824,90 +29053,18 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(evidence["alignment_status"], "unique")
         self.assertEqual(
             [pair["pre_index"] for pair in evidence["matched_pairs"]],
-            [1, 2, 3, 4],
+            [len(pre)],
         )
         self.assertEqual(
             [pair["post_index"] for pair in evidence["matched_pairs"]],
-            [0, 1, 2, 3],
+            [len(post) - 1],
         )
         self.assertEqual(
             evidence["new_suffix_observation_ids"],
             ["post-ai-reply"],
         )
-
-        target.raw["identity_checkpoint"] = {
-            "version": 2,
-            "next_sequence_floor": 7,
-            "recent_messages": [
-                {
-                    "stable_id": f"worker-message-{index + 1}",
-                    "source_message_key": f"source-history-{index + 1}",
-                    "sender_role": sender_role,
-                    "message_type": "text",
-                    "normalized_content_hash": normalized_content_hash(
-                        content
-                    ),
-                    "frame_visual_id": f"checkpoint-visual-{index + 1}",
-                }
-                for index, (_observation_id, sender_role, content) in enumerate(
-                    pre_specs
-                )
-            ],
-        }
-        later_read = [
-            self._ai_send_observation(
-                f"later-{index}",
-                sender_role=sender_role,
-                content=content,
-                visual_id=f"later-visual-{index}",
-            )
-            for index, (_old_id, sender_role, content) in enumerate(
-                pre_specs[1:]
-            )
-        ]
-        later_read.append(
-            self._ai_send_observation(
-                "later-ai-reply",
-                sender_role="self",
-                content=reply_text,
-                visual_id="later-visual-ai-reply",
-            )
-        )
-
-        aligned, errors = runner._align_initial_identity_frame(
-            target=target,
-            sidecar_payload={
-                "ok": True,
-                "frame_id": "later-no-change-frame",
-                "observations": later_read,
-            },
-            read_run_id="read-after-confirmed-ai-reply",
-        )
-
-        self.assertEqual(errors, [])
-        self.assertEqual(
-            [
-                item.get("_worker_stable_id")
-                for item in aligned["observations"]
-            ],
-            [
-                "worker-message-2",
-                "worker-message-3",
-                "worker-message-4",
-                "worker-message-5",
-                reserved_id,
-            ],
-        )
-        self.assertEqual(
-            aligned["sequence_alignment_evidence"]["alignment_status"],
-            "unique",
-        )
-        self.assertEqual(
-            aligned["sequence_alignment_evidence"][
-                "new_suffix_observation_ids"
-            ],
-            [],
-        )
+        self.assertTrue(evidence["action_identity_only"])
+        self.assertFalse(evidence["historical_identity_inherited"])
 
     def test_ai_send_receipt_commits_action_when_media_history_is_weak(self):
         pre = [
@@ -19917,6 +29074,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "message_type": "image",
                 "sender_role": "customer",
                 "_worker_stable_id": "worker-message-70",
+                "_worker_identity_scope": "committed",
             },
             {
                 "observation_id": "old-voice-1",
@@ -19925,6 +29083,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "sender_role": "customer",
                 "content_clean": "第一条语音",
                 "_worker_stable_id": "worker-message-71",
+                "_worker_identity_scope": "committed",
             },
             {
                 "observation_id": "old-voice-2",
@@ -19933,6 +29092,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "sender_role": "customer",
                 "content_clean": "第二条语音",
                 "_worker_stable_id": "worker-message-72",
+                "_worker_identity_scope": "committed",
             },
         ]
         runner, _bridge, target, action_id, reserved_id, state_key = (
@@ -19948,6 +29108,14 @@ class TaskRunnerTest(unittest.TestCase):
             sender_role="self",
             content="中午好，在的，您想咨询什么事？",
         )
+        rebuilt_history = [
+            {
+                **item,
+                "observation_id": f"rebuilt-{index}",
+                "frame_visual_id": f"rebuilt-visual-{index}",
+            }
+            for index, item in enumerate(pre, start=1)
+        ]
 
         recorded = runner._record_confirmed_ai_reply_receipt(
             target=target,
@@ -19956,7 +29124,7 @@ class TaskRunnerTest(unittest.TestCase):
                 sent["content_clean"]
             ),
             sidecar_result=self._confirmed_send_sidecar_result(
-                observations=[*pre, sent],
+                observations=[*rebuilt_history, sent],
                 confirmed_observation_id="sent-after-media",
                 run_id="send-media-history",
             ),
@@ -19974,6 +29142,11 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertFalse(
             receipt["sequence_alignment_evidence"][
                 "old_tail_fully_consumed"
+            ]
+        )
+        self.assertFalse(
+            receipt["sequence_alignment_evidence"][
+                "historical_identity_inherited"
             ]
         )
 
@@ -20003,33 +29176,30 @@ class TaskRunnerTest(unittest.TestCase):
                 ],
             },
         )
-        recent_messages = [
+        recent_checkpoint = identity_checkpoint_for_facts(
+            conversation_id,
+            [
             {
                 "stable_id": "worker-message-70",
-                "source_message_key": "source:image",
                 "sender_role": "customer",
                 "message_type": "image",
-                "normalized_content_hash": normalized_content_hash(""),
+                "content": "",
             },
             {
                 "stable_id": "worker-message-71",
-                "source_message_key": "source:voice-1",
                 "sender_role": "customer",
                 "message_type": "voice",
-                "normalized_content_hash": normalized_content_hash(
-                    "第一条语音"
-                ),
+                "content": "第一条语音",
             },
             {
                 "stable_id": "worker-message-72",
-                "source_message_key": "source:voice-2",
                 "sender_role": "customer",
                 "message_type": "voice",
-                "normalized_content_hash": normalized_content_hash(
-                    "第二条语音"
-                ),
+                "content": "第二条语音",
             },
-        ]
+            ],
+            next_sequence_floor=74,
+        )
         target = WechatReadTarget(
             conversation_id=conversation_id,
             rpa_session_key="",
@@ -20038,11 +29208,7 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="recent_ai_sent",
             authorization_revision="revision-recent-ai-sent",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 74,
-                    "recent_messages": recent_messages,
-                },
+                "identity_checkpoint": recent_checkpoint,
                 "ai_reply_boundary": {
                     "reply_action_id": "reply-media-history",
                     "sent_at": "2026-08-12T07:24:35+00:00",
@@ -20184,30 +29350,27 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="recent_ai_sent",
             authorization_revision="revision-wrapped-ai-reply",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 3,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    "conv-wrapped-ai-reply-new-voice",
+                    [
                         {
                             "stable_id": "worker-message-1",
-                            "source_message_key": "source-customer-1",
                             "sender_role": "customer",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "你好在吗"
-                            ),
+                            "content": "你好在吗",
                         },
                         {
                             "stable_id": "worker-message-2",
-                            "source_message_key": "source-ai-2",
                             "sender_role": "self",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "你好，欢迎加上好友，很高兴认识你！请问有什么可以帮您？"
+                            "content": (
+                                "你好，欢迎加上好友，很高兴认识你！"
+                                "请问有什么可以帮您？"
                             ),
                         },
                     ],
-                }
+                    next_sequence_floor=3,
+                )
             },
         )
         observations = [
@@ -20277,42 +29440,32 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="waiting_user_reply",
             authorization_revision="revision-scrolled-old-voice",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 7,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    "conv-scrolled-old-voice-new-voice",
+                    [
                         {
                             "stable_id": "worker-message-3",
-                            "source_message_key": "source-self-3",
                             "sender_role": "self",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "欢迎你，很高兴认识你"
-                            ),
-                            "frame_visual_id": "frame-before-self-3",
+                            "content": "欢迎你，很高兴认识你",
                         },
                         {
                             "stable_id": "worker-message-5",
-                            "source_message_key": "source-voice-5",
                             "sender_role": "customer",
                             "message_type": "voice",
-                            "normalized_content_hash": normalized_content_hash(
+                            "content": (
                                 "你好，10万块钱左右的二手车有什么推荐吗？"
                             ),
-                            "frame_visual_id": "frame-before-voice-5",
                         },
                         {
                             "stable_id": "worker-message-6",
-                            "source_message_key": "source-self-6",
                             "sender_role": "self",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "可以先按你的用车需求筛选合适车型"
-                            ),
-                            "frame_visual_id": "frame-before-self-6",
+                            "content": "可以先按你的用车需求筛选合适车型",
                         },
                     ],
-                }
+                    next_sequence_floor=7,
+                )
             },
         )
         observations = [
@@ -20399,30 +29552,25 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="waiting_user_reply",
             authorization_revision="revision-old-voice-missing",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 12,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    "conv-old-voice-missing-new-tail",
+                    [
                         {
                             "stable_id": "worker-message-10",
-                            "source_message_key": "source-old-text",
                             "sender_role": "customer",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "前文"
-                            ),
+                            "content": "前文",
                         },
                         {
                             "stable_id": "worker-message-11",
-                            "source_message_key": "source-old-voice",
                             "sender_role": "customer",
                             "message_type": "voice",
-                            "normalized_content_hash": normalized_content_hash(
-                                "旧 5 秒语音"
-                            ),
+                            "content": "旧 5 秒语音",
+                            "voice_duration": "5",
                         },
                     ],
-                }
+                    next_sequence_floor=12,
+                )
             },
         )
         observations = [
@@ -20490,30 +29638,23 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="waiting_user_reply",
             authorization_revision="revision-old-image-missing",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 12,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    "conv-old-image-missing-new-tail",
+                    [
                         {
                             "stable_id": "worker-message-10",
-                            "source_message_key": "source-old-text",
                             "sender_role": "customer",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "前文"
-                            ),
+                            "content": "前文",
                         },
                         {
                             "stable_id": "worker-message-11",
-                            "source_message_key": "source-old-image",
                             "sender_role": "customer",
                             "message_type": "image",
-                            "normalized_content_hash": normalized_content_hash(
-                                ""
-                            ),
                         },
                     ],
-                }
+                    next_sequence_floor=12,
+                )
             },
         )
         observations = [
@@ -20599,21 +29740,18 @@ class TaskRunnerTest(unittest.TestCase):
             read_reason="recent_ai_sent",
             authorization_revision="revision-possible-restart",
             raw={
-                "identity_checkpoint": {
-                    "version": 2,
-                    "next_sequence_floor": 42,
-                    "recent_messages": [
+                "identity_checkpoint": identity_checkpoint_for_facts(
+                    conversation_id,
+                    [
                         {
                             "stable_id": "worker-message-41",
-                            "source_message_key": "source-customer-41",
                             "sender_role": "customer",
                             "message_type": "text",
-                            "normalized_content_hash": normalized_content_hash(
-                                "请回复我"
-                            ),
+                            "content": "请回复我",
                         }
                     ],
-                },
+                    next_sequence_floor=42,
+                ),
                 "ai_reply_boundary": {
                     "reply_action_id": "reply-possible-restart",
                     "sent_at": "2026-08-14T08:00:00+00:00",
@@ -20851,6 +29989,102 @@ class TaskRunnerTest(unittest.TestCase):
         self.assertEqual(second, "worker-message-12")
         self.assertEqual(retried_first, first)
 
+    def test_new_media_with_native_id_stays_unreserved_until_selected(self):
+        runner, _ = self.make_runner(
+            FakeApi(None),
+            FakeBridge(RpaResult(ok=True, result_code="ok", message="unused")),
+        )
+        target = WechatReadTarget(
+            conversation_id=f"conv-native-media-{time.time_ns()}",
+            rpa_session_key="wx:rpa:v1:native-media",
+            display_name="CJNATIVE1",
+            remark_code="CJNATIVE1",
+            authorization_revision="revision-native-media",
+            raw={"identity_checkpoint": identity_checkpoint(next_sequence_floor=31)},
+        )
+        observations = [
+            {
+                "observation_id": "native-voice-candidate",
+                "row_kind": "voice_bubble",
+                "message_type": "voice",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "native_source_message_id": "wx-native-voice-1",
+            },
+            {
+                "observation_id": "native-image-candidate",
+                "row_kind": "image_bubble",
+                "message_type": "image",
+                "sender_role": "customer",
+                "sender_role_source": "same_row_avatar",
+                "native_source_message_id": "wx-native-image-1",
+            },
+        ]
+
+        assigned = runner._assign_sequence_new_suffix_identities(
+            target=target,
+            observations=observations,
+            evidence={
+                "alignment_status": "unique",
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_ids": [
+                    "native-voice-candidate",
+                    "native-image-candidate",
+                ],
+            },
+            read_run_id="read-native-media",
+        )
+
+        for item in assigned:
+            self.assertNotIn("_worker_stable_id", item)
+            self.assertNotIn("_worker_identity_scope", item)
+            self.assertNotIn("_worker_committed_message", item)
+        first_selected_id = runner._reserve_worker_sequence(
+            target,
+            reservation_key="selected-action:voice-native-media",
+        )
+        self.assertEqual(first_selected_id, "worker-message-31")
+
+    def test_new_suffix_rejects_pre_reserved_unselected_media(self):
+        runner, _ = self.make_runner(
+            FakeApi(None),
+            FakeBridge(RpaResult(ok=True, result_code="ok", message="unused")),
+        )
+        target = WechatReadTarget(
+            conversation_id=f"conv-pre-reserved-media-{time.time_ns()}",
+            rpa_session_key="wx:rpa:v1:pre-reserved-media",
+            display_name="CJRESV33",
+            remark_code="CJRESV33",
+            authorization_revision="revision-pre-reserved-media",
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "MESSAGE_IDENTITY_CONTRACT_INVALID",
+        ):
+            runner._assign_sequence_new_suffix_identities(
+                target=target,
+                observations=[
+                    {
+                        "observation_id": "unselected-voice",
+                        "row_kind": "voice_bubble",
+                        "message_type": "voice",
+                        "sender_role": "customer",
+                        "sender_role_source": "same_row_avatar",
+                        "_worker_stable_id": "worker-message-41",
+                        "_worker_identity_scope": (
+                            "current_read_provisional"
+                        ),
+                    }
+                ],
+                evidence={
+                    "alignment_status": "unique",
+                    "old_tail_fully_consumed": True,
+                    "new_suffix_observation_ids": ["unselected-voice"],
+                },
+                read_run_id="read-pre-reserved-media",
+            )
+
     def test_new_suffix_gets_next_sequence_without_reordering_existing_outbox_ids(self):
         runner, _ = self.make_runner(
             FakeApi(None),
@@ -20924,7 +30158,7 @@ class TaskRunnerTest(unittest.TestCase):
             authorization_revision="revision-one-image",
         )
 
-        def image(observation_id: str, sequence: int, top: int) -> dict:
+        def image(observation_id: str, top: int) -> dict:
             return {
                 "schema_version": 3,
                 "observation_id": observation_id,
@@ -20936,12 +30170,13 @@ class TaskRunnerTest(unittest.TestCase):
                 "item_state": "discovered",
                 "frame_visual_id": f"visual-{observation_id}",
                 "bubble_rect": [420, top, 650, top + 80],
-                "_worker_stable_id": f"worker-message-{sequence}",
-                "_worker_identity_scope": "current_read_provisional",
                 "image_physical_anchor": {
                     "sender_role": "customer",
                     "bubble_visual_fingerprint": (
-                        f"dhash64:{sequence:016x}"
+                        "dhash64:"
+                        + hashlib.sha256(
+                            observation_id.encode("utf-8")
+                        ).hexdigest()[:16]
                     ),
                 },
                 "source_message": {
@@ -20952,29 +30187,66 @@ class TaskRunnerTest(unittest.TestCase):
                 },
             }
 
-        first = image("image-first", 41, 100)
-        second = image("image-second", 42, 220)
+        first = image("image-first", 100)
+        second = image("image-second", 220)
         allowed = {
             str(first["observation_id"]),
             str(second["observation_id"]),
         }
         terminal = {
-            "state": "failed",
-            "action_phase": "trigger_attempted",
-            "business_state": "failed",
-            "business_result_confirmed": False,
-            "reason": "menu_panel_unconfirmed",
+            "state": "completed",
+            "action_phase": "confirmed",
+            "business_state": "completed",
+            "business_result_confirmed": True,
+            "reason": "vision_ready",
+            "customer_image_understanding": {
+                "schema_version": 1,
+                "vision_summary": "第一张图片已处理",
+            },
+            "visual_bridge_input": {"summary": "第一张图片"},
             "transaction": {
-                "action_phase": "trigger_attempted",
-                "status": "menu_panel_unconfirmed",
+                "action_phase": "confirmed",
+                "ui_action_performed": True,
+                "current_frame_target_selected": True,
+                "physical_identity_inherited_from_prepare": False,
+                "trigger_observation_id": "image-second",
+                "trigger_business_screen_order": 1,
+                "action_frame_observations": [
+                    copy.deepcopy(first),
+                    copy.deepcopy(second),
+                ],
+                "action_frame_layout_snapshot_id": (
+                    "layout-two-images"
+                ),
+                "right_click_ok": True,
+                "menu_opened": True,
+                "copy_click_ok": True,
+                "clipboard_content_read": True,
+                "clipboard_image_valid": True,
+                "image_sha256": "e" * 64,
             },
             "diagnostics": {"events": [], "image_persisted": False},
         }
-        with patch.object(
-            runner,
-            "_execute_one_image_slot_vision",
+        sidecar_payload = {
+            "authoritative_frame_source": "final_read",
+            "sidecar_run_id": "frame-two-images",
+            "frame_id": "frame-two-images",
+            "observations": [first, second],
+        }
+        FakeBridge._attach_image_frame_action_bindings(sidecar_payload)
+        with patch(
+            "chejin_worker_client.omniauto_vision."
+            "vision_configuration_status",
+            return_value={
+                "ready": True,
+                "config": {
+                    "customer_image_understanding": {"enabled": True}
+                },
+            },
+        ), patch(
+            "chejin_worker_client.omniauto_vision.process_image_slot",
             return_value=terminal,
-        ) as execute:
+        ) as vision:
             payload, stats = runner._process_final_image_slots(
                 binding=Binding(
                     worker_id="worker-1",
@@ -20983,11 +30255,7 @@ class TaskRunnerTest(unittest.TestCase):
                     run_status="running",
                 ),
                 target=target,
-                sidecar_payload={
-                    "authoritative_frame_source": "final_read",
-                    "sidecar_run_id": "frame-two-images",
-                    "observations": [first, second],
-                },
+                sidecar_payload=sidecar_payload,
                 enforce_read_targets=False,
                 allowed_new_observation_ids=allowed,
                 flow_outcomes=FlowOutcomeAccumulator(
@@ -20995,19 +30263,33 @@ class TaskRunnerTest(unittest.TestCase):
                 ),
             )
 
-        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(vision.call_count, 1)
         self.assertEqual(stats["failed"], 0)
         self.assertEqual(stats["completed"], 0)
+        self.assertEqual(stats["new_action_count"], 1)
+        self.assertTrue(stats["requires_final_refresh"])
         self.assertEqual(
-            [
-                item.get("observation_id")
-                for item in payload["observations"]
+            payload["_pending_image_action"]["selected_observation"][
+                "observation_id"
             ],
-            ["image-second"],
+            "image-second",
+        )
+        result_by_id = {
+            item["observation_id"]: item
+            for item in payload["observations"]
+        }
+        self.assertNotIn("_worker_stable_id", result_by_id["image-first"])
+        self.assertNotIn(
+            "_worker_identity_scope",
+            result_by_id["image-first"],
+        )
+        self.assertRegex(
+            str(result_by_id["image-second"].get("_worker_stable_id")),
+            r"^worker-message-[1-9]\d*$",
         )
         self.assertEqual(
-            stats["terminal_gate"]["error_code"],
-            "C2_IMAGE_IDENTITY_CONTRACT_INVALID",
+            result_by_id["image-second"].get("_worker_identity_scope"),
+            "current_read_provisional",
         )
 
     def test_zero_ui_image_cancellation_defers_next_image_to_fresh_frame(self):
@@ -21023,7 +30305,7 @@ class TaskRunnerTest(unittest.TestCase):
             authorization_revision="revision-zero-ui-images",
         )
 
-        def image(observation_id: str, sequence: int, top: int) -> dict:
+        def image(observation_id: str, top: int) -> dict:
             return {
                 "schema_version": 3,
                 "observation_id": observation_id,
@@ -21035,12 +30317,13 @@ class TaskRunnerTest(unittest.TestCase):
                 "item_state": "discovered",
                 "frame_visual_id": f"visual-{observation_id}",
                 "bubble_rect": [420, top, 650, top + 80],
-                "_worker_stable_id": f"worker-message-{sequence}",
-                "_worker_identity_scope": "current_read_provisional",
                 "image_physical_anchor": {
                     "sender_role": "customer",
                     "bubble_visual_fingerprint": (
-                        f"dhash64:{sequence:016x}"
+                        "dhash64:"
+                        + hashlib.sha256(
+                            observation_id.encode("utf-8")
+                        ).hexdigest()[:16]
                     ),
                 },
                 "source_message": {
@@ -21051,8 +30334,8 @@ class TaskRunnerTest(unittest.TestCase):
                 },
             }
 
-        first = image("image-zero-ui", 51, 100)
-        second = image("image-with-ui", 52, 220)
+        first = image("image-zero-ui", 100)
+        second = image("image-with-ui", 220)
         allowed = {
             str(first["observation_id"]),
             str(second["observation_id"]),
@@ -21112,7 +30395,7 @@ class TaskRunnerTest(unittest.TestCase):
                 item.get("observation_id")
                 for item in payload["observations"]
             ],
-            ["image-with-ui"],
+            ["image-zero-ui"],
         )
 
     def test_triggered_voice_without_post_alignment_blocks_reclick_on_recovery(self):
@@ -21157,6 +30440,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "selected_pre_observation_id": "voice-before-crash",
                 "selected_action_token": "token-before-crash",
                 "selected_target_fingerprint": "fingerprint-before-crash",
+                "message_viewport_change_digest": "a" * 64,
                 "candidate_group_count": 1,
                 "ui_action_performed": False,
             },
@@ -21179,6 +30463,10 @@ class TaskRunnerTest(unittest.TestCase):
         unresolved = runner._recover_physical_action_journals(target)
 
         self.assertEqual(len(unresolved), 1)
+        self.assertEqual(
+            unresolved[0]["error_code"],
+            "C2_VOICE_RESULT_AMBIGUOUS",
+        )
         self.assertEqual(
             unresolved[0]["reason"],
             "action_triggered_without_confirmed_post_alignment",
@@ -21240,6 +30528,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "selected_pre_observation_id": "voice-pretrigger",
                 "selected_action_token": "token-pretrigger",
                 "selected_target_fingerprint": "fingerprint-pretrigger",
+                "message_viewport_change_digest": "a" * 64,
                 "candidate_group_count": 1,
                 "ui_action_performed": False,
             },
@@ -21306,6 +30595,7 @@ class TaskRunnerTest(unittest.TestCase):
                 "selected_pre_observation_id": "voice-before-post",
                 "selected_action_token": "token-before-post",
                 "selected_target_fingerprint": "fingerprint-before-post",
+                "message_viewport_change_digest": "a" * 64,
                 "candidate_group_count": 1,
                 "ui_action_performed": False,
             },
@@ -21322,7 +30612,42 @@ class TaskRunnerTest(unittest.TestCase):
             action_phase="confirmed",
             business_state="completed",
             business_result_confirmed=True,
-            terminal_payload={"state": "completed"},
+            terminal_payload={
+                "state": "completed",
+                "transcribed_message": {
+                    "content": "进程退出前已经转写完成",
+                    "sender_role": "customer",
+                    "voice_anchor_stable_key": (
+                        "voice-anchor-after-post"
+                    ),
+                },
+                "confirmed_action_mapping": {
+                    "canonical_action_id": action_id,
+                    "reserved_worker_stable_id": reserved_id,
+                    "selected_action_token": "token-before-post",
+                    "pre_observation_id": "voice-before-post",
+                    "trigger_observation_id": "voice-after-post",
+                    "post_observation_id": "voice-after-post",
+                    "physical_identity_inherited_from_prepare": False,
+                    "physical_action_count": 1,
+                    "result_candidate_count": 1,
+                    "stable_business_content_signature": (
+                        stable_business_content_signature(
+                            {
+                                "row_kind": "voice_transcript",
+                                "sender_role": "customer",
+                                "message_type": "voice",
+                                "voice_state": "transcribed",
+                                "content_clean": (
+                                    "进程退出前已经转写完成"
+                                ),
+                            }
+                        )
+                    ),
+                    "result_screen_order": 0,
+                    "binding_confirmed": True,
+                },
+            },
         )
         record_action_sequence_alignment(
             path,

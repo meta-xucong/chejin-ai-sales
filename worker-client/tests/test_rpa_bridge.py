@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -20,7 +21,12 @@ from chejin_worker_client.action_journal import (
 )
 from chejin_worker_client.config import CONFIG
 from chejin_worker_client.models import Task
-from chejin_worker_client.rpa_bridge import OMNIAUTO_ADD_FRIEND_ACTION, RpaBridge, default_sidecar_script
+from chejin_worker_client.rpa_bridge import (
+    OMNIAUTO_ADD_FRIEND_ACTION,
+    RpaBridge,
+    default_sidecar_script,
+    startup_probe_geometry,
+)
 
 
 class RpaBridgeTest(unittest.TestCase):
@@ -60,14 +66,14 @@ class RpaBridgeTest(unittest.TestCase):
         with patch.object(sys, "frozen", True, create=True), patch.object(
             sys,
             "executable",
-            "C:\\Program Files\\CheJin\\车金Worker客户端.exe",
+            "C:\\Program Files\\CheJin\\CheJinWorkerClient.exe",
         ):
             command = bridge._sidecar_command(["status"])
 
         self.assertEqual(
             command,
             [
-                "C:\\Program Files\\CheJin\\车金Worker客户端.exe",
+                "C:\\Program Files\\CheJin\\CheJinWorkerClient.exe",
                 "--omniauto-sidecar",
                 "status",
             ],
@@ -80,30 +86,256 @@ class RpaBridgeTest(unittest.TestCase):
 
         self.assertEqual(command, [sys.executable, "sidecar.py", "status"])
 
-    def test_probe_keeps_existing_status_payload_for_startup_window_position(self):
+    def test_probe_reuses_successful_startup_calibration_observation(self):
         bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
         bridge.mode = "real"
         payload = {
             "ok": True,
-            "geometry": {
-                "left": 100,
-                "top": 80,
-                "right": 900,
-                "bottom": 700,
-                "width": 800,
-                "height": 620,
+            "state": "startup_layout_calibrated",
+            "window_normalization": {
+                "ok": True,
+                "after": {
+                    "left": 100,
+                    "top": 80,
+                    "right": 900,
+                    "bottom": 932,
+                    "width": 800,
+                    "height": 852,
+                },
             },
+            "startup_layout_calibration": {"executable": True},
+            "screenshot_call_count": 1,
+            "ocr_call_count": 1,
         }
 
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            return payload if args[0] == "normalize-window" else {"ok": True}
+
         with patch.object(sys, "platform", "win32"), patch.object(
-            bridge,
-            "_call_omniauto",
-            return_value=payload,
+            bridge, "_call_omniauto", side_effect=fake_call
         ):
             status = bridge.probe()
 
         self.assertEqual(status, ("ready", "logged_in"))
-        self.assertEqual(bridge.last_probe_payload, payload)
+        self.assertEqual(
+            bridge.last_probe_payload["geometry"],
+            payload["window_normalization"]["after"],
+        )
+        self.assertEqual(
+            bridge.last_probe_payload["geometry_source"],
+            "window_normalization.after",
+        )
+        self.assertTrue(bridge.last_probe_payload["startup_window_normalization"]["ok"])
+        self.assertEqual(calls, [["normalize-window"]])
+
+    def test_startup_probe_geometry_rejects_incomplete_or_non_positive_rectangles(self):
+        self.assertEqual(startup_probe_geometry({"ok": True}), ({}, ""))
+        self.assertEqual(
+            startup_probe_geometry({
+                "ok": True,
+                "window_normalization": {
+                    "after": {
+                        "left": 0,
+                        "top": 0,
+                        "right": 0,
+                        "bottom": 852,
+                        "width": 0,
+                        "height": 852,
+                    }
+                },
+            }),
+            ({}, ""),
+        )
+
+    def test_probe_normalizes_only_once_then_uses_passive_status(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            return {"ok": True}
+
+        with patch.object(sys, "platform", "win32"), patch.object(
+            bridge, "_call_omniauto", side_effect=fake_call
+        ):
+            self.assertEqual(bridge.probe(), ("ready", "logged_in"))
+            self.assertEqual(bridge.probe(), ("ready", "logged_in"))
+
+        self.assertEqual(calls, [["normalize-window"], ["status"]])
+
+    def test_probe_retries_startup_normalization_until_wechat_appears(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+        normalize_attempts = 0
+
+        def fake_call(args, **_kwargs):
+            nonlocal normalize_attempts
+            calls.append(list(args))
+            if args[0] == "normalize-window":
+                normalize_attempts += 1
+                if normalize_attempts == 1:
+                    return {"ok": False, "error_code": "WECHAT_WINDOW_NOT_FOUND"}
+                return {"ok": True}
+            if normalize_attempts == 1:
+                return {"ok": False, "error_code": "WECHAT_WINDOW_NOT_FOUND"}
+            return {"ok": True}
+
+        with patch.object(sys, "platform", "win32"), patch.object(
+            bridge, "_call_omniauto", side_effect=fake_call
+        ):
+            self.assertEqual(bridge.probe(), ("ready", "not_found"))
+            self.assertEqual(bridge.probe(), ("ready", "logged_in"))
+            self.assertEqual(bridge.probe(), ("ready", "logged_in"))
+
+        self.assertEqual(
+            calls,
+            [
+                ["normalize-window"],
+                ["status"],
+                ["normalize-window"],
+                ["status"],
+            ],
+        )
+
+    def test_probe_latches_non_not_found_normalization_failure_without_moving_again(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            if args[0] == "normalize-window":
+                return {
+                    "ok": False,
+                    "error_code": "WECHAT_UI_LAYOUT_STALE",
+                    "state": "post_move_verification_failed",
+                }
+            return {"ok": True, "state": "wechat_ready"}
+
+        with patch.object(sys, "platform", "win32"), patch.object(
+            bridge, "_call_omniauto", side_effect=fake_call
+        ):
+            self.assertEqual(bridge.probe(), ("unavailable", "unknown"))
+            self.assertEqual(bridge.probe(), ("unavailable", "unknown"))
+
+        self.assertEqual(
+            calls,
+            [["normalize-window"], ["status"], ["status"]],
+        )
+        self.assertEqual(
+            bridge.last_probe_payload["startup_window_normalization_state"],
+            "failed_locked",
+        )
+        self.assertEqual(
+            bridge.last_probe_payload["startup_window_normalization"]["error_code"],
+            "WECHAT_UI_LAYOUT_STALE",
+        )
+
+    def test_new_transaction_defers_map_binding_without_worker_sidecar_gate(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            raise AssertionError("Worker must not call calibration-status per transaction")
+
+        with patch.object(sys, "platform", "win32"), patch.object(
+            bridge, "_call_omniauto", side_effect=fake_call
+        ):
+            result = bridge.prepare_startup_layout_for_new_transaction()
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["state"], "startup_layout_binding_deferred_to_business_entry")
+        self.assertFalse(result["calibration_status_checked"])
+        self.assertFalse(result["geometry_gate_added"])
+        self.assertEqual(calls, [])
+
+    def test_new_transaction_never_preflights_geometry_or_dpi(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            raise AssertionError("new transaction must not preflight Sidecar state")
+
+        with patch.object(sys, "platform", "win32"), patch.object(
+            bridge, "_call_omniauto", side_effect=fake_call
+        ):
+            result = bridge.prepare_startup_layout_for_new_transaction()
+
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["automatic_window_move_attempted"])
+        self.assertFalse(result["automatic_recalibration_attempted"])
+        self.assertFalse(result["geometry_gate_added"])
+        self.assertEqual(calls, [])
+
+    def test_inflight_transaction_defers_map_binding_without_worker_gate(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            raise AssertionError("inflight flow must not call calibration-status")
+
+        with patch.object(sys, "platform", "win32"), patch.object(
+            bridge, "_call_omniauto", side_effect=fake_call
+        ):
+            result = bridge.verify_startup_layout_for_inflight_transaction()
+
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["calibration_status_checked"])
+        self.assertFalse(result["geometry_gate_added"])
+        self.assertEqual(calls, [])
+
+    def test_all_ui_flows_do_not_request_window_policy_after_startup(self):
+        bridge = RpaBridge(sidecar_script=Path("sidecar.py"))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call(args, **_kwargs):
+            calls.append(list(args))
+            return {"ok": True}
+
+        with patch.object(bridge, "_call_omniauto", side_effect=fake_call):
+            bridge.locate_chat(
+                display_name="CJT9V5X1",
+                rpa_session_key="",
+                remark_code="CJT9V5X1",
+                target_mode="current",
+            )
+            bridge.get_messages(
+                display_name="CJT9V5X1",
+                rpa_session_key="",
+                remark_code="CJT9V5X1",
+                target_mode="current",
+            )
+            bridge.prepare_voice_action(
+                display_name="CJT9V5X1",
+                rpa_session_key="",
+                remark_code="CJT9V5X1",
+                target_mode="current",
+            )
+            bridge.send_reply(
+                target="CJT9V5X1",
+                rpa_session_key="session-1",
+                text="测试回复",
+                task_id="task-1",
+            )
+
+        self.assertEqual(
+            [args[0] for args in calls],
+            ["open-chat", "messages", "voice-transcribe", "send"],
+        )
+        self.assertTrue(all("--window-policy" not in args for args in calls))
+        self.assertTrue(all("normalize-window" not in args for args in calls))
 
     def test_call_omniauto_protects_artifact_directory_until_process_finishes(self):
         with tempfile.TemporaryDirectory(prefix="chejin-active-artifact-") as tmp:
@@ -142,6 +374,49 @@ class RpaBridgeTest(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["result_code"], "invite_sent")
+
+    def test_failure_metadata_keeps_nested_ocr_and_layout_reasons(self):
+        bridge = RpaBridge(sidecar_script=Path(__file__))
+        metadata = bridge._evidence_metadata(
+            {
+                "ok": False,
+                "state": "wechat_main_surface_not_ready",
+                "error_code": "PLUS_ENTRY_NOT_FOUND",
+                "current_step": "preflight_main_surface_ready",
+                "evidence": {
+                    "pre_click_readiness": {
+                        "reason": "shared_header_boundary_missing",
+                        "ocr_count": 17,
+                        "surface_readiness": {
+                            "layout_confidence": 0.41,
+                            "layout_conflicts": ["sidebar_header_unresolved"],
+                            "no_clicks_performed": True,
+                        },
+                    }
+                },
+            },
+            Path("artifacts/task-1"),
+        )
+
+        diagnostics = {
+            item["path"]: item["value"]
+            for item in metadata["rpa_failure_diagnostics"]
+        }
+        self.assertEqual(metadata["state"], "wechat_main_surface_not_ready")
+        self.assertEqual(
+            diagnostics["evidence.pre_click_readiness.reason"],
+            "shared_header_boundary_missing",
+        )
+        self.assertEqual(
+            diagnostics["evidence.pre_click_readiness.ocr_count"],
+            17,
+        )
+        self.assertEqual(
+            diagnostics[
+                "evidence.pre_click_readiness.surface_readiness.layout_conflicts"
+            ],
+            ["sidebar_header_unresolved"],
+        )
 
     def test_call_omniauto_terminates_running_sidecar_when_cancelled(self):
         with tempfile.TemporaryDirectory(prefix="chejin-cancel-sidecar-") as tmp:
@@ -210,6 +485,7 @@ class RpaBridgeTest(unittest.TestCase):
                 selected_pre_observation_id="voice-observation-1",
                 selected_action_token="single-use-token",
                 selected_target_fingerprint="target-fingerprint",
+                message_viewport_change_digest="a" * 64,
                 remark_code="CJK7M4Q2",
                 target_mode="current",
                 expected_confirmed_self_text="已确认的 AI 回复",
@@ -247,6 +523,12 @@ class RpaBridgeTest(unittest.TestCase):
                 execute_args.index("--selected-target-fingerprint") + 1
             ],
             "target-fingerprint",
+        )
+        self.assertEqual(
+            execute_args[
+                execute_args.index("--message-viewport-change-digest") + 1
+            ],
+            "a" * 64,
         )
 
     def test_mock_bridge_emits_add_friend_steps_and_result(self):
@@ -313,6 +595,8 @@ class RpaBridgeTest(unittest.TestCase):
             ["rpa_sidecar_starting", "wechat_preflight_starting"],
         )
         self.assertEqual(captured["args"][0], OMNIAUTO_ADD_FRIEND_ACTION)
+        self.assertNotIn("--window-policy", captured["args"])
+        self.assertNotIn("normalize-window", captured["args"])
         self.assertIn("--phone", captured["args"])
         self.assertIn("13800000000", captured["args"])
         self.assertIn("--verify-message", captured["args"])
@@ -457,6 +741,167 @@ class RpaBridgeTest(unittest.TestCase):
         self.assertGreaterEqual(int(captured["timeout"]), 150)
         self.assertIn("sidecar_run_id", result)
         self.assertIn(str(result["sidecar_run_id"]), str(result["artifact_dir"]))
+
+    def test_real_bridge_marks_only_requested_pre_send_read_for_chat_roi(self):
+        bridge = RpaBridge(sidecar_script=Path(__file__))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call_omniauto(args, **_kwargs):
+            calls.append(list(args))
+            return {
+                "ok": True,
+                "adapter": "win32_ocr",
+                "state": "messages_ocr",
+                "messages": [],
+            }
+
+        with patch.object(
+            bridge,
+            "_call_omniauto",
+            side_effect=fake_call_omniauto,
+        ):
+            bridge.get_messages(
+                display_name="CJTEST01",
+                rpa_session_key="",
+                remark_code="CJTEST01",
+                target_mode="current",
+                chat_fact_roi_ocr=True,
+            )
+            bridge.get_messages(
+                display_name="CJTEST01",
+                rpa_session_key="",
+                remark_code="CJTEST01",
+                target_mode="current",
+                chat_fact_roi_ocr=False,
+            )
+
+        self.assertIn("--chat-fact-roi-ocr", calls[0])
+        self.assertNotIn("--chat-fact-roi-ocr", calls[1])
+
+    def test_real_bridge_marks_only_requested_pre_send_locate_for_chat_roi(self):
+        bridge = RpaBridge(sidecar_script=Path(__file__))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call_omniauto(args, **_kwargs):
+            calls.append(list(args))
+            return {
+                "ok": True,
+                "adapter": "win32_ocr",
+                "state": "chat_target_confirmed",
+            }
+
+        with patch.object(
+            bridge,
+            "_call_omniauto",
+            side_effect=fake_call_omniauto,
+        ):
+            bridge.locate_chat(
+                display_name="CJTEST01",
+                rpa_session_key="",
+                remark_code="CJTEST01",
+                target_mode="current",
+                chat_fact_roi_ocr=True,
+            )
+            bridge.locate_chat(
+                display_name="CJTEST01",
+                rpa_session_key="",
+                remark_code="CJTEST01",
+                target_mode="current",
+                chat_fact_roi_ocr=False,
+            )
+
+        self.assertIn("--chat-fact-roi-ocr", calls[0])
+        self.assertNotIn("--chat-fact-roi-ocr", calls[1])
+
+    def test_formal_pre_send_switch_disables_bridge_roi_and_replay(self):
+        bridge = RpaBridge(sidecar_script=Path(__file__))
+        bridge.mode = "real"
+        calls: list[list[str]] = []
+
+        def fake_call_omniauto(args, **_kwargs):
+            calls.append(list(args))
+            return {
+                "ok": True,
+                "adapter": "win32_ocr",
+                "state": "messages_ocr",
+                "messages": [],
+            }
+
+        with patch(
+            "chejin_worker_client.rpa_bridge.CONFIG",
+            replace(CONFIG, c3_pre_send_roi_reuse_enabled=False),
+        ), patch.object(
+            bridge,
+            "_call_omniauto",
+            side_effect=fake_call_omniauto,
+        ):
+            bridge.get_messages(
+                display_name="CJTEST01",
+                rpa_session_key="",
+                remark_code="CJTEST01",
+                target_mode="current",
+                chat_fact_roi_ocr=True,
+                same_frame_full_ocr_evidence={
+                    "frame_id": "disabled-replay",
+                    "screenshot_path": "/tmp/disabled-replay.png",
+                },
+            )
+
+        self.assertNotIn("--chat-fact-roi-ocr", calls[0])
+        self.assertNotIn("--same-frame-full-ocr-evidence", calls[0])
+
+    def test_bridge_same_frame_replay_uses_original_artifact_directory(self):
+        bridge = RpaBridge(sidecar_script=Path(__file__))
+        bridge.mode = "real"
+        captured: dict[str, object] = {}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            screenshot = Path(temp_dir) / "original-roi.png"
+            screenshot.write_bytes(b"png")
+            evidence = {
+                "frame_id": "frame-original-roi",
+                "screenshot_path": str(screenshot),
+                "screenshot_sha256": "a" * 64,
+            }
+
+            def fake_call_omniauto(args, **_kwargs):
+                captured["args"] = list(args)
+                return {
+                    "ok": True,
+                    "adapter": "win32_ocr",
+                    "state": "messages_ocr",
+                    "messages": [],
+                }
+
+            with patch(
+                "chejin_worker_client.rpa_bridge.CONFIG",
+                replace(CONFIG, c3_pre_send_roi_reuse_enabled=True),
+            ), patch.object(
+                bridge,
+                "_call_omniauto",
+                side_effect=fake_call_omniauto,
+            ):
+                result = bridge.get_messages(
+                    display_name="CJTEST01",
+                    rpa_session_key="",
+                    remark_code="CJTEST01",
+                    target_mode="current",
+                    chat_fact_roi_ocr=False,
+                    same_frame_full_ocr_evidence=evidence,
+                )
+
+            args = list(captured["args"])
+            self.assertTrue(result["ok"])
+            self.assertEqual(
+                Path(args[args.index("--artifact-dir") + 1]),
+                Path(temp_dir),
+            )
+            serialized = args[
+                args.index("--same-frame-full-ocr-evidence") + 1
+            ]
+            self.assertEqual(json.loads(serialized), evidence)
+            self.assertNotIn("--chat-fact-roi-ocr", args)
 
     def test_real_bridge_list_sessions_returns_artifact_evidence(self):
         bridge = RpaBridge(sidecar_script=Path(__file__))
@@ -623,6 +1068,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("action")
+parser.add_argument("--window-policy")
 parser.add_argument("--phone")
 parser.add_argument("--wechat")
 parser.add_argument("--verify-message")

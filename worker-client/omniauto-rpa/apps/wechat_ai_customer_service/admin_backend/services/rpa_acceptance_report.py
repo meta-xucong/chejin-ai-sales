@@ -244,11 +244,7 @@ def add_humanized_send_checks(
 
 
 def add_window_normalization_policy_checks(checks: list[dict[str, Any]], env: Mapping[str, str]) -> None:
-    normalize_enabled = env_flag(env.get("WECHAT_WIN32_OCR_WINDOW_NORMALIZE"), default=True)
     fixed_origin = env_flag(env.get("WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN"), default=True)
-    if not normalize_enabled:
-        add_check(checks, "window_normalization_policy", "fail", "WeChat window normalization is disabled.", {"WECHAT_WIN32_OCR_WINDOW_NORMALIZE": env.get("WECHAT_WIN32_OCR_WINDOW_NORMALIZE", "")})
-        return
     if not fixed_origin:
         add_check(checks, "window_normalization_policy", "fail", "WeChat window fixed-origin normalization is disabled.", {"WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN": env.get("WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN", "")})
         return
@@ -256,7 +252,7 @@ def add_window_normalization_policy_checks(checks: list[dict[str, Any]], env: Ma
         checks,
         "window_normalization_policy",
         "pass",
-        "WeChat window normalization uses a fixed safe origin before RPA operations.",
+        "Dynamic layout is mandatory and WeChat uses a fixed safe origin before RPA operations.",
         {
             "WECHAT_WIN32_OCR_WINDOW_WIDTH": env.get("WECHAT_WIN32_OCR_WINDOW_WIDTH", ""),
             "WECHAT_WIN32_OCR_WINDOW_HEIGHT": env.get("WECHAT_WIN32_OCR_WINDOW_HEIGHT", ""),

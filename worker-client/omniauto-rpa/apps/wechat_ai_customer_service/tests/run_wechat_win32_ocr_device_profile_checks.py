@@ -20,7 +20,11 @@ def assert_true(condition: bool, message: str) -> None:
 
 
 def test_device_profile_module_exports_expected_helpers() -> None:
-    for name in ("build_device_profile", "profile_summary", "profile_changed"):
+    for name in (
+        "build_device_profile",
+        "profile_summary",
+        "profile_changed",
+    ):
         assert_true(callable(getattr(device_profile, name, None)), f"device profile helper missing: {name}")
 
 

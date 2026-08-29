@@ -24,6 +24,11 @@ from chejin_worker_client.message_identity_commit import (
     MessageCommitBasis,
     committed_identity_record,
 )
+from chejin_worker_client.message_viewport_projection import (
+    compare_business_viewport_continuity,
+    normalized_business_message_sequence,
+    stable_business_content_signature,
+)
 from chejin_worker_client.message_contract import (
     canonical_message_identity_text as worker_canonical_message_identity_text,
     canonical_reply_text as worker_canonical_reply_text,
@@ -34,11 +39,20 @@ from chejin_worker_client.c2_outbox_recovery import (
 )
 from chejin_worker_client.wechat_c2 import (
     build_message_ingest_payload as build_worker_message_ingest_payload,
+    image_observation_source_key,
     voice_observation_source_key,
 )
-from chejin_worker_client.task_runner import should_submit_c2_ingest_payload
+from chejin_worker_client.task_runner import (
+    TaskRunner as WorkerTaskRunner,
+    _continuity_alignment_evidence_for_suffix,
+    should_submit_c2_ingest_payload,
+)
+import chejin_worker_client.storage as worker_storage
 from chejin_worker_client.sequence_alignment import (
     normalized_content_hash as worker_normalized_content_hash,
+)
+from chejin_worker_client.pre_send_checkpoint import (
+    compare_checkpoint_to_observations as worker_compare_checkpoint,
 )
 
 from app.contracts.c2 import c2_contract_v3, contract_revision, contract_sha256
@@ -254,9 +268,34 @@ def _voice_action_evidence(
     *,
     action_id: str = "voice-action-test",
     stable_id: str = "voice-stable-test",
+    action_token: str = "voice-token-test",
+    pre_observation_id: str = "voice:pre",
+    trigger_observation_id: str = "voice:execute",
+    post_observation_id: str = "voice:final",
+    content_signature: str = "a" * 64,
+    result_screen_order: int = 0,
 ) -> dict:
     frames = ["frame:voice:pre", "frame:voice:execute", "frame:voice:final"]
-    observations = ["voice:pre", "voice:execute", "voice:final"]
+    observations = [
+        pre_observation_id,
+        trigger_observation_id,
+        post_observation_id,
+    ]
+    action_result_receipt = {
+        "schema_version": 1,
+        "canonical_action_id": action_id,
+        "reserved_worker_stable_id": stable_id,
+        "selected_action_token": action_token,
+        "pre_observation_id": observations[0],
+        "trigger_observation_id": observations[1],
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": 1,
+        "result_candidate_count": 1,
+        "stable_business_content_signature": content_signature,
+        "result_screen_order": result_screen_order,
+        "binding_confirmed": True,
+        "post_observation_id": observations[-1],
+    }
     return {
         "state": "voice_transcribe_completed",
         "voice_action_stage": "execute",
@@ -267,10 +306,11 @@ def _voice_action_evidence(
         "pre_frame_id": frames[0],
         "post_frame_id": frames[-1],
         "selected_pre_observation_id": observations[0],
-        "selected_action_token": "voice-token-test",
+        "selected_action_token": action_token,
         "selected_target_fingerprint": "voice-fingerprint-test",
+        "message_viewport_change_digest": "d" * 64,
         "transcript_binding_status": "confirmed",
-        "transcript_binding_method": "continuous_target_tracking",
+        "transcript_binding_method": "actual_action_result",
         "binding_candidate_count": 1,
         "tracking_frame_ids": frames,
         "tracking_edges": [
@@ -289,12 +329,13 @@ def _voice_action_evidence(
         ],
         "matched_neighbor_pairs": [],
         "native_source_message_id": None,
+        "action_result_receipt": dict(action_result_receipt),
         "confirmed_action_mapping": {
-            "canonical_action_id": action_id,
-            "reserved_worker_stable_id": stable_id,
-            "selected_action_token": "voice-token-test",
-            "binding_confirmed": True,
-            "post_observation_id": observations[-1],
+            **{
+                key: value
+                for key, value in action_result_receipt.items()
+                if key != "schema_version"
+            },
             "derived_observation_ids": [],
         },
     }
@@ -707,6 +748,157 @@ def _v3_ingest_payload(
     }
 
 
+def _committed_test_observation(
+    observation: dict,
+    *,
+    worker_sequence: int,
+    commit_basis: MessageCommitBasis,
+    proof: dict,
+    runtime_evidence: dict | None = None,
+) -> dict:
+    """Build raw Sidecar output that must still cross the production Worker gate.
+
+    This helper deliberately does not manufacture an ingest message or a
+    backend checkpoint.  It only supplies the Worker-owned annotations that a
+    completed C2 action would have produced before
+    ``build_worker_message_ingest_payload`` validates and serializes them.
+    """
+
+    committed = copy.deepcopy(observation)
+    stable_id = f"worker-message-{worker_sequence}"
+    committed.update(
+        {
+            "_worker_stable_id": stable_id,
+            "_worker_identity_scope": "committed",
+        }
+    )
+    for key, value in (runtime_evidence or {}).items():
+        committed[key] = copy.deepcopy(value)
+    committed["_worker_committed_message"] = committed_identity_record(
+        worker_stable_id=stable_id,
+        commit_basis=commit_basis,
+        observation_id=str(committed.get("observation_id") or ""),
+        sender_role=str(committed.get("sender_role") or ""),
+        message_type=str(committed.get("message_type") or ""),
+        proof=proof,
+    )
+    return committed
+
+
+def _production_worker_payload_for_test(
+    *,
+    binding: dict,
+    remark_code: str,
+    read_run_id: str,
+    observations: list[dict],
+    read_reason: str = "waiting_sales_reply",
+    historical_count: int = 0,
+) -> dict:
+    """Serialize one frame through the formal Worker production builder."""
+
+    with SessionLocal() as db:
+        conversation = db.get(Conversation, binding["conversation_id"])
+        if conversation is not None:
+            if read_reason in {"waiting_user_reply", "recent_ai_sent"}:
+                conversation.status = "waiting_user_reply"
+            elif read_reason == "visible_unread":
+                conversation.status = "ai_active"
+            else:
+                conversation.status = "waiting_sales_reply"
+            db.commit()
+    target = WorkerWechatReadTarget(
+        conversation_id=binding["conversation_id"],
+        remark_code=remark_code,
+        rpa_session_key=binding["rpa_session_key"],
+        display_name=f"合同测试-{remark_code}",
+        read_reason=read_reason,
+        authorization_revision=_binding_authorization_revision(binding["id"]),
+        raw={"authorization_read_reason": read_reason},
+    )
+    slot_states = []
+    for index, observation in enumerate(observations):
+        stable_id = str(observation.get("_worker_stable_id") or "")
+        slot_states.append(
+            {
+                "observation_id": str(
+                    observation.get("observation_id") or ""
+                ),
+                "screen_order": index + 1,
+                "order_source": "observation_index_fallback",
+                "row_kind": str(observation.get("row_kind") or ""),
+                "source_message_key": worker_source_message_key(
+                    target,
+                    identity_kind="worker_sequence",
+                    identity=stable_id,
+                ),
+                "origin_read_run_id": (
+                    "historical-read" if index < historical_count else read_run_id
+                ),
+                "fact_scope": (
+                    "historical" if index < historical_count else "current_read_run"
+                ),
+                "delivery_state": (
+                    "backend_confirmed"
+                    if index < historical_count
+                    else "not_enqueued"
+                ),
+                "item_state": "completed",
+            }
+        )
+    return build_worker_message_ingest_payload(
+        target,
+        {
+            "ok": True,
+            **_v3_contract_fields(),
+            "authoritative_frame_source": "final_read",
+            "observations": copy.deepcopy(observations),
+            "slot_ledger_states": slot_states,
+            "sequence_alignment_evidence": {
+                "pre_sequence_source": (
+                    "checkpoint"
+                    if historical_count
+                    else "empty_checkpoint"
+                ),
+                "pre_frame_id": (
+                    f"checkpoint:historical:{binding['conversation_id']}"
+                    if historical_count
+                    else f"checkpoint:none:{binding['conversation_id']}"
+                ),
+                "post_frame_id": f"frame:{read_run_id}",
+                "alignment_status": "unique" if historical_count else "not_required",
+                "candidate_alignment_count": 1 if historical_count else 0,
+                "matched_pairs": [
+                    {
+                        "identity_state": "committed",
+                        "worker_stable_id": str(
+                            observations[index].get(
+                                "_worker_stable_id"
+                            )
+                            or ""
+                        ),
+                        "pre_observation_id": str(
+                            observations[index].get("observation_id") or ""
+                        ),
+                        "post_observation_id": str(
+                            observations[index].get("observation_id") or ""
+                        ),
+                        "pre_index": index,
+                        "post_index": index,
+                        "match_basis": "worker_business_viewport_continuity",
+                    }
+                    for index in range(historical_count)
+                ],
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_ids": [
+                    str(observation.get("observation_id") or "")
+                    for observation in observations[historical_count:]
+                ],
+            },
+        },
+        read_run_id=read_run_id,
+    )
+
+
 def _authorize_fact_settlement(
     worker: dict,
     binding: dict,
@@ -779,7 +971,7 @@ def test_authoritative_frame_source_accepts_only_contract_values():
         )
 
 
-def test_voice_action_evidence_requires_three_frame_contiguous_proof():
+def test_voice_action_evidence_uses_actual_receipt_not_tracking_geometry():
     base = {
         "contract_revision": contract_revision(),
         "contract_sha256": contract_sha256(),
@@ -815,15 +1007,22 @@ def test_voice_action_evidence_requires_three_frame_contiguous_proof():
             "to_observation_id": "voice:final",
         }
     ]
-    with pytest.raises(ValueError, match="连续语音跟踪证据不完整"):
-        WechatMessageEvidence.model_validate(two_frame)
+    # Tracking frames are diagnostic evidence only.  They must not become a
+    # second cross-frame identity gate once the actual Sidecar action receipt
+    # uniquely binds the result.
+    validated_two_frame = WechatMessageEvidence.model_validate(two_frame)
+    assert validated_two_frame.voice_transcription is not None
+    assert validated_two_frame.voice_transcription.action_result_receipt
 
     broken_chain = copy.deepcopy(base)
     broken_chain["voice_transcription"]["tracking_edges"][1][
         "from_observation_id"
     ] = "voice:another"
-    with pytest.raises(ValueError, match="未首尾相接"):
-        WechatMessageEvidence.model_validate(broken_chain)
+    validated_broken_chain = WechatMessageEvidence.model_validate(
+        broken_chain
+    )
+    assert validated_broken_chain.voice_transcription is not None
+    assert validated_broken_chain.voice_transcription.action_result_receipt
 
     ambiguous_bound = copy.deepcopy(base)
     ambiguous_bound["voice_transcription"].update(
@@ -834,6 +1033,7 @@ def test_voice_action_evidence_requires_three_frame_contiguous_proof():
             "binding_candidate_count": 0,
             "tracking_frame_ids": [],
             "tracking_edges": [],
+            "action_result_receipt": None,
         }
     )
     ambiguous_bound["voice_transcription"]["confirmed_action_mapping"].update(
@@ -1136,20 +1336,10 @@ def _simulate_worker_incremental_filter(
         for item in all_messages
         if str(item.get("source_message_key") or "") in keep_source_keys
     ]
-    kept_observation_ids = {
-        str(
-            ((item.get("raw_payload") or {}).get("observation") or {}).get(
-                "observation_id"
-            )
-            or ""
-        )
-        for item in payload["messages"]
-    }
-    payload["evidence"]["observations"] = [
-        observation
-        for observation in payload["evidence"].get("observations") or []
-        if str(observation.get("observation_id") or "") in kept_observation_ids
-    ]
+    # Production filters only the incremental delivery set.  The complete
+    # authoritative frame and its slot ledger remain intact so handoff order,
+    # checkpoint construction and later pre-send alignment all see the same
+    # text/voice/image sequence.
     return payload
 
 
@@ -1273,7 +1463,7 @@ def _create_sales(worker_id: str) -> str:
         json={"sales_name": "张伟", "phone": "13900000001", "enabled": True, "sort_order": 10, "worker_id": worker_id},
         headers=HEADERS,
     )
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     return response.json()["data"]["id"]
 
 
@@ -2106,6 +2296,737 @@ def test_shared_mixed_roundtrip_fixture_crosses_worker_and_backend_without_secon
         assert db.query(MessageBatch).count() == 1
 
 
+def test_worker_generated_text_voice_image_alignment_crosses_official_route():
+    """Exercise the exact nested envelope that failed Windows UAT."""
+
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "contracts"
+        / "examples"
+        / "c2_v3_mixed_roundtrip.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("混合消息合同客户", "13896676696")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    _seed_open_handoff(binding, paused=False)
+    target = WorkerWechatReadTarget(
+        conversation_id=binding["conversation_id"],
+        remark_code=remark_code,
+        rpa_session_key=binding["rpa_session_key"],
+        display_name=f"混合消息合同客户-{remark_code}",
+        read_reason="waiting_sales_reply",
+        authorization_revision=_binding_authorization_revision(binding["id"]),
+    )
+    read_run_id = "read-worker-generated-mixed-alignment"
+    post_observations = copy.deepcopy(
+        fixture["omniauto_output"]["observations"]
+    )
+    pre_observations = copy.deepcopy(post_observations)
+    for item in pre_observations:
+        item["observation_id"] = "pre-" + str(item["observation_id"])
+    continuity = compare_business_viewport_continuity(
+        normalized_business_message_sequence(
+            pre_observations,
+            message_viewport_bounds=None,
+        ),
+        normalized_business_message_sequence(
+            post_observations,
+            message_viewport_bounds=None,
+        ),
+        old_top_boundary_complete=True,
+        new_top_boundary_complete=True,
+    )
+    assert continuity["relation"] == "business_sequence_equal"
+    generated_alignment = _continuity_alignment_evidence_for_suffix(
+        pre_observations,
+        post_observations,
+        continuity,
+        pre_sequence_source="action_frame",
+        pre_frame_id="frame:mixed-before",
+        post_frame_id="frame:mixed-after",
+    )
+    assert len(generated_alignment["matched_pairs"]) == 3
+    assert all(
+        {
+            "identity_state",
+            "pre_observation_id",
+            "post_observation_id",
+            "pre_index",
+            "post_index",
+            "match_basis",
+        }.issubset(pair)
+        for pair in generated_alignment["matched_pairs"]
+    )
+
+    sidecar = copy.deepcopy(fixture["omniauto_output"])
+    sidecar["observations"] = post_observations
+    sidecar["sequence_alignment_evidence"] = generated_alignment
+    stable_ids = {
+        str(item["observation_id"]): str(item["_worker_stable_id"])
+        for item in post_observations
+    }
+    for state in sidecar["slot_ledger_states"]:
+        state["origin_read_run_id"] = read_run_id
+        state["source_message_key"] = worker_source_message_key(
+            target,
+            identity_kind="worker_sequence",
+            identity=stable_ids[state["observation_id"]],
+        )
+    payload = build_worker_message_ingest_payload(
+        target,
+        sidecar,
+        read_run_id=read_run_id,
+    )
+    # Validate with the backend request model before using the real route;
+    # both consume the exact Worker-produced payload, not separate fixtures.
+    WechatMessageIngestRequest.model_validate(payload)
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=payload,
+        headers=_worker_headers(worker),
+    )
+
+    assert response.status_code == 200, response.text
+    assert [item["message_type"] for item in payload["messages"]] == [
+        "text",
+        "voice",
+        "image",
+    ]
+    with SessionLocal() as db:
+        rows = (
+            db.query(MessageEvent)
+            .filter(
+                MessageEvent.conversation_id == binding["conversation_id"]
+            )
+            .order_by(MessageEvent.ingested_at.asc())
+            .all()
+        )
+        assert [item.message_type for item in rows] == [
+            "text",
+            "voice",
+            "image",
+        ]
+
+
+def test_uat_shallow_alignment_is_rejected_atomically_by_official_route():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("旧版浅层对齐合同客户", "13896676697")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    payload = _v3_ingest_payload(
+        binding,
+        remark_code,
+        read_run_id="read-uat-shallow-alignment-route",
+        messages=[
+            _v3_message(
+                "uat-shallow-voice",
+                role="customer",
+                message_type="voice",
+                content="有10万左右的二手车推荐吗？",
+                screen_order=1,
+            )
+        ],
+    )
+    payload["evidence"]["sequence_alignment_evidence"] = {
+        "pre_sequence_source": "worker_business_viewport_continuity",
+        "pre_frame_id": "",
+        "post_frame_id": "",
+        "alignment_status": "unique",
+        "candidate_alignment_count": 1,
+        "matched_pairs": [{"old_index": 0, "new_index": 0}],
+        "old_tail_fully_consumed": True,
+        "new_suffix_observation_ids": [],
+    }
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=payload,
+        headers=_worker_headers(worker),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VALIDATION_ERROR"
+    assert response.json()["data"]["retryable"] is False
+    with SessionLocal() as db:
+        assert db.query(MessageEvent).count() == 0
+        assert db.query(MessageBatch).count() == 0
+
+
+def test_same_worker_read_run_uses_distinct_local_outboxes_for_new_voice_and_supersedes_old_batch(
+    tmp_path,
+):
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "contracts"
+        / "examples"
+        / "c2_v3_mixed_roundtrip.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("发送前语音客户", "13896676695")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    with SessionLocal() as db:
+        conversation = db.get(Conversation, binding["conversation_id"])
+        conversation.status = "waiting_sales_reply"
+        db.commit()
+    read_run_id = "read-local-outbox-multi-fact"
+
+    def target_for(
+        authorization_revision: str,
+        *,
+        continuation: dict | None = None,
+    ) -> WorkerWechatReadTarget:
+        read_reason = str(
+            (continuation or {}).get("read_reason")
+            or "waiting_sales_reply"
+        )
+        return WorkerWechatReadTarget(
+            conversation_id=binding["conversation_id"],
+            remark_code=remark_code,
+            rpa_session_key=binding["rpa_session_key"],
+            display_name=f"发送前语音客户-{remark_code}",
+            read_reason=read_reason,
+            authorization_revision=authorization_revision,
+            raw={
+                "authorization_read_reason": read_reason,
+                "batch_continuation": dict(continuation or {}),
+            },
+        )
+
+    def worker_payload(
+        target: WorkerWechatReadTarget,
+        observation_count: int,
+    ) -> dict:
+        sidecar = copy.deepcopy(fixture["omniauto_output"])
+        sidecar["observations"] = sidecar["observations"][
+            :observation_count
+        ]
+        selected_ids = {
+            item["observation_id"] for item in sidecar["observations"]
+        }
+        sidecar["slot_ledger_states"] = [
+            item
+            for item in sidecar["slot_ledger_states"]
+            if item["observation_id"] in selected_ids
+        ]
+        sidecar["sequence_alignment_evidence"][
+            "new_suffix_observation_ids"
+        ] = [item["observation_id"] for item in sidecar["observations"]]
+        stable_ids = {
+            item["observation_id"]: item["_worker_stable_id"]
+            for item in sidecar["observations"]
+        }
+        for state in sidecar["slot_ledger_states"]:
+            state["origin_read_run_id"] = read_run_id
+            state["source_message_key"] = worker_source_message_key(
+                target,
+                identity_kind="worker_sequence",
+                identity=stable_ids[state["observation_id"]],
+            )
+        return build_worker_message_ingest_payload(
+            target,
+            sidecar,
+            read_run_id=read_run_id,
+        )
+
+    previous_app_dir = worker_storage.APP_DIR
+    previous_db_file = worker_storage.DB_FILE
+    worker_storage.APP_DIR = tmp_path
+    worker_storage.DB_FILE = tmp_path / "worker_client.sqlite3"
+    try:
+        first_payload = worker_payload(
+            target_for(_binding_authorization_revision(binding["id"])),
+            1,
+        )
+        first_outbox_id = worker_storage.enqueue_c2_outbox(first_payload)
+        first = client.post(
+            f"/api/workers/{worker['id']}/wechat/messages/ingest",
+            json=first_payload,
+            headers=_worker_headers(worker),
+        )
+        assert first.status_code == 200, first.text
+        worker_storage.transition_c2_outbox(
+            first_outbox_id,
+            status="confirmed",
+        )
+        first_data = first.json()["data"]
+        assert "message_batch" in first_data, json.dumps(
+            first_data,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        first_batch = first_data["message_batch"]
+        continuation = first_batch["continuation"]
+
+        second_payload = worker_payload(
+            target_for(
+                continuation["authorization_revision"],
+                continuation=continuation,
+            ),
+            2,
+        )
+        second_outbox_id = worker_storage.enqueue_c2_outbox(second_payload)
+        second = client.post(
+            f"/api/workers/{worker['id']}/wechat/messages/ingest",
+            json=second_payload,
+            headers=_worker_headers(worker),
+        )
+        assert second.status_code == 200, second.text
+        worker_storage.transition_c2_outbox(
+            second_outbox_id,
+            status="confirmed",
+        )
+
+        assert first_outbox_id != second_outbox_id
+        assert first_outbox_id.startswith(
+            f"c2-outbox:{read_run_id}:batch-"
+        )
+        assert second_outbox_id.startswith(
+            f"c2-outbox:{read_run_id}:batch-"
+        )
+        with worker_storage.db_connection() as local_db:
+            local_rows = local_db.execute(
+                """
+                SELECT outbox_id, status FROM c2_ingest_outbox
+                WHERE read_run_id = ? ORDER BY created_at
+                """,
+                (read_run_id,),
+            ).fetchall()
+        assert len(local_rows) == 2
+        assert {row["status"] for row in local_rows} == {"confirmed"}
+
+        second_data = second.json()["data"]
+        assert second_data["ingested_count"] == 1
+        assert second_data["duplicated_count"] == 1
+        assert second_data["message_batch"]["batch_id"] != first_batch[
+            "batch_id"
+        ]
+        with SessionLocal() as db:
+            messages = (
+                db.query(MessageEvent)
+                .filter(
+                    MessageEvent.conversation_id
+                    == binding["conversation_id"]
+                )
+                .order_by(MessageEvent.ingested_at.asc())
+                .all()
+            )
+            assert [message.message_type for message in messages] == [
+                "text",
+                "voice",
+            ]
+            old_batch = db.get(MessageBatch, first_batch["batch_id"])
+            assert old_batch.status == "superseded"
+            assert old_batch.active is False
+    finally:
+        worker_storage.APP_DIR = previous_app_dir
+        worker_storage.DB_FILE = previous_db_file
+
+
+def test_sent_first_reply_then_second_voice_keeps_five_row_checkpoint(
+    tmp_path,
+):
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("第二轮语音客户", "13896676696")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    assert scan.status_code == 200, scan.text
+    binding = scan.json()["data"]["bindings"][0]
+
+    first_read_run_id = "read-before-first-ai-reply"
+    first_templates = [
+        _v3_message(
+            "welcome-self",
+            role="self",
+            message_type="text",
+            content="您好，我是车金二手车顾问。",
+            screen_order=1,
+        ),
+        _v3_message(
+            "friend-accepted",
+            role="customer",
+            message_type="text",
+            content="我通过了你的朋友验证请求，现在我们可以开始聊天了",
+            screen_order=2,
+        ),
+        _v3_message(
+            "first-customer-question",
+            role="customer",
+            message_type="text",
+            content="有10万左右的二手车推荐吗？",
+            screen_order=3,
+        ),
+    ]
+    first_observations = [
+        _committed_test_observation(
+            template["raw_payload"]["observation"],
+            worker_sequence=index,
+            commit_basis=MessageCommitBasis.NEW_SUFFIX,
+            proof={
+                "alignment_status": "not_required",
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_id": template["raw_payload"][
+                    "observation"
+                ]["observation_id"],
+            },
+        )
+        for index, template in enumerate(first_templates, start=1)
+    ]
+    first_payload = _production_worker_payload_for_test(
+        binding=binding,
+        remark_code=remark_code,
+        read_run_id=first_read_run_id,
+        observations=first_observations,
+    )
+    first = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=first_payload,
+        headers=_worker_headers(worker),
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["ingested_count"] == 3
+
+    reply_text = (
+        "可以，预算先按10万元左右筛选。你更偏向轿车还是SUV，"
+        "主要用于通勤还是家用？"
+    )
+    sent_at = utcnow()
+    with SessionLocal() as db:
+        sent_action = ReplyAction(
+            batch_id="batch-first-reply-sent",
+            conversation_id=binding["conversation_id"],
+            status="sent",
+            current=False,
+            generation_no=1,
+            decision="send_reply",
+            reply_text=reply_text,
+            reply_text_hash=hashlib.sha256(
+                reply_text.encode("utf-8")
+            ).hexdigest(),
+            sent_at=sent_at,
+        )
+        db.add(sent_action)
+        db.flush()
+        first_reply_action_id = sent_action.id
+        conversation = db.get(Conversation, binding["conversation_id"])
+        conversation.status = "waiting_user_reply"
+        conversation.last_ai_reply_at = sent_at
+        db.commit()
+
+    first_reply_template = _v3_message(
+        "first-ai-reply-visible",
+        role="self",
+        message_type="text",
+        content=reply_text,
+        screen_order=4,
+    )
+    reply_receipt = {
+        "reply_action_id": first_reply_action_id,
+        "reply_text_hash": hashlib.sha256(
+            reply_text.encode("utf-8")
+        ).hexdigest(),
+        "worker_stable_id": "worker-message-4",
+        "source_message_key": "first-ai-reply-visible",
+        "confirmed_at": sent_at.isoformat(),
+    }
+    first_reply_observation = _committed_test_observation(
+        first_reply_template["raw_payload"]["observation"],
+        worker_sequence=4,
+        commit_basis=MessageCommitBasis.CONFIRMED_SENT_ACK,
+        proof={"reply_action_id": first_reply_action_id},
+        runtime_evidence={"_worker_ai_reply_receipt": reply_receipt},
+    )
+    second_voice_template = _v3_message(
+        "second-customer-voice",
+        role="customer",
+        message_type="voice",
+        content="家用吧。",
+        screen_order=5,
+    )
+    voice_observation = second_voice_template["raw_payload"]["observation"]
+    voice_observation["source_adapter"] = "win32_ocr"
+    voice_observation["source_message"]["source_adapter"] = "win32_ocr"
+    voice_observation["voice_duration"] = 2
+    voice_observation["source_message"]["voice_duration"] = 2
+    action_mapping = {
+        "canonical_action_id": "voice-action-second-round",
+        "reserved_worker_stable_id": "worker-message-5",
+        "selected_action_token": "second-round-voice-token",
+        "pre_observation_id": "second-customer-voice-before",
+        "trigger_observation_id": "second-customer-voice-trigger",
+        "post_observation_id": voice_observation["observation_id"],
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": 1,
+        "result_candidate_count": 1,
+        "stable_business_content_signature": (
+            stable_business_content_signature(voice_observation)
+        ),
+        "result_screen_order": 4,
+        "binding_confirmed": True,
+    }
+    second_voice_observation = _committed_test_observation(
+        voice_observation,
+        worker_sequence=5,
+        commit_basis=MessageCommitBasis.CONFIRMED_VOICE_ACTION,
+        proof=action_mapping,
+        runtime_evidence={
+            "_worker_voice_action_summary": {
+                "confirmed_action_mapping": action_mapping,
+            }
+        },
+    )
+
+    second_read_run_id = "read-after-first-ai-reply"
+    complete_frame_observations = [
+        *copy.deepcopy(first_observations),
+        first_reply_observation,
+        second_voice_observation,
+    ]
+    complete_frame_payload = _production_worker_payload_for_test(
+        binding=binding,
+        remark_code=remark_code,
+        read_run_id=second_read_run_id,
+        observations=complete_frame_observations,
+        read_reason="recent_ai_sent",
+        historical_count=3,
+    )
+    for slot in complete_frame_payload["evidence"]["slot_ledger_states"][:3]:
+        slot["origin_read_run_id"] = first_read_run_id
+
+    previous_app_dir = worker_storage.APP_DIR
+    previous_db_file = worker_storage.DB_FILE
+    worker_storage.APP_DIR = tmp_path
+    worker_storage.DB_FILE = tmp_path / "worker_client.sqlite3"
+    try:
+        for message in first_payload["messages"]:
+            worker_storage.save_c2_ledger_terminal(
+                conversation_id=binding["conversation_id"],
+                source_message_key=message["source_message_key"],
+                origin_read_run_id=first_read_run_id,
+                dedupe_key=message["dedupe_key"],
+                message_type=message["message_type"],
+                terminal_state="completed",
+                ingest_state="confirmed",
+                result={},
+            )
+        incremental_payload = (
+            WorkerTaskRunner._filter_confirmed_messages(
+                object.__new__(WorkerTaskRunner),
+                complete_frame_payload,
+            )
+        )
+        assert len(incremental_payload["messages"]) == 2
+        assert [
+            message["message_type"]
+            for message in incremental_payload["messages"]
+        ] == ["text", "voice"]
+        assert len(incremental_payload["evidence"]["observations"]) == 5
+        assert len(
+            incremental_payload["evidence"]["slot_ledger_states"]
+        ) == 5
+
+        second = client.post(
+            f"/api/workers/{worker['id']}/wechat/messages/ingest",
+            json=incremental_payload,
+            headers=_worker_headers(worker),
+        )
+        assert second.status_code == 200, second.text
+        second_data = second.json()["data"]
+        assert second_data["ingested_count"] == 2
+        assert second_data["duplicated_count"] == 0
+        batch_id = second_data["message_batch"]["batch_id"]
+
+        generated = client.post(
+            f"/api/internal/message-batches/{batch_id}/generate",
+            json={},
+            headers={
+                "X-Internal-Service-Token": (
+                    "dev-only-internal-service-token-change-before-production"
+                )
+            },
+        )
+        assert generated.status_code == 200, generated.text
+        status = client.get(
+            (
+                f"/api/workers/{worker['id']}/wechat/message-batches/"
+                f"{batch_id}"
+            ),
+            headers=_worker_headers(worker),
+        )
+        assert status.status_code == 200, status.text
+        checkpoint = status.json()["data"]["pre_send_fact_checkpoint"]
+        assert len(checkpoint["committed_tail"]) == 5
+        comparison = worker_compare_checkpoint(
+            checkpoint,
+            incremental_payload["evidence"]["observations"],
+            before_frame_id="checkpoint:second-voice",
+            after_frame_id="frame:second-reply-pre-send",
+            current_tail_complete=True,
+        )
+        assert comparison["comparison_result"] == "checkpoint_equal"
+        assert comparison["old_tail_fully_consumed"] is True
+
+        with SessionLocal() as db:
+            stored = (
+                db.query(MessageEvent)
+                .filter(
+                    MessageEvent.conversation_id
+                    == binding["conversation_id"]
+                )
+                .order_by(MessageEvent.ingested_at.asc())
+                .all()
+            )
+            assert len(stored) == 5
+            assert len(stored[-1].evidence["observations"]) == 5
+    finally:
+        worker_storage.APP_DIR = previous_app_dir
+        worker_storage.DB_FILE = previous_db_file
+
+
+def test_unknown_observation_requires_gate_then_reaches_identity_settlement(
+    tmp_path,
+):
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("身份未知客户", "13896676698")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    assert scan.status_code == 200, scan.text
+    binding = scan.json()["data"]["bindings"][0]
+    unknown_message = _v3_message(
+        "identity-unknown-message",
+        role="customer",
+        message_type="text",
+        content="身份暂时无法确认",
+        screen_order=1,
+    )
+    payload = _v3_ingest_payload(
+        binding,
+        remark_code,
+        read_run_id="read-identity-unknown-with-evidence",
+        messages=[unknown_message],
+        read_reason="waiting_user_reply",
+    )
+    payload["evidence"]["slot_ledger_states"][0].update(
+        {
+            "origin_read_run_id": "unknown",
+            "fact_scope": "unknown",
+            "delivery_state": "not_enqueued",
+        }
+    )
+    previous_app_dir = worker_storage.APP_DIR
+    previous_db_file = worker_storage.DB_FILE
+    worker_storage.APP_DIR = tmp_path
+    worker_storage.DB_FILE = tmp_path / "worker_client.sqlite3"
+    try:
+        filtered = WorkerTaskRunner._filter_confirmed_messages(
+            object.__new__(WorkerTaskRunner),
+            payload,
+        )
+    finally:
+        worker_storage.APP_DIR = previous_app_dir
+        worker_storage.DB_FILE = previous_db_file
+    assert filtered["messages"] == []
+    assert len(filtered["evidence"]["observations"]) == 1
+    assert len(filtered["evidence"]["slot_ledger_states"]) == 1
+
+    missing_gate = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=filtered,
+        headers=_worker_headers(worker),
+    )
+    assert missing_gate.status_code == 409
+    assert missing_gate.json()["code"] == (
+        "MESSAGE_OBSERVATION_MAPPING_INCOMPLETE"
+    )
+
+    filtered["evidence"]["flow_gate_errors"] = [
+        "C2_MESSAGE_HISTORY_GAP"
+    ]
+    filtered["evidence"]["flow_gate_details"] = [
+        {
+            "error_code": "C2_MESSAGE_HISTORY_GAP",
+            "position_source": "position_unavailable",
+            "gate_scope": "reply_suffix",
+            "min_screen_order": 0,
+            "max_screen_order": 0,
+            "boundary_relation": "unknown",
+        }
+    ]
+    wrong_gate = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=filtered,
+        headers=_worker_headers(worker),
+    )
+    assert wrong_gate.status_code == 409
+    assert wrong_gate.json()["code"] == (
+        "MESSAGE_OBSERVATION_MAPPING_INCOMPLETE"
+    )
+
+    filtered["evidence"]["flow_gate_errors"] = [
+        "MESSAGE_IDENTITY_UNCONFIRMED"
+    ]
+    filtered["evidence"]["flow_gate_details"] = [
+        {
+            "error_code": "MESSAGE_IDENTITY_UNCONFIRMED",
+            "position_source": "position_unavailable",
+            "gate_scope": "reply_suffix",
+            "min_screen_order": 0,
+            "max_screen_order": 0,
+            "boundary_relation": "unknown",
+        }
+    ]
+    filtered["evidence"]["flow_gate_identity_key"] = (
+        "identity-unknown-message-gate"
+    )
+    accepted = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=filtered,
+        headers=_worker_headers(worker),
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["data"]["message_batch"]["batch_status"] == (
+        "recoverable_hold"
+    )
+    with SessionLocal() as db:
+        assert db.query(MessageEvent).count() == 0
+        assert db.query(MessageBatch).count() == 0
+        assert db.query(HandoffEvent).count() == 0
+        persisted_binding = db.get(WechatSessionBinding, binding["id"])
+        assert persisted_binding.recovery_hold["status"] == "active"
+
+
 def test_failed_vision_fact_and_text_are_persisted_without_failing_batch_or_creating_reply():
     worker = _create_worker()
     _create_sales(worker["id"])
@@ -2677,7 +3598,7 @@ def test_recent_ai_gate_with_incomplete_boundary_enters_generic_identity_hold():
         "C2_VOICE_RESULT_AMBIGUOUS",
     ],
 )
-def test_ordinary_media_identity_unresolved_gets_two_passive_rereads_before_handoff(
+def test_media_action_technical_failure_is_rejected_without_recovery_or_handoff(
     gate_code: str,
 ):
     worker = _create_worker()
@@ -2695,12 +3616,20 @@ def test_ordinary_media_identity_unresolved_gets_two_passive_rereads_before_hand
         conversation.status = "waiting_user_reply"
         db.commit()
 
-    def gate_payload(read_run_id: str, recovery_kind: str) -> dict:
+    def gate_payload(read_run_id: str) -> dict:
         payload = _v3_ingest_payload(
             binding,
             remark_code,
             read_run_id=read_run_id,
-            messages=[],
+            messages=[
+                _v3_message(
+                    f"must-rollback-{gate_code}",
+                    role="customer",
+                    message_type="text",
+                    content="这条事实必须随技术故障请求整体回滚",
+                    screen_order=1,
+                )
+            ],
             read_reason="waiting_user_reply",
         )
         payload["evidence"]["flow_gate_errors"] = [gate_code]
@@ -2717,59 +3646,24 @@ def test_ordinary_media_identity_unresolved_gets_two_passive_rereads_before_hand
                 "boundary_relation": "unknown",
             }
         ]
-        payload["evidence"]["recovery_attempt_kind"] = recovery_kind
         return payload
 
     endpoint = (
         f"/api/workers/{worker['id']}/wechat/messages/ingest"
     )
-    first = client.post(
+    response = client.post(
         endpoint,
-        json=gate_payload(f"read-{gate_code}-initial", "checkpoint_merge"),
+        json=gate_payload(f"read-{gate_code}-technical-failure"),
         headers=_worker_headers(worker),
     )
-    assert first.status_code == 200, first.text
-    assert first.json()["data"]["message_batch"]["batch_status"] == (
-        "recoverable_hold"
-    )
-
-    for attempt in (1, 2):
-        authorization = client.get(
-            f"/api/workers/{worker['id']}/wechat/conversations/"
-            f"{binding['conversation_id']}/read-authorization",
-            headers=_worker_headers(worker),
-        )
-        assert authorization.status_code == 200
-        payload = gate_payload(
-            f"read-{gate_code}-reread-{attempt}",
-            "stable_reread",
-        )
-        payload["authorization_revision"] = authorization.json()["data"][
-            "authorization_revision"
-        ]
-        response = client.post(
-            endpoint,
-            json=payload,
-            headers=_worker_headers(worker),
-        )
-        assert response.status_code == 200, response.text
-        batch_status = response.json()["data"]["message_batch"][
-            "batch_status"
-        ]
-        if attempt == 1:
-            assert batch_status == "recoverable_hold"
-        else:
-            assert batch_status in {
-                "handoff_created",
-                "handoff_pending",
-                "handoff",
-            }
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == gate_code
 
     with SessionLocal() as db:
         persisted_binding = db.get(WechatSessionBinding, binding["id"])
-        assert persisted_binding.recovery_hold["status"] == "escalated"
-        assert persisted_binding.recovery_hold["recovery_attempt_count"] == 2
-        assert db.query(HandoffEvent).count() == 1
+        assert not persisted_binding.recovery_hold
+        assert db.query(HandoffEvent).count() == 0
+        assert db.query(MessageEvent).count() == 0
 
 
 def test_identity_unresolved_hold_escalates_after_120_seconds_without_more_ui_actions():
@@ -2790,8 +3684,8 @@ def test_identity_unresolved_hold_escalates_after_120_seconds_without_more_ui_ac
         persisted.recovery_hold = {
             "status": "active",
             "gate_key": "expired-identity-gate",
-            "reason_code": "C2_VOICE_IDENTITY_CONTRACT_INVALID",
-            "reason_codes": ["C2_VOICE_IDENTITY_CONTRACT_INVALID"],
+            "reason_code": "MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS",
+            "reason_codes": ["MESSAGE_CROSS_ROUND_IDENTITY_AMBIGUOUS"],
             "first_seen_at": (
                 utcnow() - timedelta(seconds=121)
             ).isoformat(),
@@ -3074,6 +3968,9 @@ def test_v3_rejects_ingestible_observation_omitted_by_worker():
         messages=[included],
     )
     payload["evidence"]["observations"].append(omitted["raw_payload"]["observation"])
+    payload["evidence"]["sequence_alignment_evidence"][
+        "new_suffix_observation_ids"
+    ].append(omitted["raw_payload"]["observation"]["observation_id"])
 
     response = client.post(
         f"/api/workers/{worker['id']}/wechat/messages/ingest",
@@ -3085,6 +3982,104 @@ def test_v3_rejects_ingestible_observation_omitted_by_worker():
     assert response.json()["code"] == "MESSAGE_OBSERVATION_MAPPING_INCOMPLETE"
     with SessionLocal() as db:
         assert db.query(MessageEvent).filter(MessageEvent.conversation_id == binding["conversation_id"]).count() == 0
+
+
+def test_v3_rejects_forged_historical_observation_not_found_in_backend():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("伪造历史客户", "13896676697")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    included = _v3_message(
+        "included-current-text",
+        role="customer",
+        message_type="text",
+        content="本轮真实新增消息",
+        screen_order=2,
+    )
+    forged = _v3_message(
+        "forged-historical-text",
+        role="customer",
+        message_type="text",
+        content="后端从未保存过的消息",
+        screen_order=1,
+    )
+    payload = _v3_ingest_payload(
+        binding,
+        remark_code,
+        read_run_id="read-forged-historical-observation",
+        messages=[included],
+    )
+    payload["evidence"]["observations"].insert(
+        0, forged["raw_payload"]["observation"]
+    )
+    payload["evidence"]["slot_ledger_states"].insert(
+        0,
+        {
+            "observation_id": forged["raw_payload"]["observation"][
+                "observation_id"
+            ],
+            "screen_order": 1,
+            "order_source": "observation_index_fallback",
+            "row_kind": "text_bubble",
+            "source_message_key": forged["source_message_key"],
+            "origin_read_run_id": "read-that-never-existed",
+            "fact_scope": "historical",
+            "delivery_state": "backend_confirmed",
+            "item_state": "completed",
+        },
+    )
+    payload["evidence"]["sequence_alignment_evidence"] = {
+        "pre_sequence_source": "checkpoint",
+        "pre_frame_id": "checkpoint:forged-history",
+        "post_frame_id": "frame:read-forged-historical-observation",
+        "alignment_status": "unique",
+        "candidate_alignment_count": 1,
+        "matched_pairs": [
+            {
+                "identity_state": "committed",
+                "worker_stable_id": "worker-message-999",
+                "pre_observation_id": forged["raw_payload"][
+                    "observation"
+                ]["observation_id"],
+                "post_observation_id": forged["raw_payload"][
+                    "observation"
+                ]["observation_id"],
+                "pre_index": 0,
+                "post_index": 0,
+                "match_basis": "worker_stable_identity",
+            }
+        ],
+        "old_tail_fully_consumed": True,
+        "new_suffix_observation_ids": [
+            included["raw_payload"]["observation"]["observation_id"]
+        ],
+    }
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=payload,
+        headers=_worker_headers(worker),
+    )
+
+    assert response.status_code == 409
+    assert response.json()["code"] == (
+        "MESSAGE_OBSERVATION_MAPPING_INCOMPLETE"
+    )
+    with SessionLocal() as db:
+        assert (
+            db.query(MessageEvent)
+            .filter(
+                MessageEvent.conversation_id == binding["conversation_id"]
+            )
+            .count()
+            == 0
+        )
 
 
 @pytest.mark.parametrize(
@@ -3754,7 +4749,7 @@ def test_message_batch_status_rejects_other_worker_and_returns_terminal_state():
 
 
 def test_v3_ingest_uses_canonical_content_and_rejects_expired_authorization_revision():
-    assert contract_revision() == "0.9.20"
+    assert contract_revision() == "0.9.48"
     location_recovery = c2_contract_v3()[
         "target_location_recovery_contract"
     ]
@@ -3992,7 +4987,15 @@ def test_worker_v3_five_second_voice_transcript_is_accepted_by_backend():
         "reserved_worker_stable_id": stable_id,
         "selected_action_token": "voice-token-five-second",
         "pre_observation_id": "voice-pre-five-second",
+        "trigger_observation_id": "voice-trigger-five-second",
         "post_observation_id": observation_id,
+        "physical_identity_inherited_from_prepare": False,
+        "physical_action_count": 1,
+        "result_candidate_count": 1,
+        "stable_business_content_signature": (
+            stable_business_content_signature(observations[0])
+        ),
+        "result_screen_order": 0,
         "binding_confirmed": True,
     }
     observations[0].update(
@@ -4052,6 +5055,16 @@ def test_worker_v3_five_second_voice_transcript_is_accepted_by_backend():
                 **_voice_action_evidence(
                     action_id="voice-action-five-second",
                     stable_id=observations[0]["_worker_stable_id"],
+                    action_token="voice-token-five-second",
+                    pre_observation_id="voice-pre-five-second",
+                    trigger_observation_id=(
+                        "voice-trigger-five-second"
+                    ),
+                    post_observation_id=observation_id,
+                    content_signature=action_mapping[
+                        "stable_business_content_signature"
+                    ],
+                    result_screen_order=0,
                 ),
                 "attempt_count": 1,
                 "quality_flags": [],
@@ -4067,6 +5080,12 @@ def test_worker_v3_five_second_voice_transcript_is_accepted_by_backend():
     assert worker_message["content"] == transcript
     assert worker_message["raw_payload"]["observation"]["row_kind"] == "voice_transcript"
     assert worker_message["raw_payload"]["observation"]["sender_role_source"] == "parent_voice"
+    commit_evidence = worker_message["raw_payload"][
+        "message_commit_evidence"
+    ]
+    assert commit_evidence["commit_basis"] == "confirmed_voice_action"
+    assert commit_evidence["action_receipt"]["binding_confirmed"] is True
+    assert commit_evidence["reply_fact_evidence"]["voice_duration"] == "5"
 
     response = client.post(
         f"/api/workers/{worker['id']}/wechat/messages/ingest",
@@ -4074,9 +5093,85 @@ def test_worker_v3_five_second_voice_transcript_is_accepted_by_backend():
         headers=_worker_headers(worker),
     )
 
-    assert response.status_code == 200
-    assert response.json()["data"]["ingested_count"] == 1
-    assert response.json()["data"]["ignored_count"] == 0
+    assert response.status_code == 200, response.text
+    response_data = response.json()["data"]
+    assert response_data["ingested_count"] == 1
+    assert response_data["ignored_count"] == 0
+    batch_id = response_data["message_batch"]["batch_id"]
+    status = client.get(
+        f"/api/workers/{worker['id']}/wechat/message-batches/{batch_id}",
+        headers=_worker_headers(worker),
+    )
+    assert status.status_code == 200, status.text
+    checkpoint = status.json()["data"]["pre_send_fact_checkpoint"]
+    frozen_voice = checkpoint["committed_tail"][0]
+    assert checkpoint["checkpoint_revision"] == 5
+    assert "continuity_basis" not in frozen_voice
+    assert "physical_identity_confirmed" not in frozen_voice
+    assert frozen_voice["commit_basis"] == "confirmed_voice_action"
+    assert len(frozen_voice["action_receipt_digest"]) == 64
+    assert set(frozen_voice["business_projection"]) == {
+        "screen_order",
+        "sender_role",
+        "message_type",
+        "normalized_content_signature",
+        "media_state",
+    }
+    assert frozen_voice["message_identity_commit_record"][
+        "commit_basis"
+    ] == "confirmed_voice_action"
+    fresh_same_transcript = copy.deepcopy(observations[0])
+    fresh_same_transcript.pop("_worker_stable_id", None)
+    fresh_same_transcript.pop("_worker_identity_scope", None)
+    fresh_same_transcript.pop("_worker_voice_action_summary", None)
+    fresh_same_transcript.pop("_worker_committed_message", None)
+    fresh_same_transcript["observation_id"] = (
+        "new-physical-voice-same-transcript"
+    )
+    fresh_same_transcript["parent_voice_anchor_key"] = (
+        "voice:customer:5:new-physical"
+    )
+    comparison = worker_compare_checkpoint(
+        checkpoint,
+        [fresh_same_transcript],
+        before_frame_id="checkpoint:backend-voice",
+        after_frame_id="frame:worker-new-physical-voice",
+        current_tail_complete=True,
+    )
+    assert comparison["comparison_result"] == "checkpoint_equal"
+    assert comparison["physical_identity_confirmed"] is False
+    assert comparison["terminal_fact_equivalence_count"] == 0
+    assert comparison["matched_pairs"][0]["worker_stable_id"] == ""
+    assert comparison["matched_pairs"][0]["match_basis"] == (
+        "worker_business_viewport_continuity"
+    )
+    assert "_worker_stable_id" not in fresh_same_transcript
+    assert "_worker_committed_message" not in fresh_same_transcript
+
+    changed_fact = copy.deepcopy(fresh_same_transcript)
+    changed_fact["observation_id"] = "changed-terminal-voice"
+    changed_fact["content_clean"] = "我想看看另一辆车"
+    changed = worker_compare_checkpoint(
+        checkpoint,
+        [changed_fact],
+        before_frame_id="checkpoint:backend-voice",
+        after_frame_id="frame:worker-changed-voice",
+        current_tail_complete=True,
+    )
+    assert changed["comparison_result"] == (
+        "checkpoint_continuity_context_expansion_required"
+    )
+    changed = worker_compare_checkpoint(
+        checkpoint,
+        [changed_fact],
+        before_frame_id="checkpoint:backend-voice",
+        after_frame_id="frame:worker-changed-voice-expanded",
+        current_tail_complete=True,
+        context_expansion_used=True,
+        expanded_context_observations=[changed_fact],
+    )
+    assert changed["comparison_result"] == "checkpoint_not_continuous"
+    assert changed["reason"] == "expanded_context_not_continuous"
 
     untrusted_message = {
         **worker_message,
@@ -4122,6 +5217,223 @@ def test_worker_v3_five_second_voice_transcript_is_accepted_by_backend():
         assert event.content == transcript
         assert event.raw_payload["observation"]["row_kind"] == "voice_transcript"
         assert event.raw_payload["voice_transcription_meta"]["message"]["voice_duration"] == 5
+
+
+def test_worker_committed_terminal_image_without_strong_identity_fails_closed_instead_of_reusing_pixels():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("末尾图片客户", "13896676683")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    with SessionLocal() as db:
+        conversation = db.get(Conversation, binding["conversation_id"])
+        conversation.status = "waiting_user_reply"
+        db.commit()
+    targets = client.get(
+        f"/api/workers/{worker['id']}/wechat/sessions/read-targets",
+        headers=_worker_headers(worker),
+    )
+    worker_target = WorkerWechatReadTarget.from_api(
+        targets.json()["data"]["targets"][0]
+    )
+    read_run_id = "read-worker-v3-terminal-image"
+    stable_id = "worker-message-1"
+    exact_digest = "a" * 64
+    fingerprint = f"imagev2:0123456789abcdef:{exact_digest}"
+    template = _v3_message(
+        "terminal-image-template",
+        role="customer",
+        message_type="image",
+        content="客户发送了一张车辆图片",
+        screen_order=1,
+    )
+    observation = copy.deepcopy(template["raw_payload"]["observation"])
+    observation.update(
+        {
+            "observation_id": "terminal-image-observation",
+            "source_adapter": "win32_ocr",
+            "item_state": "completed",
+            "image_physical_anchor": {
+                "sender_role": "customer",
+                "bubble_visual_fingerprint": fingerprint,
+                "preceding_stable_message": "",
+                "following_stable_message": "",
+                "occurrence_index": 0,
+                "occurrence_count": 1,
+            },
+            "source_message": {
+                **observation["source_message"],
+                "id": "ocr-frame-local-terminal-image",
+                "source_adapter": "win32_ocr",
+                "image_physical_anchor": {
+                    "bubble_visual_fingerprint": fingerprint,
+                },
+            },
+            "_worker_stable_id": stable_id,
+            "_worker_identity_scope": "committed",
+        }
+    )
+    action_mapping = {
+        "canonical_action_id": "image-action-terminal",
+        "reserved_worker_stable_id": stable_id,
+        "pre_observation_id": "image-pre-terminal",
+        "post_observation_id": observation["observation_id"],
+        "trigger_observation_id": observation["observation_id"],
+        "physical_identity_inherited_from_prepare": False,
+        "result_screen_order": 0,
+        "binding_confirmed": True,
+    }
+    observation["_worker_image_action_summary"] = {
+        "confirmed_action_mapping": dict(action_mapping),
+        "image_sha256": exact_digest,
+        "result_screen_order": 0,
+    }
+    observation["_worker_committed_message"] = committed_identity_record(
+        worker_stable_id=stable_id,
+        commit_basis=MessageCommitBasis.CONFIRMED_IMAGE_ACTION,
+        observation_id=observation["observation_id"],
+        sender_role="customer",
+        message_type="image",
+        proof={**action_mapping, "image_sha256": exact_digest},
+    )
+    source_key = image_observation_source_key(worker_target, observation)
+    worker_payload = build_worker_message_ingest_payload(
+        worker_target,
+        {
+            "ok": True,
+            **_v3_contract_fields(),
+            "authoritative_frame_source": "final_read",
+            "observations": [observation],
+            "slot_ledger_states": [
+                {
+                    "observation_id": observation["observation_id"],
+                    "screen_order": 1,
+                    "order_source": "observation_index_fallback",
+                    "row_kind": observation["row_kind"],
+                    "source_message_key": source_key,
+                    "origin_read_run_id": read_run_id,
+                    "fact_scope": "current_read_run",
+                    "delivery_state": "not_enqueued",
+                    "item_state": "completed",
+                }
+            ],
+            "sequence_alignment_evidence": {
+                "pre_sequence_source": "empty_checkpoint",
+                "pre_frame_id": f"checkpoint:none:{binding['conversation_id']}",
+                "post_frame_id": f"frame:{read_run_id}",
+                "alignment_status": "not_required",
+                "candidate_alignment_count": 0,
+                "matched_pairs": [],
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_ids": [
+                    observation["observation_id"]
+                ],
+            },
+        },
+        read_run_id=read_run_id,
+    )
+    assert len(worker_payload["messages"]) == 1
+    evidence = worker_payload["messages"][0]["raw_payload"][
+        "message_commit_evidence"
+    ]
+    assert evidence["commit_basis"] == "confirmed_image_action"
+    assert evidence["reply_fact_evidence"][
+        "exact_image_content_sha256"
+    ] == exact_digest
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=worker_payload,
+        headers=_worker_headers(worker),
+    )
+    assert response.status_code == 200, response.text
+    batch_id = response.json()["data"]["message_batch"]["batch_id"]
+    status = client.get(
+        f"/api/workers/{worker['id']}/wechat/message-batches/{batch_id}",
+        headers=_worker_headers(worker),
+    )
+    assert status.status_code == 200, status.text
+    checkpoint = status.json()["data"]["pre_send_fact_checkpoint"]
+    frozen_image = checkpoint["committed_tail"][0]
+    assert "continuity_basis" not in frozen_image
+    assert "physical_identity_confirmed" not in frozen_image
+    assert frozen_image["commit_basis"] == "confirmed_image_action"
+    assert len(frozen_image["action_receipt_digest"]) == 64
+    assert set(frozen_image["business_projection"]) == {
+        "screen_order",
+        "sender_role",
+        "message_type",
+        "normalized_content_signature",
+        "media_state",
+    }
+    assert frozen_image["message_identity_commit_record"][
+        "commit_basis"
+    ] == "confirmed_image_action"
+
+    fresh = copy.deepcopy(observation)
+    for key in (
+        "_worker_stable_id",
+        "_worker_identity_scope",
+        "_worker_image_action_summary",
+        "_worker_committed_message",
+    ):
+        fresh.pop(key, None)
+    fresh["observation_id"] = "fresh-terminal-image-no-native-id"
+    comparison = worker_compare_checkpoint(
+        checkpoint,
+        [fresh],
+        before_frame_id="checkpoint:backend-image",
+        after_frame_id="frame:worker-same-image",
+        current_tail_complete=True,
+    )
+    assert comparison["comparison_result"] == (
+        "checkpoint_continuity_context_expansion_required"
+    )
+    comparison = worker_compare_checkpoint(
+        checkpoint,
+        [fresh],
+        before_frame_id="checkpoint:backend-image",
+        after_frame_id="frame:worker-same-image-expanded",
+        current_tail_complete=True,
+        context_expansion_used=True,
+        expanded_context_observations=[fresh],
+    )
+    assert comparison["comparison_result"] == "checkpoint_not_continuous"
+    assert comparison["reason"] == "expanded_context_not_continuous"
+    assert comparison["matched_pairs"] == []
+    assert "_worker_stable_id" not in fresh
+
+    similar = copy.deepcopy(fresh)
+    similar["observation_id"] = "fresh-similar-but-not-exact-image"
+    similar["image_physical_anchor"]["bubble_visual_fingerprint"] = (
+        f"imagev2:0123456789abcdef:{'b' * 64}"
+    )
+    changed = worker_compare_checkpoint(
+        checkpoint,
+        [similar],
+        before_frame_id="checkpoint:backend-image",
+        after_frame_id="frame:worker-similar-image",
+        current_tail_complete=True,
+    )
+    assert changed["comparison_result"] == (
+        "checkpoint_continuity_context_expansion_required"
+    )
+    changed = worker_compare_checkpoint(
+        checkpoint,
+        [similar],
+        before_frame_id="checkpoint:backend-image",
+        after_frame_id="frame:worker-similar-image-expanded",
+        current_tail_complete=True,
+        context_expansion_used=True,
+        expanded_context_observations=[similar],
+    )
+    assert changed["comparison_result"] == "checkpoint_not_continuous"
+    assert changed["reason"] == "expanded_context_not_continuous"
 
 
 def test_message_ingest_rejects_v2_before_any_source_processing():
@@ -5603,6 +6915,125 @@ def test_ingest_rejects_message_fact_without_sequence_alignment_evidence():
     assert response.json()["code"] == "VALIDATION_ERROR"
 
 
+def test_ingest_rejects_alignment_post_index_that_points_to_another_observation():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("序列位置错配客户", "13896676694")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    messages = [
+        _v3_message(
+            "post-index-a",
+            role="customer",
+            message_type="text",
+            content="第一条",
+            screen_order=1,
+        ),
+        _v3_message(
+            "post-index-b",
+            role="customer",
+            message_type="text",
+            content="第二条",
+            screen_order=2,
+        ),
+    ]
+    payload = _v3_ingest_payload(
+        binding,
+        remark_code,
+        read_run_id="read-post-index-mismatch",
+        messages=messages,
+    )
+    observation_ids = [
+        item["observation_id"]
+        for item in payload["evidence"]["observations"]
+    ]
+    payload["evidence"]["sequence_alignment_evidence"] = {
+        "pre_sequence_source": "checkpoint",
+        "pre_frame_id": "checkpoint:post-index-mismatch",
+        "post_frame_id": "frame:post-index-mismatch",
+        "alignment_status": "unique",
+        "candidate_alignment_count": 1,
+        "matched_pairs": [
+            {
+                "identity_state": "frame_local_unselected",
+                "worker_stable_id": None,
+                "pre_observation_id": "pre-observation-b",
+                "post_observation_id": observation_ids[1],
+                "pre_index": 0,
+                "post_index": 0,
+                "match_basis": "business_sequence",
+            }
+        ],
+        "old_tail_fully_consumed": True,
+        "new_suffix_observation_ids": [],
+    }
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=payload,
+        headers=_worker_headers(worker),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VALIDATION_ERROR"
+
+
+def test_ingest_rejects_new_suffix_that_is_not_the_complete_contiguous_tail():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("新增后缀断裂客户", "13896676695")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    messages = [
+        _v3_message(
+            "suffix-a",
+            role="customer",
+            message_type="text",
+            content="新增一",
+            screen_order=1,
+        ),
+        _v3_message(
+            "suffix-b",
+            role="customer",
+            message_type="text",
+            content="新增二",
+            screen_order=2,
+        ),
+    ]
+    payload = _v3_ingest_payload(
+        binding,
+        remark_code,
+        read_run_id="read-broken-new-suffix",
+        messages=messages,
+    )
+    observation_ids = [
+        item["observation_id"]
+        for item in payload["evidence"]["observations"]
+    ]
+    payload["evidence"]["sequence_alignment_evidence"][
+        "new_suffix_observation_ids"
+    ] = [observation_ids[1]]
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=payload,
+        headers=_worker_headers(worker),
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VALIDATION_ERROR"
+
+
 def test_ingest_rejects_ambiguous_alignment_that_declares_new_suffix():
     worker = _create_worker()
     _create_sales(worker["id"])
@@ -5793,7 +7224,7 @@ def test_lightweight_read_authorization_returns_current_recovery_target():
     assert cooling_data["allowed"] is False
     assert cooling_data["recovery_decision"] == "retry_later"
     assert cooling_data["read_reason"] == "waiting_sales_reply"
-    assert cooling_data["identity_checkpoint"]["version"] == 2
+    assert cooling_data["identity_checkpoint"]["version"] == 3
     assert cooling_data["next_read_due_at"] is not None
     assert "target" not in cooling_data
 
@@ -6625,6 +8056,7 @@ def test_human_sales_reply_closes_pause_handoff_and_restores_ai():
         binding,
         paused=True,
         trigger_source_key=trigger_source_key,
+        trigger_content="触发暂停的客户消息",
     )
     sales_payload = _v3_ingest_payload(
         binding,
@@ -6896,6 +8328,7 @@ def test_sales_message_without_occurred_at_keeps_handoff_when_order_is_only_ocr_
         binding,
         paused=False,
         trigger_source_key=trigger_source_key,
+        trigger_content="OCR 顺序里的客户消息",
     )
     payload = _v3_ingest_payload(
         binding,
@@ -6953,6 +8386,7 @@ def test_open_handoff_same_frame_respects_customer_sales_customer_order():
         binding,
         paused=False,
         trigger_source_key="handoff-customer-before-sales",
+        trigger_content="这条发生在销售接管前",
     )
     payload = _v3_ingest_payload(
         binding,
@@ -7452,25 +8886,74 @@ def test_worker_split_batch_is_atomic_for_brain_and_completes_once():
         headers=_worker_headers(worker),
     )
     binding = scan.json()["data"]["bindings"][0]
-    messages = [
+    templates = [
         _v3_message(
             f"partition-message-{index}",
             role="customer",
             message_type="text",
-            content=f"第 {index} 条消息：" + ("正文" * 8_900),
+            content=f"第 {index} 条消息",
             screen_order=index,
         )
-        for index in range(1, 101)
+        for index in range(1, 31)
     ]
-    payload = _v3_ingest_payload(
-        binding,
-        remark_code,
+    observations = [
+        _committed_test_observation(
+            template["raw_payload"]["observation"],
+            worker_sequence=index,
+            commit_basis=MessageCommitBasis.NEW_SUFFIX,
+            proof={
+                "alignment_status": "not_required",
+                "old_tail_fully_consumed": True,
+                "new_suffix_observation_id": template["raw_payload"][
+                    "observation"
+                ]["observation_id"],
+            },
+        )
+        for index, template in enumerate(templates, start=1)
+    ]
+    payload = _production_worker_payload_for_test(
+        binding=binding,
+        remark_code=remark_code,
         read_run_id="read-partition-atomic",
-        messages=messages,
+        observations=observations,
+        read_reason="waiting_user_reply",
     )
+    for message in payload["messages"]:
+        message["raw_payload"]["voice_transcription_meta"] = {
+            "transport_padding": "x" * 80_000,
+        }
     parts = split_ingest_payload(payload)
 
     assert len(parts) >= 2
+    required_identity_fields = {
+        "business_projection",
+        "strong_boundary_tokens",
+        "strong_boundary_anchor",
+        "message_identity_commit_record",
+        "message_identity_runtime_evidence",
+    }
+    assert all(
+        required_identity_fields.issubset(
+            message["raw_payload"]
+        )
+        for part in parts
+        for message in part["messages"]
+    )
+    assert {
+        "message_commit_evidence",
+        "image_sha256",
+    }.issubset(
+        set(c2_contract_v3()["message_limits"]["raw_payload_transport_fields"])
+    )
+    assert len(parts[-1]["evidence"]["observations"]) == len(
+        payload["evidence"]["observations"]
+    )
+    assert all(
+        len(part["evidence"]["observations"])
+        < len(payload["evidence"]["observations"])
+        for part in parts[:-1]
+    )
+    assert len(parts[-1]["evidence"]["slot_ledger_states"]) == 30
     assert {
         part["read_run_id"] for part in parts
     } == {"read-partition-atomic"}
@@ -7489,10 +8972,68 @@ def test_worker_split_batch_is_atomic_for_brain_and_completes_once():
                 assert db.query(MessageBatch).count() == 0
 
     with SessionLocal() as db:
-        assert db.query(MessageEvent).count() == 100
+        assert db.query(MessageEvent).count() == 30
         batches = db.query(MessageBatch).all()
         assert len(batches) == 1
-        assert len(batches[0].message_event_ids) == 100
+        assert len(batches[0].message_event_ids) == 30
+        persisted_binding = db.get(WechatSessionBinding, binding["id"])
+        conversation = db.get(Conversation, binding["conversation_id"])
+        context = c3_service._build_ai_context(
+            db,
+            persisted_binding,
+            conversation,
+            batches[0],
+        )
+        checkpoint = context["pre_send_fact_checkpoint"]
+        assert checkpoint["tail_complete"] is True
+        assert len(checkpoint["committed_tail"]) == 30
+        comparison = worker_compare_checkpoint(
+            checkpoint,
+            payload["evidence"]["observations"],
+            before_frame_id="checkpoint:partitioned-complete-frame",
+            after_frame_id="frame:partitioned-pre-send",
+            current_tail_complete=True,
+        )
+        assert comparison["comparison_result"] == "checkpoint_equal"
+        assert comparison["old_tail_fully_consumed"] is True
+
+
+def test_worker_refuses_split_when_complete_frame_evidence_cannot_fit():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("完整画面超限客户", "13896676699")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    payload = _v3_ingest_payload(
+        binding,
+        remark_code,
+        read_run_id="read-unsplittable-complete-frame",
+        messages=[
+            _v3_message(
+                f"unsplittable-frame-{index}",
+                role="customer",
+                message_type="text",
+                content=f"第 {index} 条：" + ("完整画面正文" * 2_000),
+                screen_order=index,
+            )
+            for index in range(1, 31)
+        ],
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="C2_INGEST_SINGLE_ITEM_TOO_LARGE",
+    ):
+        split_ingest_payload(payload)
+
+    with SessionLocal() as db:
+        assert db.query(MessageEvent).count() == 0
+        assert db.query(MessageBatch).count() == 0
 
 
 def test_unbound_active_read_requires_explicit_fact_settlement():
@@ -7680,6 +9221,80 @@ def test_fact_settlement_persists_full_failed_fact_without_state_side_effects():
     )
     with SessionLocal() as db:
         assert db.query(MessageEvent).count() == 1
+
+
+def test_fact_settlement_preserves_mixed_media_sequence_order():
+    worker = _create_worker()
+    _create_sales(worker["id"])
+    _create_lead("混合媒体恢复客户", "13896676695")
+    remark_code = _pull_remark_code(worker)
+    scan = client.post(
+        f"/api/workers/{worker['id']}/wechat/sessions/scan-result",
+        json=_scan_payload(remark_code),
+        headers=_worker_headers(worker),
+    )
+    binding = scan.json()["data"]["bindings"][0]
+    source_keys = ["recovery-voice-first", "recovery-image-second"]
+    transaction_id = "mixed-media-ledger-before-outbox-crash"
+    authorization = _authorize_fact_settlement(
+        worker,
+        binding,
+        transaction_id=transaction_id,
+        source_keys=source_keys,
+        action_kind="voice",
+    )
+    payload = _fact_settlement_payload(
+        binding,
+        remark_code,
+        transaction_id=transaction_id,
+        source_keys=source_keys,
+        settlement_mode="fact_only",
+        action_kind="voice",
+        messages=[
+            _v3_failed_voice_message(
+                source_keys[0],
+                role="customer",
+                screen_order=1,
+                reason="C2_VOICE_TRANSCRIBE_FAILED",
+            ),
+            _v3_failed_image_message(
+                source_keys[1],
+                role="customer",
+                screen_order=2,
+                reason="C2_IMAGE_SOURCE_INVALID",
+            ),
+        ],
+    )
+
+    response = client.post(
+        f"/api/workers/{worker['id']}/wechat/messages/ingest",
+        json=payload,
+        headers={
+            **_worker_headers(worker),
+            "X-C2-Settlement-Token": authorization["settlement_token"],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert [
+        item["source_message_key"]
+        for item in response.json()["data"]["results"]
+    ] == source_keys
+    with SessionLocal() as db:
+        messages = (
+            db.query(MessageEvent)
+            .order_by(MessageEvent.observation_order.asc())
+            .all()
+        )
+        assert [message.message_type for message in messages] == [
+            "voice",
+            "image",
+        ]
+        assert [message.source_message_key for message in messages] == (
+            source_keys
+        )
+        assert db.query(MessageBatch).count() == 0
+        assert db.query(ReplyAction).count() == 0
 
 
 def test_fact_settlement_technical_terminal_confirms_keys_without_fake_message():
@@ -8893,7 +10508,7 @@ def test_server_identity_checkpoint_restores_worker_sequence_across_worker_chang
         "identity_checkpoint"
     ]
     assert target_checkpoint == authorization_checkpoint
-    assert target_checkpoint["version"] == 2
+    assert target_checkpoint["version"] == 3
     assert target_checkpoint["next_sequence_floor"] == 8
     assert target_checkpoint["recent_messages"] == [
         {
@@ -8910,10 +10525,14 @@ def test_server_identity_checkpoint_restores_worker_sequence_across_worker_chang
             "alignment_signature": target_checkpoint["recent_messages"][0][
                 "alignment_signature"
             ],
-            "native_source_message_id": "",
-            "frame_visual_id": "",
-        }
-    ]
+                "native_source_message_id": "",
+                "frame_visual_id": "",
+                "business_projection": {},
+                "strong_boundary_tokens": [],
+                "message_identity_commit_record": {},
+                "message_identity_runtime_evidence": {},
+            }
+        ]
 
 
 @pytest.mark.parametrize(
@@ -9333,7 +10952,7 @@ def test_empty_reads_back_off_and_same_unread_generation_does_not_wake_early():
         )
         assert authorization.status_code == 200
         assert authorization.json()["data"]["allowed"] is False
-        assert authorization.json()["data"]["identity_checkpoint"]["version"] == 2
+        assert authorization.json()["data"]["identity_checkpoint"]["version"] == 3
         if index < 3:
             with SessionLocal() as db:
                 binding_row = db.get(WechatSessionBinding, binding["id"])

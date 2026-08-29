@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 os.environ.setdefault("CHEJIN_WORKER_HOME", tempfile.mkdtemp(prefix="chejin-worker-session-test-"))
 os.environ.setdefault("CHEJIN_RPA_MODE", "mock")
@@ -18,6 +18,7 @@ if str(OMNIAUTO_ROOT) not in sys.path:
     sys.path.insert(0, str(OMNIAUTO_ROOT))
 
 from apps.wechat_ai_customer_service.adapters import wechat_win32_ocr_sidecar as sidecar
+from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr import window_layout
 from chejin_worker_client.wechat_c2 import build_scan_result_payload
 
 
@@ -35,6 +36,64 @@ def ocr_item(text: str, center_y: float, *, enhanced: bool = False) -> dict:
     if enhanced:
         item["ocr_source"] = "sidebar_visible_list_enhanced"
     return item
+
+
+def session_layout_snapshot(image_size: tuple[int, int]) -> dict:
+    """Run the production startup calibrator for session-semantic tests."""
+    width, height = image_size
+    sidebar_right = min(380, max(300, int(width * 0.38)))
+    header_bottom = min(110, max(64, int(height * 0.10)))
+    input_top = height - 150
+    image = Image.new("RGB", image_size, (250, 250, 250))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 74, height - 1), fill=(246, 246, 246))
+    draw.rectangle((75, 0, sidebar_right - 1, height - 1), fill=(234, 234, 234))
+    draw.line((75, 0, 75, height - 1), fill=(155, 155, 155), width=2)
+    draw.line((sidebar_right, 0, sidebar_right, height - 1), fill=(140, 140, 140), width=2)
+    draw.line((sidebar_right, header_bottom, width - 1, header_bottom), fill=(170, 170, 170), width=2)
+    draw.line((sidebar_right, input_top, width - 1, input_top), fill=(170, 170, 170), width=2)
+    calibration = window_layout.build_startup_layout_calibration(
+        hwnd=101,
+        process_id=202,
+        image=image,
+        ocr_items=[
+            {
+                "text": "Q搜索",
+                "left": 105,
+                "top": 48,
+                "right": 160,
+                "bottom": 70,
+                "center_x": 132.5,
+                "center_y": 59.0,
+                "confidence": 0.99,
+            }
+        ],
+        window_rect=[0, 0, width, height],
+        client_rect={"left": 0, "top": 0, "right": width, "bottom": height, "width": width, "height": height},
+        client_screen_origin=[0, 0],
+        dpi_scale=1.0,
+        capture_mode=window_layout.CAPTURE_MODE_CLIENT_AREA,
+    )
+    if not calibration.get("executable"):
+        raise AssertionError(f"production startup calibration rejected session fixture: {calibration}")
+    snapshot = window_layout.build_layout_snapshot(
+        hwnd=101,
+        frame_id=window_layout.new_frame_id(101),
+        capture_mode=window_layout.CAPTURE_MODE_CLIENT_AREA,
+        image_size=image_size,
+        capture_screen_origin=[0, 0],
+        window_rect=[0, 0, width, height],
+        client_rect=[0, 0, width, height],
+        client_screen_origin=[0, 0],
+        dpi_scale=1.0,
+        regions={name: calibration[name] for name in window_layout.REQUIRED_LAYOUT_REGION_NAMES},
+        anchors=calibration["anchors"],
+        confidence=calibration["confidence"],
+        conflicts=calibration["conflicts"],
+        executable=True,
+    )
+    snapshot["calibration_id"] = calibration["calibration_id"]
+    return snapshot
 
 
 class WechatWin32OcrSessionRowTest(unittest.TestCase):
@@ -83,6 +142,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 hwnd=101,
                 geometry=geometry,
                 screenshot_path="scan.png",
+                layout_snapshot=session_layout_snapshot(frame.size),
             )
         evidence.update(
             {
@@ -102,6 +162,11 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 sidecar,
                 "capture_wechat",
                 return_value=(frame.copy(), "fresh.png"),
+            ),
+            patch.object(
+                sidecar,
+                "layout_snapshot_for_image",
+                return_value=session_layout_snapshot(frame.size),
             ),
             patch.object(
                 sidecar, "activate_session_candidate", return_value=True
@@ -141,6 +206,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 old_frame,
                 hwnd=101,
                 geometry=geometry,
+                layout_snapshot=session_layout_snapshot(old_frame.size),
             )
         evidence.update(
             {
@@ -155,6 +221,11 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 sidecar,
                 "capture_wechat",
                 return_value=(changed_frame, "fresh.png"),
+            ),
+            patch.object(
+                sidecar,
+                "layout_snapshot_for_image",
+                return_value=session_layout_snapshot(changed_frame.size),
             ),
             patch.object(sidecar, "activate_session_candidate") as activate,
         ):
@@ -184,7 +255,10 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
         }
         with patch.object(sidecar, "window_dpi_scale", return_value=1.25):
             evidence = sidecar.immutable_frame_pixel_evidence(
-                old_frame, hwnd=101, geometry=geometry
+                old_frame,
+                hwnd=101,
+                geometry=geometry,
+                layout_snapshot=session_layout_snapshot(old_frame.size),
             )
         evidence.update({"scan_id": "scan-1", "sidecar_run_id": "sessions-1"})
         validation = {
@@ -199,6 +273,11 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 sidecar,
                 "capture_wechat",
                 return_value=(changed_frame, "fresh.png"),
+            ),
+            patch.object(
+                sidecar,
+                "layout_snapshot_for_image",
+                return_value=session_layout_snapshot(changed_frame.size),
             ),
             patch.object(
                 sidecar, "activate_session_candidate", return_value=True
@@ -224,6 +303,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
     def test_equal_pixels_at_different_timepoints_get_distinct_frame_ids(self):
         frame = Image.new("RGB", (980, 860), "white")
         geometry = {"width": 980, "height": 860}
+        layout_snapshot = session_layout_snapshot(frame.size)
         with (
             patch.object(sidecar, "window_dpi_scale", return_value=1.0),
             patch.object(sidecar.time, "monotonic_ns", return_value=510703000000),
@@ -234,10 +314,16 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
             ),
         ):
             first = sidecar.immutable_frame_pixel_evidence(
-                frame, hwnd=101, geometry=geometry
+                frame,
+                hwnd=101,
+                geometry=geometry,
+                layout_snapshot=layout_snapshot,
             )
             second = sidecar.immutable_frame_pixel_evidence(
-                frame, hwnd=101, geometry=geometry
+                frame,
+                hwnd=101,
+                geometry=geometry,
+                layout_snapshot=layout_snapshot,
             )
 
         self.assertEqual(
@@ -257,7 +343,10 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
         }
         with patch.object(sidecar, "window_dpi_scale", return_value=1.25):
             base = sidecar.immutable_frame_pixel_evidence(
-                frame, hwnd=101, geometry=geometry
+                frame,
+                hwnd=101,
+                geometry=geometry,
+                layout_snapshot=session_layout_snapshot(frame.size),
             )
         base.update({"scan_id": "scan-1", "sidecar_run_id": "sessions-1"})
 
@@ -361,6 +450,53 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
             evidence["candidate_bounds"], [120.0, 112.0, 330.0, 144.0]
         )
 
+    def test_sessions_payload_reports_unresolved_layout_instead_of_empty_success(self):
+        frame = Image.new("RGB", (980, 860), "white")
+        geometry = {
+            "left": 10,
+            "top": 20,
+            "right": 990,
+            "bottom": 880,
+            "width": 980,
+            "height": 860,
+        }
+        search_item = {
+            "text": "Q搜索",
+            "left": 105.0,
+            "right": 169.0,
+            "top": 58.0,
+            "bottom": 85.0,
+            "center_x": 137.0,
+            "center_y": 71.5,
+            "confidence": 0.907,
+        }
+        unresolved = {
+            "valid": False,
+            "layout_snapshot_id": "layout-unresolved",
+            "layout_builder": {
+                "ok": False,
+                "confidence": 0.0,
+                "conflicts": ["shared_header_boundary_missing"],
+            },
+        }
+        with (
+            patch.object(sidecar, "capture_wechat", return_value=(frame, "sessions.png")),
+            patch.object(sidecar, "run_ocr", return_value=[search_item]),
+            patch.object(sidecar, "session_list_ocr_items", return_value=([search_item], 0)),
+            patch.object(sidecar, "get_window_geometry", return_value=geometry),
+            patch.object(sidecar, "quick_login_like", return_value=False),
+            patch.object(sidecar, "blocking_screen_reason", return_value=""),
+            patch.object(sidecar, "layout_snapshot_for_image", return_value=unresolved),
+        ):
+            payload = sidecar.sessions_payload(101, {"ok": True})
+
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["state"], "sessions_layout_unresolved")
+        self.assertEqual(payload["error_code"], "WECHAT_UI_LAYOUT_UNRESOLVED")
+        self.assertEqual(
+            payload["layout_conflicts"], ["shared_header_boundary_missing"]
+        )
+
     def test_daemon_sessions_request_preserves_scan_identity(self):
         argv = sidecar.args_for_daemon_request(
             {
@@ -388,6 +524,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 ocr_item("额度不够下 claude，我来上...", 577.0, enhanced=True),
             ],
             (966, 854),
+            layout_snapshot=session_layout_snapshot((966, 854)),
         )
 
         self.assertEqual(len(sessions), 2)
@@ -418,7 +555,11 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 if reverse:
                     items.reverse()
 
-                sessions = sidecar.parse_sessions_from_ocr(items, (980, 860))
+                sessions = sidecar.parse_sessions_from_ocr(
+                    items,
+                    (980, 860),
+                    layout_snapshot=session_layout_snapshot((980, 860)),
+                )
 
                 self.assertEqual(len(sessions), 1)
                 self.assertEqual(sessions[0]["name"], "普通客户名字被截断...")
@@ -432,6 +573,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 ocr_item("请联系CJFAKE23处理...", 154.0, enhanced=True),
             ],
             (980, 860),
+            layout_snapshot=session_layout_snapshot((980, 860)),
         )
 
         self.assertEqual(len(sessions), 1)
@@ -451,6 +593,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 sessions = sidecar.parse_sessions_from_ocr(
                     [ocr_item(raw_title, 128.0)],
                     (980, 860),
+                    layout_snapshot=session_layout_snapshot((980, 860)),
                 )
 
                 self.assertEqual(len(sessions), 1)
@@ -472,6 +615,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 ocr_item("嗯，是的", 236.0, enhanced=True),
             ],
             (980, 860),
+            layout_snapshot=session_layout_snapshot((980, 860)),
         )
 
         self.assertEqual(
@@ -483,6 +627,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
         sessions = sidecar.parse_sessions_from_ocr(
             [ocr_item("CJR8S5K3虾丸子大...11:05", 128.0)],
             (980, 860),
+            layout_snapshot=session_layout_snapshot((980, 860)),
         )
 
         self.assertEqual(len(sessions), 1)
@@ -516,7 +661,11 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                     if reverse:
                         items.reverse()
 
-                    sessions = sidecar.parse_sessions_from_ocr(items, (980, 860))
+                    sessions = sidecar.parse_sessions_from_ocr(
+                        items,
+                        (980, 860),
+                        layout_snapshot=session_layout_snapshot((980, 860)),
+                    )
 
                     self.assertEqual(len(sessions), 1)
                     self.assertEqual(sessions[0]["name"], "张三-CJWIN012")
@@ -530,6 +679,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 ocr_item("张三-CJWIN012", 126.0, enhanced=True),
             ],
             (980, 860),
+            layout_snapshot=session_layout_snapshot((980, 860)),
         )
 
         self.assertEqual(len(sessions), 1)
@@ -542,6 +692,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 ocr_item("李四-CJWIN023", 126.0, enhanced=True),
             ],
             (980, 860),
+            layout_snapshot=session_layout_snapshot((980, 860)),
         )
 
         self.assertEqual(len(sessions), 1)
@@ -559,6 +710,7 @@ class WechatWin32OcrSessionRowTest(unittest.TestCase):
                 ocr_item("销售讨论-CJWIN012（6）", 126.0, enhanced=True),
             ],
             (980, 860),
+            layout_snapshot=session_layout_snapshot((980, 860)),
         )
 
         self.assertEqual(len(sessions), 1)

@@ -102,7 +102,12 @@ def image_candidates_without_reliable_typed_message_conflicts(
             # normal WeChat text bubble also has a continuous role-facing edge;
             # it is therefore not evidence capable of overturning a reliable
             # message type.
-        if typed_conflict is None:
+        # A detector-confirmed photo surface outranks OCR text that merely
+        # inherited same-row avatar evidence (e.g. a vehicle plate).
+        if typed_conflict is None or (
+            bool(candidate.get("photo_like_surface"))
+            and float(candidate.get("text_overlap_ratio") or 1.0) < 0.30
+        ):
             kept.append(dict(candidate))
         elif diagnostics is not None:
             diagnostics.append(
@@ -161,7 +166,21 @@ def messages_outside_image_bubbles(
         # inside a real image do not pass explained_non_image_regions() unless
         # they also carry trusted chat-row role/type evidence.
         if explained_non_image_regions([item]):
-            kept.append(dict(item))
+            # Photo-level texture is independent evidence that this OCR row
+            # is embedded image text (plate/sign), not a chat bubble.
+            if not any(
+                bool(image_item.get("photo_like_surface"))
+                and float(image_item.get("text_overlap_ratio") or 1.0) < 0.30
+                and _contained_area_ratio(
+                    _surface_bounds(item.get("bubble_rect")) or (0, 0, 0, 0),
+                    image_rect,
+                ) >= 0.80
+                for image_item, image_rect in zip(
+                    image_messages,
+                    image_bounds,
+                )
+            ):
+                kept.append(dict(item))
             continue
         rect = _surface_bounds(item.get("bubble_rect"))
         if rect is None:
@@ -306,6 +325,10 @@ def visual_image_envelopes_from_bubbles(
                 "bubble_rect": [int(float(value)) for value in (bounds or [])[:4]],
                 "time": observed_time,
                 "source_adapter": "win32_ocr_structural_image_observer",
+                "photo_like_surface": bool(bubble.get("photo_like_surface")),
+                "text_overlap_ratio": float(
+                    bubble.get("text_overlap_ratio") or 0.0
+                ),
                 **(
                     {"_vision_preceding_text_id": preceding_text_id}
                     if preceding_text_id
@@ -331,6 +354,7 @@ def visual_image_messages_from_current_surface(
     max_images: int,
     voice_action_attempts: list[dict[str, Any]] | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
+    message_viewport_bounds: list[int] | tuple[int, int, int, int],
 ) -> list[dict[str, Any]]:
     if screenshot is None:
         return []
@@ -343,8 +367,10 @@ def visual_image_messages_from_current_surface(
             time_markers=extract_chat_time_markers(
                 list(ocr_items or []),
                 tuple(getattr(screenshot, "size", (0, 0))),
+                message_viewport_bounds=message_viewport_bounds,
             ),
             diagnostics=diagnostics,
+            message_viewport_bounds=message_viewport_bounds,
         )
     except Exception as exc:
         raise ImageSurfaceObservationError(
@@ -378,6 +404,7 @@ def observe_structural_image_messages(
     max_images: int = 64,
     voice_action_attempts: list[dict[str, Any]] | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
+    message_viewport_bounds: list[int] | tuple[int, int, int, int],
 ) -> list[dict[str, Any]]:
     """Run the one formal C2 image observation pipeline for the current frame."""
 
@@ -396,6 +423,7 @@ def observe_structural_image_messages(
             max_images=max_images,
             voice_action_attempts=voice_action_attempts,
             diagnostics=diagnostics,
+            message_viewport_bounds=message_viewport_bounds,
         )
     except ImageSurfaceObservationError:
         raise
@@ -501,6 +529,7 @@ def self_visual_image_messages_from_current_surface(
     existing_messages: list[dict[str, Any]] | None,
     *,
     target: str,
+    message_viewport_bounds: list[int] | tuple[int, int, int, int],
 ) -> list[dict[str, Any]]:
     return visual_image_messages_from_current_surface(
         screenshot,
@@ -509,4 +538,5 @@ def self_visual_image_messages_from_current_surface(
         target=target,
         side_filter="self",
         max_images=1,
+        message_viewport_bounds=message_viewport_bounds,
     )

@@ -18,6 +18,12 @@ from PIL import Image, ImageDraw
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+WORKER_CLIENT_ROOT = PROJECT_ROOT.parent
+if (
+    (WORKER_CLIENT_ROOT / "chejin_worker_client").is_dir()
+    and str(WORKER_CLIENT_ROOT) not in sys.path
+):
+    sys.path.insert(0, str(WORKER_CLIENT_ROOT))
 SIDECAR_SCRIPT = PROJECT_ROOT / "apps" / "wechat_ai_customer_service" / "adapters" / "wechat_win32_ocr_sidecar.py"
 
 from apps.wechat_ai_customer_service.adapters.wechat_connector import (  # noqa: E402
@@ -48,15 +54,12 @@ from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import ( 
     add_friend_surface_readiness,
     add_friend_optional_field_fill_enabled,
     add_friend_virtual_key_for_digit,
-    active_chat_title_cutoff_y,
     adapt_humanized_input_settings,
     auxiliary_wechat_shell_like,
     blind_target_confirmation_guard,
     blocking_screen_reason,
     build_message_observations_v3,
     capabilities_payload,
-    chat_header_cutoff_y,
-    calculate_send_points,
     classify_message_side,
     clear_add_friend_sidebar_search_box,
     classify_add_friend_ocr_surface,
@@ -65,23 +68,16 @@ from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import ( 
     allow_blind_target_confirmation,
     find_add_friend_action_item,
     find_add_friend_search_result_item,
-    add_friend_windows_1080p_reference_plus_button_point_for_geometry,
-    add_friend_windows_plus_button_point_for_geometry,
     likely_foreign_overlay_capture,
     normalize_add_friend_query,
     normalize_chat_title_for_match,
     parse_messages_from_ocr,
     parse_sessions_from_ocr,
     quick_login_like,
-    rect_in_input_area,
-    rect_in_input_toolbar,
-    search_box_point_for_geometry,
     send_rate_decision,
     session_name_matches,
-    sidebar_search_input_focus_point_for_geometry,
     session_row_click_candidate_points,
     session_row_click_x,
-    session_click_x_for_geometry,
     select_uia_edit_control,
     select_uia_send_button,
     humanized_chunk_text,
@@ -92,7 +88,6 @@ from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import ( 
     input_text_region_state,
     input_region_visual_delta_confirms,
     input_region_soft_blank_noise,
-    input_click_candidate_points,
     is_message_noise,
     find_visual_self_voice_context_anchor_target,
     find_voice_context_menu_anchor_target,
@@ -128,7 +123,6 @@ from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import ( 
     sidebar_visible_list_enhanced_ocr_items,
     active_ui_action_budget_decision,
     send_input_confirm_attempt_count,
-    send_click_candidate_points,
     safe_send_trigger,
 )
 import apps.wechat_ai_customer_service.admin_backend.services.wechat_startup_check as startup_check  # noqa: E402
@@ -155,6 +149,293 @@ class FakeRect:
 def assert_true(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+_production_parse_sessions_from_ocr = parse_sessions_from_ocr
+_production_parse_messages_from_ocr = parse_messages_from_ocr
+_production_active_chat_matches = active_chat_matches
+_production_find_voice_transcribe_target = find_voice_transcribe_target
+_production_find_voice_duration_context_anchor_target = find_voice_duration_context_anchor_target
+_production_find_visual_self_voice_context_anchor_target = find_visual_self_voice_context_anchor_target
+_production_find_voice_context_menu_anchor_target = find_voice_context_menu_anchor_target
+_production_input_text_region_state = input_text_region_state
+
+
+class _CompatStructuralImage:
+    """Pixel source that drives the real production layout builder."""
+
+    def __init__(self, width: int, height: int, *, sidebar_edge: int | None = None) -> None:
+        self.size = (width, height)
+        if sidebar_edge is None:
+            if width < 700:
+                sidebar_edge = int(width * 0.55)
+            elif width <= 1000:
+                sidebar_edge = int(width * 0.40)
+            else:
+                sidebar_edge = int(width * 0.375)
+        self.verticals = (int(width * 0.12), int(sidebar_edge))
+        input_edge_ratio = 0.90 if width < 700 and height > width * 1.20 else 0.80
+        self.horizontals = (int(height * 0.12), int(height * input_edge_ratio))
+
+    def getpixel(self, point: tuple[int, int]) -> tuple[int, int, int]:
+        x, y = point
+        if any(x == boundary - 1 for boundary in self.verticals):
+            return (20, 20, 20)
+        if any(x == boundary + 1 for boundary in self.verticals):
+            return (230, 230, 230)
+        if any(y == boundary - 1 for boundary in self.horizontals):
+            return (20, 20, 20)
+        if any(y == boundary + 1 for boundary in self.horizontals):
+            return (230, 230, 230)
+        return (120, 120, 120)
+
+
+def _compat_layout_regions(
+    width: int,
+    height: int,
+    *,
+    sidebar_edge: int | None = None,
+) -> dict[str, object]:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    result = sidecar_mod.win32_ocr_layout.build_structural_layout_regions(
+        _CompatStructuralImage(width, height, sidebar_edge=sidebar_edge)
+    )
+    assert_true(bool(result.get("ok")), f"production layout builder rejected compatibility frame: {result}")
+    return result
+
+
+def _compat_layout_snapshot(
+    image_size: tuple[int, int],
+    *,
+    hwnd: int = 1001,
+    frame_id: str | None = None,
+    sidebar_edge: int | None = None,
+) -> dict[str, object]:
+    width, height = image_size
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    layout = _compat_layout_regions(width, height, sidebar_edge=sidebar_edge)
+    return sidecar_mod.win32_ocr_layout.build_layout_snapshot(
+        hwnd=hwnd,
+        frame_id=frame_id or f"compat-{width}x{height}",
+        capture_mode=sidecar_mod.win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+        image_size=image_size,
+        capture_screen_origin=[0, 0],
+        window_rect=[0, 0, width, height],
+        client_rect=[0, 0, max(1, width - 18), max(1, height - 40)],
+        client_screen_origin=[9, 32],
+        dpi_scale=1.0,
+        regions=layout["regions"],
+        anchors=layout["anchors"],
+        confidence=layout["confidence"],
+        conflicts=layout["conflicts"],
+        executable=bool(layout.get("ok")),
+    )
+
+
+def _empty_send_context_guard(
+    sidecar_mod: object,
+    image_size: tuple[int, int] = (980, 860),
+) -> dict[str, object]:
+    layout_snapshot = _compat_layout_snapshot(image_size)
+    raw_guard = sidecar_mod.build_send_context_guard(
+        [],
+        layout_evidence={
+            "ok": True,
+            "layout_snapshot_id": layout_snapshot["layout_snapshot_id"],
+            "message_viewport_bounds": list(
+                layout_snapshot["message_viewport_bounds"]
+            ),
+        },
+    )
+    from chejin_worker_client.task_runner import (
+        _bind_worker_continuity_contract_to_send_guard,
+    )
+
+    return _bind_worker_continuity_contract_to_send_guard(
+        raw_guard,
+        [],
+        checkpoint={"committed_tail": []},
+        checkpoint_comparison={"matched_pairs": []},
+        empty_welcome_baseline=True,
+    )
+
+
+def _register_compat_image_layout(sidecar_mod: object, image: object, *, hwnd: int = 1001) -> dict[str, object]:
+    image_size = tuple(getattr(image, "size", (0, 0))[:2])
+    snapshot = _compat_layout_snapshot(
+        image_size,
+        hwnd=hwnd,
+        frame_id=f"compat-image-{id(image)}",
+    )
+    sidecar_mod._LAYOUT_SNAPSHOT_STORE.put(snapshot)
+    sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND[int(hwnd)] = snapshot["layout_snapshot_id"]
+    sidecar_mod._LAYOUT_SNAPSHOT_ID_BY_IMAGE_ID[id(image)] = snapshot["layout_snapshot_id"]
+    return snapshot
+
+
+def _compat_session_click_contract(
+    sidecar_mod: object,
+    session: dict[str, object],
+    *,
+    image_size: tuple[int, int] = (980, 860),
+    hwnd: int = 1001,
+) -> dict[str, object]:
+    """Attach the same dynamic row contract emitted by the production parser."""
+
+    snapshot = _compat_layout_snapshot(image_size, hwnd=hwnd)
+    sidecar_mod._LAYOUT_SNAPSHOT_STORE.put(snapshot)
+    sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND[int(hwnd)] = snapshot["layout_snapshot_id"]
+    row = dict(session)
+    session_list = list(snapshot["session_list_bounds"])
+    row["click_bounds"] = [
+        int(session_list[0]),
+        max(int(session_list[1]), int(row.get("top") or row.get("center_y") or 0) - 20),
+        int(session_list[2]),
+        min(int(session_list[3]), int(row.get("bottom") or row.get("center_y") or 0) + 20),
+    ]
+    row["layout_snapshot_id"] = snapshot["layout_snapshot_id"]
+    return row
+
+
+def parse_sessions_from_ocr(
+    ocr_items: list[dict[str, object]],
+    image_size: tuple[int, int],
+    *,
+    screenshot: object | None = None,
+    layout_snapshot: dict[str, object] | None = None,
+) -> list[dict[str, object]]:
+    return _production_parse_sessions_from_ocr(
+        ocr_items,
+        image_size,
+        screenshot=screenshot,
+        layout_snapshot=layout_snapshot or _compat_layout_snapshot(image_size),
+    )
+
+
+def parse_messages_from_ocr(
+    ocr_items: list[dict[str, object]],
+    image_size: tuple[int, int],
+    *,
+    target: str,
+    screenshot: object | None = None,
+    layout_snapshot: dict[str, object] | None = None,
+) -> list[dict[str, object]]:
+    return _production_parse_messages_from_ocr(
+        ocr_items,
+        image_size,
+        target=target,
+        screenshot=screenshot,
+        layout_snapshot=layout_snapshot or _compat_layout_snapshot(image_size),
+    )
+
+
+def active_chat_matches(
+    ocr_items: list[dict[str, object]],
+    image_size: tuple[int, int],
+    *,
+    target: str,
+    exact: bool,
+    layout_snapshot: dict[str, object] | None = None,
+) -> bool:
+    return _production_active_chat_matches(
+        ocr_items,
+        image_size,
+        target=target,
+        exact=exact,
+        layout_snapshot=layout_snapshot or _compat_layout_snapshot(image_size),
+    )
+
+
+def _dynamic_message_side(item: dict[str, object], image_size: tuple[int, int]) -> str:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    snapshot = _compat_layout_snapshot(image_size)
+    boundary_x = int(snapshot["message_viewport_bounds"][0])
+    return str(
+        sidecar_mod.classify_message_side_details(
+            item,
+            width=image_size[0],
+            boundary_x=boundary_x,
+        ).get("side")
+        or "unknown"
+    )
+
+
+def find_voice_transcribe_target(
+    ocr_items: list[dict[str, object]],
+    image_size: tuple[int, int],
+    *,
+    allow_inferred: bool = True,
+    layout_snapshot: dict[str, object] | None = None,
+) -> dict[str, object] | None:
+    return _production_find_voice_transcribe_target(
+        ocr_items,
+        image_size,
+        allow_inferred=allow_inferred,
+        layout_snapshot=layout_snapshot or _compat_layout_snapshot(image_size),
+    )
+
+
+def find_voice_duration_context_anchor_target(
+    ocr_items: list[dict[str, object]],
+    image_size: tuple[int, int],
+    *,
+    excluded_anchor_keys: set[str] | None = None,
+    layout_snapshot: dict[str, object] | None = None,
+) -> dict[str, object] | None:
+    return _production_find_voice_duration_context_anchor_target(
+        ocr_items,
+        image_size,
+        excluded_anchor_keys=excluded_anchor_keys,
+        layout_snapshot=layout_snapshot or _compat_layout_snapshot(image_size),
+    )
+
+
+def find_visual_self_voice_context_anchor_target(
+    image: object,
+    image_size: tuple[int, int],
+    ocr_items: list[dict[str, object]] | None = None,
+    excluded_anchor_keys: set[str] | None = None,
+    parsed_messages: list[dict[str, object]] | None = None,
+) -> dict[str, object] | None:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    _register_compat_image_layout(sidecar_mod, image)
+    return _production_find_visual_self_voice_context_anchor_target(
+        image,
+        image_size,
+        ocr_items,
+        excluded_anchor_keys,
+        parsed_messages,
+    )
+
+
+def find_voice_context_menu_anchor_target(
+    image: object,
+    ocr_items: list[dict[str, object]],
+    image_size: tuple[int, int],
+    *,
+    excluded_anchor_keys: set[str] | None = None,
+    parsed_messages: list[dict[str, object]] | None = None,
+) -> dict[str, object] | None:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    _register_compat_image_layout(sidecar_mod, image)
+    return _production_find_voice_context_menu_anchor_target(
+        image,
+        ocr_items,
+        image_size,
+        excluded_anchor_keys=excluded_anchor_keys,
+        parsed_messages=parsed_messages,
+    )
+
+
+def input_text_region_state(
+    screenshot: object,
+    ocr_items: list[dict[str, object]],
+    *,
+    geometry: dict[str, object],
+) -> dict[str, object]:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    _register_compat_image_layout(sidecar_mod, screenshot)
+    return _production_input_text_region_state(screenshot, ocr_items, geometry=geometry)
 
 
 def make_ocr_item(text: str, left: int, top: int, right: int, bottom: int) -> dict[str, object]:
@@ -286,7 +567,6 @@ def test_sidecar_facade_exports_contract_surface() -> None:
         "args_for_daemon_request",
         "parse_sessions_from_ocr",
         "parse_messages_from_ocr",
-        "calculate_send_points",
         "validate_capture_geometry",
         "validate_send_geometry",
         "validate_active_send_target",
@@ -333,6 +613,73 @@ def test_run_sidecar_cli_accepts_visible_session_candidate() -> None:
     assert_true("CJR8S5K3" in str(captured.get("visible_session_candidate")), f"candidate should reach run_action: {captured}")
 
 
+def test_run_sidecar_cli_accepts_chat_fact_roi_ocr() -> None:
+    import apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar as sidecar_module
+
+    captured = {}
+
+    def fake_run_action(args):
+        captured["action"] = args.action
+        captured["chat_fact_roi_ocr"] = args.chat_fact_roi_ocr
+        return {"ok": True, "state": "messages_ocr"}
+
+    original = sidecar_module.run_action
+    sidecar_module.run_action = fake_run_action
+    try:
+        payload = sidecar_module.run_sidecar_cli(
+            [
+                "messages",
+                "--target",
+                "CJTEST01",
+                "--chat-fact-roi-ocr",
+            ]
+        )
+    finally:
+        sidecar_module.run_action = original
+    assert_true(payload.get("ok") is True, f"CLI should accept ROI OCR: {payload}")
+    assert_true(captured.get("action") == "messages", f"unexpected action: {captured}")
+    assert_true(captured.get("chat_fact_roi_ocr") is True, f"ROI flag lost: {captured}")
+
+
+def test_run_sidecar_cli_accepts_same_frame_full_ocr_evidence() -> None:
+    import apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar as sidecar_module
+
+    captured = {}
+    evidence = {
+        "frame_id": "frame-cli-replay",
+        "screenshot_path": "C:/evidence/frame.png",
+    }
+
+    def fake_run_action(args):
+        captured["action"] = args.action
+        captured["same_frame_full_ocr_evidence"] = (
+            args.same_frame_full_ocr_evidence
+        )
+        return {"ok": True, "state": "messages_ocr"}
+
+    original = sidecar_module.run_action
+    sidecar_module.run_action = fake_run_action
+    try:
+        payload = sidecar_module.run_sidecar_cli(
+            [
+                "messages",
+                "--target",
+                "CJTEST01",
+                "--same-frame-full-ocr-evidence",
+                json.dumps(evidence),
+            ]
+        )
+    finally:
+        sidecar_module.run_action = original
+    assert_true(payload.get("ok") is True, f"CLI replay evidence failed: {payload}")
+    assert_true(captured.get("action") == "messages", f"unexpected action: {captured}")
+    assert_true(
+        json.loads(str(captured.get("same_frame_full_ocr_evidence") or "{}"))
+        == evidence,
+        f"same-frame evidence lost: {captured}",
+    )
+
+
 def test_voice_daemon_request_preserves_formal_action_identity() -> None:
     from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import (
         args_for_daemon_request,
@@ -356,6 +703,54 @@ def test_voice_daemon_request_preserves_formal_action_identity() -> None:
         f"reserved worker id lost: {argv}",
     )
 
+
+def test_messages_daemon_request_preserves_chat_fact_roi_ocr_mode() -> None:
+    from apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar import (
+        args_for_daemon_request,
+    )
+
+    argv = args_for_daemon_request(
+        {
+            "action": "messages",
+            "target": "CJTEST01",
+            "chat_fact_roi_ocr": True,
+        }
+    )
+    assert_true(
+        "--chat-fact-roi-ocr" in argv,
+        f"daemon must preserve the pre-send ROI OCR request: {argv}",
+    )
+    open_chat_argv = args_for_daemon_request(
+        {
+            "action": "open-chat",
+            "target": "CJTEST01",
+            "chat_fact_roi_ocr": True,
+        }
+    )
+    assert_true(
+        "--chat-fact-roi-ocr" in open_chat_argv,
+        "daemon must preserve the ROI mode for the reusable locate frame: "
+        f"{open_chat_argv}",
+    )
+    replay_evidence = {
+        "frame_id": "frame-daemon-replay",
+        "screenshot_path": "C:/evidence/frame.png",
+    }
+    replay_argv = args_for_daemon_request(
+        {
+            "action": "messages",
+            "target": "CJTEST01",
+            "same_frame_full_ocr_evidence": replay_evidence,
+        }
+    )
+    serialized = replay_argv[
+        replay_argv.index("--same-frame-full-ocr-evidence") + 1
+    ]
+    assert_true(
+        json.loads(serialized) == replay_evidence,
+        f"daemon must preserve same-frame evidence: {replay_argv}",
+    )
+
 def test_parse_sessions_from_ocr() -> None:
     items = [
         {"text": "Q搜索", "confidence": 0.99, "left": 110, "right": 170, "top": 55, "bottom": 80, "center_x": 140, "center_y": 68},
@@ -376,42 +771,122 @@ def test_parse_sessions_from_ocr() -> None:
     )
 
 
+def test_sessions_payload_reports_unresolved_layout_instead_of_empty_success() -> None:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    image = Image.new("RGB", (980, 860), "white")
+    search_item = {
+        "text": "Q搜索",
+        "left": 105.0,
+        "right": 169.0,
+        "top": 58.0,
+        "bottom": 85.0,
+        "center_x": 137.0,
+        "center_y": 71.5,
+        "confidence": 0.907,
+    }
+    unresolved = {
+        "valid": False,
+        "layout_snapshot_id": "layout-unresolved",
+        "layout_builder": {
+            "ok": False,
+            "confidence": 0.0,
+            "conflicts": ["shared_header_boundary_missing"],
+        },
+    }
+    originals = {
+        "win32gui": sidecar_mod.win32gui,
+        "capture_wechat": sidecar_mod.capture_wechat,
+        "run_ocr": sidecar_mod.run_ocr,
+        "session_list_ocr_items": sidecar_mod.session_list_ocr_items,
+        "get_window_geometry": sidecar_mod.get_window_geometry,
+        "quick_login_like": sidecar_mod.quick_login_like,
+        "blocking_screen_reason": sidecar_mod.blocking_screen_reason,
+        "layout_snapshot_for_image": sidecar_mod.layout_snapshot_for_image,
+    }
+    try:
+        sidecar_mod.capture_wechat = lambda *_args, **_kwargs: (image, "sessions.png")
+        sidecar_mod.run_ocr = lambda _image: [search_item]
+        sidecar_mod.session_list_ocr_items = lambda *_args, **_kwargs: ([search_item], 0)
+        sidecar_mod.get_window_geometry = lambda _hwnd: {
+            "left": 0,
+            "top": 0,
+            "right": 980,
+            "bottom": 860,
+            "width": 980,
+            "height": 860,
+        }
+        sidecar_mod.quick_login_like = lambda *_args, **_kwargs: False
+        sidecar_mod.blocking_screen_reason = lambda *_args, **_kwargs: ""
+        sidecar_mod.layout_snapshot_for_image = lambda _image: unresolved
+        payload = sidecar_mod.sessions_payload(1001, {"ok": True})
+        assert_true(payload.get("ok") is False, f"invalid layout became an empty success: {payload}")
+        assert_true(payload.get("state") == "sessions_layout_unresolved", f"wrong state: {payload}")
+        assert_true(payload.get("error_code") == "WECHAT_UI_LAYOUT_UNRESOLVED", f"wrong error: {payload}")
+    finally:
+        for name, value in originals.items():
+            setattr(sidecar_mod, name, value)
+
+
 def test_sidebar_visible_list_enhanced_ocr_recovers_pinned_gray_sessions() -> None:
     image = Image.new("RGB", (980, 860), "white")
     scale = 2.0
+    layout_snapshot = _compat_layout_snapshot((980, 860))
+    crop_left, crop_top, _crop_right, _crop_bottom = layout_snapshot["session_list_bounds"]
 
     def fake_ocr_runner(_image):
+        assert_true(
+            _image.size
+            == (
+                int((layout_snapshot["session_list_bounds"][2] - crop_left) * scale),
+                int((layout_snapshot["session_list_bounds"][3] - crop_top) * scale),
+            ),
+            f"enhanced OCR used the wrong source crop: {_image.size}",
+        )
         return [
             {
                 "text": "CJR8S5K3虾丸子大...",
                 "confidence": 0.997,
-                "left": 154 * scale,
-                "right": 330 * scale,
-                "top": 30 * scale,
-                "bottom": 55 * scale,
-                "center_x": 242 * scale,
-                "center_y": 42.5 * scale,
+                "left": (154 - crop_left) * scale,
+                "right": (330 - crop_left) * scale,
+                "top": (117 - crop_top) * scale,
+                "bottom": (140 - crop_top) * scale,
+                "center_x": (242 - crop_left) * scale,
+                "center_y": (128.5 - crop_top) * scale,
             },
             {
                 "text": "CJTOP02第二个置顶",
                 "confidence": 0.991,
-                "left": 154 * scale,
-                "right": 324 * scale,
-                "top": 108 * scale,
-                "bottom": 133 * scale,
-                "center_x": 239 * scale,
-                "center_y": 120.5 * scale,
+                "left": (154 - crop_left) * scale,
+                "right": (324 - crop_left) * scale,
+                "top": (198 - crop_top) * scale,
+                "bottom": (221 - crop_top) * scale,
+                "center_x": (239 - crop_left) * scale,
+                "center_y": (209.5 - crop_top) * scale,
             },
         ]
 
     full_ocr_items = [
         {"text": "★钢岚、奶哥1群", "confidence": 0.99, "left": 154, "right": 300, "top": 274, "bottom": 298, "center_x": 227, "center_y": 286},
     ]
-    enhanced = sidebar_visible_list_enhanced_ocr_items(image, (980, 860), ocr_runner=fake_ocr_runner)
+    enhanced = sidebar_visible_list_enhanced_ocr_items(
+        image,
+        (980, 860),
+        ocr_runner=fake_ocr_runner,
+        layout_snapshot=layout_snapshot,
+    )
     sessions = parse_sessions_from_ocr(full_ocr_items + enhanced, (980, 860), screenshot=image)
     names = [item["name"] for item in sessions]
     assert_true(names[:2] == ["CJR8S5K3虾丸子大...", "CJTOP02第二个置顶"], f"enhanced OCR should recover all pinned gray rows: {names}")
     assert_true(enhanced and enhanced[0].get("ocr_source") == "sidebar_visible_list_enhanced", f"enhanced OCR source should be marked: {enhanced}")
+    assert_true(
+        round(float(enhanced[0].get("left") or 0), 3) == 154.0
+        and round(float(enhanced[0].get("center_y") or 0), 3) == 128.5,
+        f"enhanced OCR coordinates were not mapped back to the source frame: {enhanced[0]}",
+    )
+    assert_true(
+        "layout_snapshot_id" not in enhanced[0] and "executable" not in enhanced[0],
+        f"enhanced OCR must not create click authority: {enhanced[0]}",
+    )
 
 
 def test_parse_sessions_detects_visual_unread_red_dot() -> None:
@@ -503,27 +978,6 @@ def test_add_friend_query_normalization_prefers_phone_digits() -> None:
     assert_true(add_friend_ocr_compact(" 网络查找手机 / QQ号 ") == "网络查找手机/qq号", "OCR text should compact consistently")
 
 
-def test_add_friend_windows_plus_entry_uses_windows_sidebar_geometry() -> None:
-    geometry = {"left": -22, "top": 0, "right": 959, "bottom": 860, "width": 981, "height": 860}
-    windows_point = add_friend_windows_plus_button_point_for_geometry(geometry)
-    windows_1080p_reference_point = add_friend_windows_1080p_reference_plus_button_point_for_geometry(geometry)
-    assert_true(292 <= windows_point[0] <= 314, f"Windows add_friend + should land beside the Windows search box: {windows_point}")
-    assert_true(58 <= windows_point[1] <= 78, f"Windows add_friend + y should stay on the search row: {windows_point}")
-    assert_true(
-        windows_1080p_reference_point[0] > windows_point[0] + 35,
-        f"Windows 1920x1080 reference point should remain distinct from adaptive Windows point: ref={windows_1080p_reference_point}, adaptive={windows_point}",
-    )
-    import apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar as sidecar_mod
-
-    original_get_window_geometry = sidecar_mod.get_window_geometry
-    try:
-        sidecar_mod.get_window_geometry = lambda _hwnd: dict(geometry)
-        _x, _y, meta = sidecar_mod.jitter_window_image_click_surface_point(1001, windows_point[0], windows_point[1])
-        assert_true(meta.get("role") == "plus_entry_button", f"Windows plus point should use plus-entry jitter bounds: {meta}")
-    finally:
-        sidecar_mod.get_window_geometry = original_get_window_geometry
-
-
 def test_add_friend_search_result_detection_from_ocr() -> None:
     items = [
         {"text": "搜索", "confidence": 0.98, "left": 120, "right": 170, "top": 62, "bottom": 86, "center_x": 145, "center_y": 74},
@@ -608,9 +1062,20 @@ def test_add_friend_surface_readiness_blocks_blank_or_empty_ocr() -> None:
         {"text": "文件传输助手", "confidence": 0.98, "left": 155, "right": 270, "top": 116, "bottom": 140, "center_x": 212, "center_y": 128},
         {"text": "【低压发送安全验证】", "confidence": 0.98, "left": 161, "right": 313, "top": 144, "bottom": 164, "center_x": 237, "center_y": 154},
     ]
-    preview_block = add_friend_login_or_security_block(sidebar_preview_items, geometry={"width": 981, "height": 860})
+    preview_layout = _compat_layout_snapshot((981, 860))
+    preview_block = add_friend_login_or_security_block(
+        sidebar_preview_items,
+        geometry={"width": 981, "height": 860},
+        layout_snapshot=preview_layout,
+    )
     assert_true(preview_block.get("detected") is False, f"sidebar chat preview must not become a security block: {preview_block}")
-    preview_readiness = add_friend_surface_readiness(sparse, sidebar_preview_items, {"width": 981, "height": 860}, stage="entry_before_click")
+    preview_readiness = add_friend_surface_readiness(
+        sparse,
+        sidebar_preview_items,
+        {"width": 981, "height": 860},
+        stage="entry_before_click",
+        layout_snapshot=preview_layout,
+    )
     assert_true(preview_readiness.get("ok") is True, f"sidebar security words should not block add_friend: {preview_readiness}")
 
     chat_explanation_items = [
@@ -626,7 +1091,11 @@ def test_add_friend_surface_readiness_blocks_blank_or_empty_ocr() -> None:
             "center_y": 483,
         },
     ]
-    chat_explanation_block = add_friend_login_or_security_block(chat_explanation_items, geometry={"width": 981, "height": 860})
+    chat_explanation_block = add_friend_login_or_security_block(
+        chat_explanation_items,
+        geometry={"width": 981, "height": 860},
+        layout_snapshot=preview_layout,
+    )
     assert_true(
         chat_explanation_block.get("detected") is False,
         f"normal chat explanation about security prompts must not block add_friend: {chat_explanation_block}",
@@ -660,8 +1129,17 @@ def test_connector_add_friend_builds_win32_ocr_request() -> None:
         remark_code="CJ8K2P",
     )
     assert_true(result.get("ok") is True and result.get("result_code") == "invite_sent", f"unexpected add_friend result: {result}")
+    assert_true(len(connector.calls) == 1, f"C1 must not add a normalize/verify sidecar call: {connector.calls}")
     args = connector.calls[0]["args"]
-    assert_true(args[:3] == ["add-friend-entry-click-plan-windows", "--phone", "17368746889"], f"add_friend should call the stable add_friend CLI action: {args}")
+    assert_true(
+        args[:3] == [
+            "add-friend-entry-click-plan-windows",
+            "--phone",
+            "17368746889",
+        ],
+        f"add_friend must enter the production C1 action without a second window policy: {args}",
+    )
+    assert_true("normalize-window" not in args and "--window-policy" not in args, f"C1 reintroduced a window gate: {args}")
     assert_true("--verify-message" in args and "我是车金二手车张伟" in args, f"verify_message should pass through: {args}")
     assert_true("--remark-name" in args and "客户-CJ8K2P-6889" in args, f"remark_name should pass through: {args}")
     assert_true("--remark-code" in args and "CJ8K2P" in args, f"remark_code should pass through: {args}")
@@ -669,25 +1147,26 @@ def test_connector_add_friend_builds_win32_ocr_request() -> None:
     assert_true(result.get("wxauto4_reserve_status", {}).get("state") == "wxauto4_reserve_skipped_for_add_friend", f"wxauto reserve should be skipped for add_friend: {result}")
 
 
-def test_add_friend_rpa_env_is_non_recovery_by_default() -> None:
+def test_add_friend_rpa_env_does_not_create_a_second_window_policy() -> None:
     previous_recovery = os.environ.get("WECHAT_WIN32_OCR_RENDER_RECOVERY_AUTO")
-    previous_normalize = os.environ.get("WECHAT_WIN32_OCR_WINDOW_NORMALIZE")
     try:
         os.environ.pop("WECHAT_WIN32_OCR_RENDER_RECOVERY_AUTO", None)
-        os.environ.pop("WECHAT_WIN32_OCR_WINDOW_NORMALIZE", None)
         env = add_friend_rpa_env()
         assert_true(env.get("WECHAT_WIN32_OCR_RENDER_RECOVERY_AUTO") == "0", f"add_friend must not auto-recover blank render by default: {env}")
-        assert_true(env.get("WECHAT_WIN32_OCR_WINDOW_NORMALIZE") == "0", f"add_friend must not normalize the window by default: {env}")
+        assert_true(
+            "WECHAT_WIN32_OCR_WINDOW_NORMALIZE" not in env,
+            f"connector must inherit the Sidecar normalization policy instead of redefining it: {env}",
+        )
+        assert_true(
+            "WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN" not in env,
+            f"connector must not inject its own origin policy: {env}",
+        )
         assert_true(env.get("WECHAT_WIN32_OCR_PASSIVE_PROBE") == "0", f"add_friend still needs an explicit foreground action env: {env}")
     finally:
         if previous_recovery is None:
             os.environ.pop("WECHAT_WIN32_OCR_RENDER_RECOVERY_AUTO", None)
         else:
             os.environ["WECHAT_WIN32_OCR_RENDER_RECOVERY_AUTO"] = previous_recovery
-        if previous_normalize is None:
-            os.environ.pop("WECHAT_WIN32_OCR_WINDOW_NORMALIZE", None)
-        else:
-            os.environ["WECHAT_WIN32_OCR_WINDOW_NORMALIZE"] = previous_normalize
 
 
 def test_add_friend_entry_click_script_keeps_render_recovery_opt_in() -> None:
@@ -695,7 +1174,8 @@ def test_add_friend_entry_click_script_keeps_render_recovery_opt_in() -> None:
     script = script_path.read_text(encoding="utf-8")
     assert_true("[switch]$AllowRenderRecovery" in script, "entry-click script should make render recovery an explicit operator choice")
     assert_true('WECHAT_WIN32_OCR_RENDER_RECOVERY_AUTO = $(if ($AllowRenderRecovery) { "1" } else { "0" })' in script, "entry-click script should default render recovery to off")
-    assert_true("[switch]$NormalizeWindow" in script, "entry-click script should make window normalization explicit")
+    assert_true("[switch]$NormalizeWindow" not in script, "mandatory normalization must not be operator-disableable")
+    assert_true("WECHAT_WIN32_OCR_WINDOW_NORMALIZE" not in script, "the retired normalization switch must not return")
     for removed in ["run_wechat_add_friend_live.ps1", "run_wechat_add_friend_plan.ps1", "run_wechat_add_friend_entry_plan.ps1"]:
         assert_true(not (script_path.parent / removed).exists(), f"removed add_friend script should not exist: {removed}")
 
@@ -712,6 +1192,16 @@ def test_add_friend_menu_click_handles_stale_dialog_hwnd() -> None:
         "click_bounds": [280, 120, 380, 180],
         "click_screen_bounds": [280, 120, 380, 180],
     }
+    layout_regions = {
+        "left_nav_bounds": [0, 0, 120, 860],
+        "sidebar_bounds": [120, 0, 390, 860],
+        "sidebar_header_bounds": [120, 0, 390, 150],
+        "session_list_bounds": [120, 150, 390, 860],
+        "chat_header_bounds": [390, 0, 980, 120],
+        "message_viewport_bounds": [390, 120, 980, 700],
+        "toolbar_bounds": [390, 790, 980, 860],
+        "input_bounds": [390, 700, 980, 790],
+    }
     originals = {
         "add_friend_paced_pause": sidecar_mod.add_friend_paced_pause,
         "human_screen_hover": sidecar_mod.human_screen_hover,
@@ -720,13 +1210,52 @@ def test_add_friend_menu_click_handles_stale_dialog_hwnd() -> None:
         "get_window_geometry": sidecar_mod.get_window_geometry,
         "capture_wechat_window_visible_screen": sidecar_mod.capture_wechat_window_visible_screen,
         "draw_add_friend_screen_annotation": sidecar_mod.draw_add_friend_screen_annotation,
+        "get_window_client_geometry": sidecar_mod.get_window_client_geometry,
+        "window_dpi_scale": sidecar_mod.window_dpi_scale,
+        "activate_window": sidecar_mod.activate_window,
+        "ensure_left_button_released": sidecar_mod.ensure_left_button_released,
+        "win32gui": sidecar_mod.win32gui,
+        "layout_store": sidecar_mod._LAYOUT_SNAPSHOT_STORE,
+        "latest_layout": dict(sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND),
     }
     try:
+        sidecar_mod.win32gui = type(
+            "ForegroundWin32Gui",
+            (),
+            {
+                "GetForegroundWindow": staticmethod(lambda: 1001),
+                "GetAncestor": staticmethod(lambda candidate, _flag: candidate),
+            },
+        )()
+        snapshot = sidecar_mod.win32_ocr_layout.build_layout_snapshot(
+            hwnd=1001,
+            frame_id="compat-menu-frame",
+            capture_mode=sidecar_mod.win32_ocr_layout.CAPTURE_MODE_WINDOW_VISIBLE_SCREEN,
+            image_size=(980, 860),
+            capture_screen_origin=[0, 0],
+            window_rect=geometry,
+            client_rect=[0, 0, 962, 820],
+            client_screen_origin=[9, 32],
+            dpi_scale=1.0,
+            regions=layout_regions,
+            anchors=[],
+            confidence=0.95,
+            executable=True,
+        )
+        sidecar_mod._LAYOUT_SNAPSHOT_STORE = sidecar_mod.win32_ocr_layout.LayoutSnapshotStore()
+        sidecar_mod._LAYOUT_SNAPSHOT_STORE.put(snapshot)
+        sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND.clear()
+        sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND[1001] = snapshot["layout_snapshot_id"]
+        target["layout_snapshot_id"] = snapshot["layout_snapshot_id"]
         sidecar_mod.add_friend_paced_pause = lambda *_args, **_kwargs: 0.0
         sidecar_mod.human_screen_hover = lambda *_args, **_kwargs: {"ok": True}
         sidecar_mod.human_screen_click_in_bounds = lambda *_args, **_kwargs: {"ok": True}
+        sidecar_mod.activate_window = lambda *_args, **_kwargs: None
+        sidecar_mod.ensure_left_button_released = lambda *_args, **_kwargs: None
         sidecar_mod.wait_for_add_friend_dialog_window = lambda **_kwargs: {"ok": True, "hwnd": 2002}
         sidecar_mod.get_window_geometry = lambda hwnd: (_ for _ in ()).throw(RuntimeError("invalid hwnd")) if int(hwnd) == 2002 else dict(geometry)
+        sidecar_mod.get_window_client_geometry = lambda _hwnd: {"left": 0, "top": 0, "right": 962, "bottom": 820, "width": 962, "height": 820, "screen_left": 9, "screen_top": 32}
+        sidecar_mod.window_dpi_scale = lambda _hwnd: 1.0
         sidecar_mod.capture_wechat_window_visible_screen = lambda hwnd, **_kwargs: (screenshot, f"capture_{hwnd}.png")
         sidecar_mod.draw_add_friend_screen_annotation = lambda *_args, **_kwargs: "annotated.png"
         with tempfile.TemporaryDirectory() as artifact_dir:
@@ -738,7 +1267,12 @@ def test_add_friend_menu_click_handles_stale_dialog_hwnd() -> None:
         assert_true(result.get("readiness", {}).get("dialog_handle_invalid") is True, f"readiness should record stale hwnd: {result}")
     finally:
         for name, value in originals.items():
+            if name in {"layout_store", "latest_layout"}:
+                continue
             setattr(sidecar_mod, name, value)
+        sidecar_mod._LAYOUT_SNAPSHOT_STORE = originals["layout_store"]
+        sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND.clear()
+        sidecar_mod._LATEST_LAYOUT_SNAPSHOT_BY_HWND.update(originals["latest_layout"])
 
 
 def test_add_friend_uses_serialized_human_pacing() -> None:
@@ -1003,7 +1537,7 @@ def test_parse_messages_classifies_wide_right_bubbles_as_self() -> None:
     assert_true(len(messages) == 1, f"wide right bubble lines should stay merged: {messages}")
     assert_true(messages[0]["sender"] == "self", f"wide right bubble should be self: {messages}")
     assert_true(
-        classify_message_side(items[0], width=980) == "self",
+        _dynamic_message_side(items[0], (980, 860)) == "self",
         "left-edge cue should classify long self bubbles even when center is near threshold",
     )
 
@@ -1020,7 +1554,7 @@ def test_parse_messages_classifies_light_and_dark_left_bubbles_as_non_self() -> 
         "center_y": 255.5,
     }
     assert_true(
-        classify_message_side(light_peer, width=980) != "self",
+        _dynamic_message_side(light_peer, (980, 860)) != "self",
         "light left-side peer text must not become self only because its left crosses the old threshold",
     )
     light_messages = parse_messages_from_ocr([light_peer], (980, 860), target="CJWIN01")
@@ -1054,7 +1588,7 @@ def test_parse_messages_classifies_light_and_dark_left_bubbles_as_non_self() -> 
         },
     ]
     assert_true(
-        classify_message_side(dark_peer_items[0], width=964) != "self",
+        _dynamic_message_side(dark_peer_items[0], (964, 852)) != "self",
         "dark left-side peer text must not become self only because its left crosses the old threshold",
     )
     dark_messages = parse_messages_from_ocr(dark_peer_items, (964, 852), target="dark-mode-peer")
@@ -1075,7 +1609,7 @@ def test_parse_messages_classifies_light_and_dark_right_bubbles_as_self() -> Non
         "center_x": 793,
         "center_y": 186,
     }
-    assert_true(classify_message_side(light_self, width=980) == "self", "light right-side self bubble should stay self")
+    assert_true(_dynamic_message_side(light_self, (980, 860)) == "self", "light right-side self bubble should stay self")
     light_messages = parse_messages_from_ocr([light_self], (980, 860), target="CJWIN01")
     assert_true(light_messages and light_messages[0]["sender"] == "self", f"light self bubble should be self: {light_messages}")
     assert_true(
@@ -1093,7 +1627,7 @@ def test_parse_messages_classifies_light_and_dark_right_bubbles_as_self() -> Non
         "center_x": 738,
         "center_y": 466,
     }
-    assert_true(classify_message_side(dark_self, width=964) == "self", "dark right-side self bubble should stay self")
+    assert_true(_dynamic_message_side(dark_self, (964, 852)) == "self", "dark right-side self bubble should stay self")
     dark_messages = parse_messages_from_ocr([dark_self], (964, 852), target="dark-mode-peer")
     assert_true(dark_messages and dark_messages[0]["sender"] == "self", f"dark self bubble should be self: {dark_messages}")
     assert_true(
@@ -1114,7 +1648,7 @@ def test_parse_messages_does_not_let_role_v2_leak_input_or_cross_bubble_state() 
         "center_y": 704,
     }
     assert_true(
-        classify_message_side(draft_like, width=980) != "self",
+        _dynamic_message_side(draft_like, (980, 860)) != "self",
         "wide input draft text must not be self without right-side text start alignment",
     )
     draft_messages = parse_messages_from_ocr([draft_like], (980, 860), target="draft-guard")
@@ -1223,6 +1757,7 @@ def test_messages_frame_reuses_screenshot_and_falls_back_to_same_frame_title_roi
         "messages": [],
         "visible_untranscribed_voice": {"detected": False},
     }
+    _register_compat_image_layout(sidecar_mod, image, hwnd=101)
     with patch.object(sidecar_mod, "capture_message_history_snapshots", return_value=[snapshot]), patch.object(
         sidecar_mod,
         "get_window_geometry",
@@ -1250,6 +1785,127 @@ def test_messages_frame_reuses_screenshot_and_falls_back_to_same_frame_title_roi
     assert_true(capture.call_count == 0, "target confirmation must not capture a second image")
 
 
+def test_send_fact_roi_message_miss_falls_back_on_same_frame() -> None:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    image = Image.new("RGB", (980, 860), "white")
+    _register_compat_image_layout(sidecar_mod, image, hwnd=101)
+    geometry = {
+        "left": 0,
+        "top": 0,
+        "right": 980,
+        "bottom": 860,
+        "width": 980,
+        "height": 860,
+    }
+    message = {
+        "id": "customer-1",
+        "type": "text",
+        "message_type": "text",
+        "sender": "customer",
+        "sender_role": "customer",
+        "content": "想看十万左右的车",
+        "bubble_rect": [410, 200, 650, 240],
+        "avatar_alignment": {"role": "customer", "confirmed": True},
+    }
+    layout_evidence = {
+        "ok": True,
+        "message_viewport_bounds": [382, 86, 980, 679],
+    }
+    expected_guard = sidecar_mod.build_send_context_guard(
+        sidecar_mod.build_message_observations_v3([message]),
+        screenshot=image,
+        layout_evidence=layout_evidence,
+    )
+    calls = {"full_images": []}
+
+    def parse_messages(items, *_args, **_kwargs):
+        return [message] if items and items[0].get("source") == "full" else []
+
+    def full_ocr(frame, *_args, **_kwargs):
+        calls["full_images"].append(frame)
+        return [{"source": "full"}]
+
+    with patch.object(
+        sidecar_mod,
+        "run_ocr_for_chat_fact_frame",
+        return_value=(
+            [{"source": "roi"}],
+            {
+                "source": "chat_fact_roi",
+                "regions": [
+                    "chat_header_bounds",
+                    "message_viewport_bounds",
+                    "input_bounds",
+                ],
+                "ocr_call_count": 3,
+            },
+        ),
+    ), patch.object(sidecar_mod, "run_ocr_traced", side_effect=full_ocr), patch.object(
+        sidecar_mod,
+        "validate_active_send_target",
+        return_value={
+            "ok": True,
+            "reason": "target_confirmed",
+            "confirmation_confidence": "active_title_strict",
+            "geometry": geometry,
+        },
+    ), patch.object(sidecar_mod, "active_send_guard_is_strong", return_value=True), patch.object(
+        sidecar_mod,
+        "get_window_geometry",
+        return_value=geometry,
+    ), patch.object(
+        sidecar_mod,
+        "parse_current_chat_frame_messages",
+        side_effect=parse_messages,
+    ), patch.object(
+        sidecar_mod,
+        "basic_chat_layout_evidence",
+        return_value=layout_evidence,
+    ), patch.object(
+        sidecar_mod,
+        "input_text_region_state",
+        return_value={"has_visible_text": False},
+    ):
+        snapshot = sidecar_mod.build_send_fact_snapshot_from_frame(
+            101,
+            target="CJTEST01",
+            text="AI回复",
+            exact=False,
+            artifact_dir=None,
+            label="compat_same_frame_fallback",
+            screenshot=image,
+            screenshot_path="same-frame.png",
+            expected_context_guard=expected_guard,
+        )
+
+    assert_true(snapshot.get("message_count") == 1, f"full OCR should recover the missing row: {snapshot}")
+    assert_true(calls["full_images"] == [image], f"fallback must reuse the exact same image: {calls}")
+    plan = snapshot.get("ocr_plan") or {}
+    assert_true(plan.get("source") == "full_fallback", f"fallback source missing: {plan}")
+    assert_true(
+        plan.get("fallback_reason") == "message_context_evidence_insufficient",
+        f"message evidence reason missing: {plan}",
+    )
+
+
+def test_input_text_detection_bounds_excludes_toolbar_from_click_surface() -> None:
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    image = Image.new("RGB", (980, 860), "white")
+    snapshot = _register_compat_image_layout(sidecar_mod, image, hwnd=101)
+    click_bounds = sidecar_mod.win32_ocr_layout.required_region(
+        snapshot,
+        "input_bounds",
+    )
+    text_bounds = sidecar_mod.win32_ocr_layout.input_text_detection_bounds(
+        snapshot
+    )
+
+    assert_true(text_bounds[0] > click_bounds[0], f"left inset missing: {(click_bounds, text_bounds)}")
+    assert_true(text_bounds[2] < click_bounds[2], f"right inset missing: {(click_bounds, text_bounds)}")
+    assert_true(text_bounds[3] < click_bounds[3], f"toolbar exclusion missing: {(click_bounds, text_bounds)}")
+    assert_true(click_bounds == snapshot["input_bounds"], "text detection must not shrink the click surface")
+
+
 def test_reused_frame_skips_title_roi_when_full_ocr_already_matches() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     image = Image.new("RGB", (965, 852), (247, 247, 247))
@@ -1257,6 +1913,7 @@ def test_reused_frame_skips_title_roi_when_full_ocr_already_matches() -> None:
         make_ocr_item("DEMO1234 Contact", 430, 48, 650, 78),
         make_ocr_item("发送", 870, 790, 930, 820),
     ]
+    _register_compat_image_layout(sidecar_mod, image, hwnd=101)
     with patch.object(
         sidecar_mod,
         "get_window_geometry",
@@ -1287,6 +1944,7 @@ def test_reused_frame_title_roi_still_blocks_wrong_target() -> None:
     image = Image.new("RGB", (965, 852), (247, 247, 247))
     full_items = [make_ocr_item("发送", 870, 790, 930, 820)]
     wrong_title_items = [make_ocr_item("Another Contact", 430, 48, 560, 78)]
+    _register_compat_image_layout(sidecar_mod, image, hwnd=101)
     with patch.object(
         sidecar_mod,
         "get_window_geometry",
@@ -1315,6 +1973,7 @@ def test_reused_frame_title_roi_still_blocks_wrong_target() -> None:
 def test_voice_prepare_frame_blocks_action_when_target_is_wrong() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     image = Image.new("RGB", (965, 852), (247, 247, 247))
+    _register_compat_image_layout(sidecar_mod, image, hwnd=101)
     guard = {"ok": False, "online": True, "reason": "target_title_not_confirmed"}
     with patch.object(sidecar_mod, "capture_wechat", return_value=(image, "voice_before.png")) as capture, patch.object(
         sidecar_mod,
@@ -1445,27 +2104,23 @@ def test_send_geometry_guard() -> None:
     unsafe = {"width": 650, "height": 1100}
     safe = {"width": 801, "height": 1149}
     assert_true(validate_send_geometry(unsafe)["ok"] is False, "small WeChat window should be blocked")
-    points = calculate_send_points(safe)
-    assert_true(points["ok"] is True, f"safe geometry should produce points: {points}")
-    assert_true(points["input_point"][1] > 900, f"input point should stay in text area: {points}")
-    assert_true(points["send_point"][1] > 1000, f"send point should stay near send button: {points}")
+    validation = validate_send_geometry(safe)
+    assert_true(validation["ok"] is True, f"safe geometry should pass validation: {validation}")
+    assert_true("input_point" not in validation and "send_point" not in validation, f"geometry guard must not plan fixed clicks: {validation}")
 
 
-def test_send_and_input_points_use_candidate_pools() -> None:
-    geometry = {"width": 980, "height": 860}
-    points = calculate_send_points(geometry)
-    input_candidates = points.get("input_candidate_points") or []
-    send_candidates = points.get("send_candidate_points") or []
-    assert_true(len(input_candidates) >= 10, f"input click should expose a candidate pool: {input_candidates}")
-    assert_true(len(send_candidates) >= 10, f"send click should expose a candidate pool: {send_candidates}")
-    assert_true(
-        len(set(tuple(point) for point in input_click_candidate_points(geometry))) >= 10,
-        "input candidate points should be distinct",
-    )
-    assert_true(
-        len(set(tuple(point) for point in send_click_candidate_points(geometry))) >= 10,
-        "send candidate points should be distinct",
-    )
+def test_send_and_input_regions_come_from_current_layout_snapshot() -> None:
+    import apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar as sidecar_mod
+
+    first = _compat_layout_snapshot((980, 860))
+    second = _compat_layout_snapshot((1470, 1032))
+    first_input = sidecar_mod.win32_ocr_layout.required_region(first, "input_bounds")
+    second_input = sidecar_mod.win32_ocr_layout.required_region(second, "input_bounds")
+    assert_true(first_input != second_input, f"input region must follow current frame geometry: {(first_input, second_input)}")
+    for current, bounds in ((first, first_input), (second, second_input)):
+        sidebar = sidecar_mod.win32_ocr_layout.required_region(current, "sidebar_bounds")
+        assert_true(bounds[0] >= sidebar[2], f"dynamic input region overlaps sidebar: {(bounds, sidebar)}")
+        assert_true(bounds[2] <= current["image_width"] and bounds[3] <= current["image_height"], f"dynamic input region exceeds frame: {bounds}")
 
 
 def test_client_click_surface_jitter_has_enough_entropy() -> None:
@@ -1482,7 +2137,10 @@ def test_client_click_surface_jitter_has_enough_entropy() -> None:
         surface_points = [jitter_client_click_surface_point(1001, 637, 715) for _ in range(80)]
         finals = [tuple(item[:2]) for item in surface_points]
         roles = {str(item[2].get("role") or "") for item in surface_points}
-        assert_true("input_area" in roles, f"input-area click surface jitter should classify input clicks: {roles}")
+        assert_true(
+            roles == {"bounded_target"},
+            f"jitter must not infer a privileged click role from legacy pixel coordinates: {roles}",
+        )
         assert_true(len(set(finals)) >= 18, f"surface jitter should protect fixed caller points: {len(set(finals))}")
         assert_true(all(item[2].get("original") == [637, 715] for item in surface_points), "surface jitter should keep original point in metadata")
     finally:
@@ -1785,7 +2443,11 @@ def test_voice_transcribe_visual_self_voice_bubble_anchor_when_ocr_misses_durati
     bounds = anchor.get("click_bounds") or []
     detected = anchor.get("item") or {}
     assert_true(detected.get("left") <= 772 and detected.get("right") >= 880, f"visual detection should cover the green voice bubble: {anchor}")
-    assert_true(772 <= bounds[0] < bounds[2] <= 880, f"safe click bounds should stay inside the green voice bubble: {anchor}")
+    detected = anchor.get("item") or {}
+    assert_true(
+        int(detected.get("left") or 0) <= bounds[0] < bounds[2] <= int(detected.get("right") or 0),
+        f"safe click bounds should stay inside the currently detected green voice bubble: {anchor}",
+    )
     combined = find_voice_context_menu_anchor_target(image, [], image_size)
     assert_true(combined is not None, "combined context anchor finder should fall back to visual self voice bubble")
 
@@ -1963,8 +2625,16 @@ def test_input_fast_visual_confirm_keeps_before_ocr_and_skips_after_ocr() -> Non
     }
     calls = {"capture": [], "ocr": 0, "region": [], "click": 0}
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    roi_bounds = sidecar_mod.input_text_region_bounds(geometry)
+    layout_snapshot = _compat_layout_snapshot((980, 860))
+    click_bounds = tuple(layout_snapshot["input_bounds"])
+    roi_bounds = tuple(
+        sidecar_mod.win32_ocr_layout.input_text_detection_bounds(layout_snapshot)
+    )
     roi_size = (roi_bounds[2] - roi_bounds[0], roi_bounds[3] - roi_bounds[1])
+    assert_true(
+        roi_bounds[3] < click_bounds[3],
+        f"draft OCR must stop above the bottom toolbar: {(roi_bounds, click_bounds)}",
+    )
     try:
         os.environ["WECHAT_WIN32_OCR_INPUT_FAST_VISUAL_CONFIRM"] = "1"
         os.environ["WECHAT_WIN32_OCR_INPUT_CONFIRM_ROI_OCR"] = "1"
@@ -1975,7 +2645,9 @@ def test_input_fast_visual_confirm_keeps_before_ocr_and_skips_after_ocr() -> Non
 
         def fake_capture(_hwnd, artifact_dir=None, label="capture"):
             calls["capture"].append(label)
-            return Image.new("RGB", (980, 860), "white"), f"{label}.png"
+            image = Image.new("RGB", (980, 860), "white")
+            _register_compat_image_layout(sidecar_mod, image, hwnd=int(_hwnd))
+            return image, f"{label}.png"
 
         def fake_run_ocr(_screenshot):
             calls["ocr"] += 1
@@ -1990,6 +2662,7 @@ def test_input_fast_visual_confirm_keeps_before_ocr_and_skips_after_ocr() -> Non
                     "dark_ratio": 0.001,
                     "reason": "input_region_blank",
                     "bounds": list(roi_bounds),
+                    "click_bounds": list(click_bounds),
                 }
             return {
                 "has_visible_text": True,
@@ -1997,6 +2670,7 @@ def test_input_fast_visual_confirm_keeps_before_ocr_and_skips_after_ocr() -> Non
                 "dark_ratio": 0.025,
                 "reason": "ocr_or_dark_pixels",
                 "bounds": list(roi_bounds),
+                "click_bounds": list(click_bounds),
             }
 
         def fake_clear(_hwnd, *, points, geometry, before_state, artifact_dir=None, attempt=1):
@@ -2084,7 +2758,11 @@ def test_input_after_roi_confirmation_uses_input_region_ocr_without_full_ocr() -
         "time_sleep": sidecar_mod.time.sleep,
     }
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    roi_bounds = sidecar_mod.input_text_region_bounds(geometry)
+    roi_bounds = tuple(
+        sidecar_mod.win32_ocr_layout.input_text_detection_bounds(
+            _compat_layout_snapshot((980, 860))
+        )
+    )
     roi_size = (roi_bounds[2] - roi_bounds[0], roi_bounds[3] - roi_bounds[1])
     calls: dict[str, object] = {"ocr_sizes": [], "click": 0}
     try:
@@ -2094,7 +2772,12 @@ def test_input_after_roi_confirmation_uses_input_region_ocr_without_full_ocr() -
         sidecar_mod.activate_window = lambda *_args, **_kwargs: True
         sidecar_mod.time.sleep = lambda _seconds: None
         sidecar_mod.recover_send_window_guard = lambda *_args, **_kwargs: {"ok": True, "reason": "window_valid"}
-        sidecar_mod.capture_wechat = lambda _hwnd, artifact_dir=None, label="capture": (Image.new("RGB", (980, 860), "white"), f"{label}.png")
+        def fake_capture(_hwnd, artifact_dir=None, label="capture"):
+            image = Image.new("RGB", (980, 860), "white")
+            _register_compat_image_layout(sidecar_mod, image, hwnd=int(_hwnd))
+            return image, f"{label}.png"
+
+        sidecar_mod.capture_wechat = fake_capture
 
         def fake_run_ocr(image):
             sizes = calls["ocr_sizes"]
@@ -2178,7 +2861,11 @@ def test_input_after_roi_confirmation_falls_back_to_full_ocr_when_token_missing(
         "time_sleep": sidecar_mod.time.sleep,
     }
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    roi_bounds = sidecar_mod.input_text_region_bounds(geometry)
+    roi_bounds = tuple(
+        sidecar_mod.win32_ocr_layout.input_text_detection_bounds(
+            _compat_layout_snapshot((980, 860))
+        )
+    )
     roi_size = (roi_bounds[2] - roi_bounds[0], roi_bounds[3] - roi_bounds[1])
     calls: dict[str, object] = {"ocr_sizes": [], "full_calls": 0, "click": 0}
     try:
@@ -2188,7 +2875,12 @@ def test_input_after_roi_confirmation_falls_back_to_full_ocr_when_token_missing(
         sidecar_mod.activate_window = lambda *_args, **_kwargs: True
         sidecar_mod.time.sleep = lambda _seconds: None
         sidecar_mod.recover_send_window_guard = lambda *_args, **_kwargs: {"ok": True, "reason": "window_valid"}
-        sidecar_mod.capture_wechat = lambda _hwnd, artifact_dir=None, label="capture": (Image.new("RGB", (980, 860), "white"), f"{label}.png")
+        def fake_capture(_hwnd, artifact_dir=None, label="capture"):
+            image = Image.new("RGB", (980, 860), "white")
+            _register_compat_image_layout(sidecar_mod, image, hwnd=int(_hwnd))
+            return image, f"{label}.png"
+
+        sidecar_mod.capture_wechat = fake_capture
 
         def fake_run_ocr(image):
             sizes = calls["ocr_sizes"]
@@ -2288,15 +2980,13 @@ def test_input_region_soft_blank_noise_allows_post_clear_progress() -> None:
     )
 
 
-def test_input_area_token_confirmation_excludes_recent_chat_bubble() -> None:
-    geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    recent_chat_bubble = {"left": 425, "top": 615, "right": 610, "bottom": 655}
-    draft_text = {"left": 405, "top": 705, "right": 610, "bottom": 735}
-    assert_true(
-        rect_in_input_area(recent_chat_bubble, geometry) is False,
-        "recent lower chat bubble must not confirm input text",
-    )
-    assert_true(rect_in_input_area(draft_text, geometry) is True, "draft text inside input area should confirm")
+def test_dynamic_input_region_excludes_message_viewport() -> None:
+    import apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar as sidecar_mod
+
+    current = _compat_layout_snapshot((980, 860))
+    viewport = sidecar_mod.win32_ocr_layout.required_region(current, "message_viewport_bounds")
+    input_bounds = sidecar_mod.win32_ocr_layout.required_region(current, "input_bounds")
+    assert_true(viewport[3] <= input_bounds[1], f"message viewport overlaps dynamic input region: {(viewport, input_bounds)}")
 
 
 
@@ -2370,15 +3060,16 @@ def test_wechat_rpa_lock_recovers_stale_lock_and_times_out_on_live_lock() -> Non
 
 
 def test_uia_control_selection_prefers_chatbox() -> None:
-    geometry = {"left": 0, "top": 0, "width": 801, "height": 1149}
-    edit = FakeControl(name="", control_type="EditControl", rect=FakeRect(345, 970, 770, 1085))
-    search = FakeControl(name="搜索", control_type="EditControl", rect=FakeRect(95, 55, 275, 90))
-    send = FakeControl(name="发送", control_type="ButtonControl", rect=FakeRect(690, 1082, 766, 1125))
-    attach = FakeControl(name="文件", control_type="ButtonControl", rect=FakeRect(440, 1082, 475, 1125))
-    assert_true(rect_in_input_area({"left": 345, "top": 970, "right": 770, "bottom": 1085}, geometry), "chat edit should be inside input area")
-    assert_true(rect_in_input_toolbar({"left": 690, "top": 1082, "right": 766, "bottom": 1125}, geometry), "send button should be inside toolbar")
-    assert_true(select_uia_edit_control([search, edit], geometry) is edit, "chat edit should beat search box")
-    assert_true(select_uia_send_button([attach, send], geometry) is send, "send button should be selected by name")
+    snapshot = _compat_layout_snapshot((801, 1149))
+    screen_input_bounds = list(snapshot["input_bounds"])
+    sidebar_header = list(snapshot["sidebar_header_bounds"])
+    input_left, input_top, input_right, input_bottom = screen_input_bounds
+    edit = FakeControl(name="", control_type="EditControl", rect=FakeRect(input_left + 20, input_top + 12, input_right - 20, input_bottom - 28))
+    search = FakeControl(name="搜索", control_type="EditControl", rect=FakeRect(sidebar_header[0] + 8, sidebar_header[1] + 8, sidebar_header[2] - 8, sidebar_header[3] - 8))
+    send = FakeControl(name="发送", control_type="ButtonControl", rect=FakeRect(input_right - 96, input_bottom - 34, input_right - 18, input_bottom - 8))
+    attach = FakeControl(name="文件", control_type="ButtonControl", rect=FakeRect(input_left + 12, input_bottom - 34, input_left + 48, input_bottom - 8))
+    assert_true(select_uia_edit_control([search, edit], screen_input_bounds) is edit, "chat edit should beat search box")
+    assert_true(select_uia_send_button([attach, send], screen_input_bounds) is send, "send button should be selected by name")
 
 
 def test_startup_capability_decision() -> None:
@@ -3033,28 +3724,22 @@ def test_preflight_uses_interactive_status_probe() -> None:
 
 
 def test_adaptive_window_points() -> None:
-    compact = {"width": 760, "height": 780}
-    wide = {"width": 1600, "height": 980}
-    compact_search = search_box_point_for_geometry(compact)
-    wide_search = search_box_point_for_geometry(wide)
-    compact_session_x = session_click_x_for_geometry(compact)
-    wide_session_x = session_click_x_for_geometry(wide)
-    assert_true(90 <= compact_search[0] <= 170, f"compact search x should stay in sidebar area: {compact_search}")
-    assert_true(90 <= wide_search[0] <= 170, f"wide search x should stay in sidebar area: {wide_search}")
-    focus_980 = sidebar_search_input_focus_point_for_geometry({"width": 980, "height": 860})
-    anchor_980 = search_box_point_for_geometry({"width": 980, "height": 860})
-    assert_true(focus_980[0] >= anchor_980[0] + 42, f"search focus point should avoid the left search icon/placeholder edge: {(anchor_980, focus_980)}")
-    assert_true(164 <= focus_980[0] <= 218 and 48 <= focus_980[1] <= 90, f"search focus point should land in the editable sidebar search area: {focus_980}")
-    assert_true(compact_session_x <= 330, f"compact session click x should stay inside session list: {compact_session_x}")
-    assert_true(wide_session_x <= 330, f"wide session click x should stay inside session list: {wide_session_x}")
-    assert_true(chat_header_cutoff_y(780) >= 90, "header cutoff should respect baseline minimum")
-    assert_true(chat_header_cutoff_y(1400) <= 150, "header cutoff should be capped for large windows")
+    for width, height in ((760, 780), (1600, 980), (1920, 1080), (2560, 1440)):
+        result = _compat_layout_regions(width, height)
+        regions = result["regions"]
+        sidebar = regions["sidebar_bounds"]
+        header = regions["sidebar_header_bounds"]
+        sessions = regions["session_list_bounds"]
+        assert_true(sidebar[0] < sidebar[2], f"sidebar must be discovered from pixels: {result}")
+        assert_true(header[0] >= sidebar[0] and header[2] <= sidebar[2], f"header must stay in sidebar: {result}")
+        assert_true(sessions[1] == header[3], f"session list must begin at discovered header edge: {result}")
+        assert_true(sessions[3] == height, f"session list must extend to current frame bottom: {result}")
 
 
 def test_session_match_and_click_x() -> None:
     geometry = {"width": 980, "height": 860}
-    default_x = session_click_x_for_geometry(geometry)
-    session = {"name": "文件传输助手", "left": 152, "right": 276, "center_y": 292}
+    session = {"name": "文件传输助手", "left": 152, "right": 276, "top": 260, "bottom": 324, "center_y": 292}
+    default_x = int((session["left"] + session["right"]) / 2)
     click_x = session_row_click_x(session, geometry, default_x=default_x)
     assert_true(170 <= click_x <= 352, f"session click should stay inside sidebar: {click_x}")
     assert_true(session_name_matches("文件传输助手", "文件传输助手", exact=True), "exact match should pass")
@@ -3068,15 +3753,23 @@ def test_session_match_and_click_x() -> None:
 
 def test_session_click_candidate_points_spread_across_row() -> None:
     geometry = {"width": 785, "height": 688}
-    session = {"name": "新数据测试", "left": 154, "right": 247, "center_y": 128}
-    points = session_row_click_candidate_points(session, geometry, default_x=session_click_x_for_geometry(geometry))
+    session = {
+        "name": "新数据测试",
+        "left": 154,
+        "right": 247,
+        "top": 88,
+        "bottom": 168,
+        "center_y": 128,
+        "click_bounds": [154, 88, 247, 168],
+    }
+    points = session_row_click_candidate_points(session, geometry, default_x=200)
     assert_true(len(points) >= 10, f"session row should expose at least 10 click candidates: {points}")
     assert_true(len(set(points)) >= 10, f"candidate points should be distinct: {points}")
     xs = [point[0] for point in points]
     ys = [point[1] for point in points]
     assert_true(max(xs) - min(xs) >= 34, f"candidate x spread should avoid fixed-pixel clicks: {points}")
     assert_true(max(ys) - min(ys) >= 18, f"candidate y spread should avoid fixed-line clicks: {points}")
-    assert_true(all(92 <= x <= 180 and 88 <= y <= 670 for x, y in points), f"points must stay inside avatar/left-title row zone: {points}")
+    assert_true(all(154 <= x <= 247 and 88 <= y <= 670 for x, y in points), f"points must stay inside the current OCR row bounds: {points}")
 
 
 def test_active_chat_matches_file_transfer_alias() -> None:
@@ -3089,7 +3782,7 @@ def test_active_chat_matches_file_transfer_alias() -> None:
 
 def test_active_chat_matches_wrapped_title_text() -> None:
     items = [
-        {"text": "与文件传输助手的聊天", "confidence": 0.99, "left": 420, "right": 705, "top": 108, "bottom": 144, "center_x": 562, "center_y": 126},
+        {"text": "与文件传输助手的聊天", "confidence": 0.99, "left": 420, "right": 705, "top": 66, "bottom": 96, "center_x": 562, "center_y": 81},
     ]
     ok = active_chat_matches(items, (980, 860), target="文件传输助手", exact=True)
     assert_true(ok, "wrapped title text should match exact target")
@@ -3192,7 +3885,13 @@ def test_active_chat_matches_real_981_title_left_edge() -> None:
         },
     ]
     assert_true(
-        active_chat_matches(items, (981, 860), target="许聪", exact=True),
+        active_chat_matches(
+            items,
+            (981, 860),
+            target="许聪",
+            exact=True,
+            layout_snapshot=_compat_layout_snapshot((981, 860), sidebar_edge=350),
+        ),
         "real 981px WeChat header title near the body split should confirm active chat",
     )
 
@@ -3231,7 +3930,7 @@ def test_quick_login_auto_enter_uses_human_client_click() -> None:
         sidecar_mod.capture_wechat = lambda hwnd, artifact_dir=None, label="quick_login_probe": (screenshot, "quick.png")
         sidecar_mod.run_ocr = lambda image: list(items)
         sidecar_mod.get_window_geometry = lambda hwnd: geometry
-        sidecar_mod.human_client_click = lambda hwnd, x, y: calls.append((int(hwnd), int(x), int(y)))
+        sidecar_mod.human_client_click = lambda hwnd, x, y, **_kwargs: calls.append((int(hwnd), int(x), int(y)))
         sidecar_mod.humanized_action_sleep = lambda _min_ms, _max_ms: None
         result = sidecar_mod.ensure_quick_login_if_available(2002, auto_enter=True)
         assert_true(result.get("attempted") is True, f"quick login should be clicked: {result}")
@@ -3280,10 +3979,14 @@ def test_blocking_screen_detects_wechat_storage_full_dialog() -> None:
 
 def test_service_subview_back_target_detection() -> None:
     items = [
-        {"text": "<服务号", "confidence": 0.99, "left": 104, "right": 188, "top": 112, "bottom": 144, "center_x": 146, "center_y": 128},
+        {"text": "<服务号", "confidence": 0.99, "left": 104, "right": 188, "top": 62, "bottom": 92, "center_x": 146, "center_y": 77},
         {"text": "丰巢", "confidence": 0.99, "left": 154, "right": 204, "top": 162, "bottom": 188, "center_x": 179, "center_y": 175},
     ]
-    point = detect_session_subview_back_target(items, (981, 860))
+    point = detect_session_subview_back_target(
+        items,
+        (981, 860),
+        layout_snapshot=_compat_layout_snapshot((981, 860)),
+    )
     assert_true(isinstance(point, dict), f"service subview back point should be detected: {point}")
     assert_true(70 <= int(point.get("x") or 0) <= 170, f"back x should stay in sidebar header: {point}")
 
@@ -3291,13 +3994,21 @@ def test_service_subview_back_target_detection() -> None:
 def test_service_container_wrong_target_is_hard_stop() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     items = [
-        {"text": "<服务号", "confidence": 0.99, "left": 104, "right": 188, "top": 112, "bottom": 144, "center_x": 146, "center_y": 128},
+        {"text": "<服务号", "confidence": 0.99, "left": 104, "right": 188, "top": 62, "bottom": 92, "center_x": 146, "center_y": 77},
         {"text": "丰巢", "confidence": 0.99, "left": 154, "right": 204, "top": 162, "bottom": 188, "center_x": 179, "center_y": 175},
     ]
-    probe = sidecar_mod.active_service_container_wrong_target(items, (981, 860), target="文件传输助手")
+    service_layout = _compat_layout_snapshot((981, 860))
+    probe = sidecar_mod.active_service_container_wrong_target(
+        items,
+        (981, 860),
+        target="文件传输助手",
+        layout_snapshot=service_layout,
+    )
     assert_true(probe.get("detected") is True, f"service container page should be detected as wrong target: {probe}")
+    surface_image = Image.new("RGB", (981, 860), "white")
+    _register_compat_image_layout(sidecar_mod, surface_image)
     surface = sidecar_mod.target_switch_surface_state(
-        Image.new("RGB", (981, 860), "white"),
+        surface_image,
         items,
         geometry={"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860},
         target="文件传输助手",
@@ -3316,7 +4027,12 @@ def test_service_container_visible_sidebar_row_is_not_hard_stop() -> None:
         {"text": "服务号", "confidence": 0.99, "left": 96, "right": 166, "top": 202, "bottom": 232, "center_x": 131, "center_y": 217},
         {"text": "发送", "confidence": 0.99, "left": 914, "right": 956, "top": 792, "bottom": 822, "center_x": 935, "center_y": 807},
     ]
-    probe = sidecar_mod.active_service_container_wrong_target(items, (981, 860), target="文件传输助手")
+    probe = sidecar_mod.active_service_container_wrong_target(
+        items,
+        (981, 860),
+        target="文件传输助手",
+        layout_snapshot=_compat_layout_snapshot((981, 860)),
+    )
     assert_true(probe.get("detected") is False, f"normal sidebar service row must not hard-stop: {probe}")
 
 
@@ -3325,7 +4041,7 @@ def test_validate_active_send_target_blocks_service_container_wrong_target() -> 
     screenshot = Image.new("RGB", (981, 860), "white")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     service_items = [
-        {"text": "<服务号", "confidence": 0.99, "left": 104, "right": 188, "top": 112, "bottom": 144, "center_x": 146, "center_y": 128},
+        {"text": "<服务号", "confidence": 0.99, "left": 104, "right": 188, "top": 62, "bottom": 92, "center_x": 146, "center_y": 77},
         {"text": "丰巢", "confidence": 0.99, "left": 154, "right": 204, "top": 162, "bottom": 188, "center_x": 179, "center_y": 175},
         {"text": "发送", "confidence": 0.99, "left": 914, "right": 956, "top": 792, "bottom": 822, "center_x": 935, "center_y": 807},
     ]
@@ -3339,6 +4055,7 @@ def test_validate_active_send_target_blocks_service_container_wrong_target() -> 
         "blocking_screen_reason": sidecar_mod.blocking_screen_reason,
     }
     try:
+        _register_compat_image_layout(sidecar_mod, screenshot)
         sidecar_mod.get_window_geometry = lambda _hwnd: dict(geometry)
         sidecar_mod.validate_send_geometry = lambda _geometry: {"ok": True}
         sidecar_mod.capture_wechat = lambda *_args, **_kwargs: (screenshot, "service-container.png")
@@ -3655,6 +4372,9 @@ def test_blind_target_confirmation_uses_sidebar_match_when_title_missing() -> No
         {"text": "周六下午三点到店", "confidence": 0.98, "left": 498, "right": 664, "top": 642, "bottom": 672, "center_x": 581, "center_y": 657},
     ]
     old = os.environ.get("WECHAT_WIN32_OCR_ALLOW_BLIND_FILE_TRANSFER_SEND")
+    sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
+    screenshot = Image.new("RGB", (980, 860), "white")
+    _register_compat_image_layout(sidecar_mod, screenshot)
     os.environ.pop("WECHAT_WIN32_OCR_ALLOW_BLIND_FILE_TRANSFER_SEND", None)
     try:
         default_blocked = blind_target_confirmation_guard(
@@ -3664,6 +4384,7 @@ def test_blind_target_confirmation_uses_sidebar_match_when_title_missing() -> No
             image_size=(980, 860),
             geometry={"width": 980, "height": 860},
             screenshot_path="",
+            screenshot=screenshot,
         )
         assert_true(
             bool(default_blocked.get("ok")) is False,
@@ -3677,6 +4398,7 @@ def test_blind_target_confirmation_uses_sidebar_match_when_title_missing() -> No
             image_size=(980, 860),
             geometry={"width": 980, "height": 860},
             screenshot_path="",
+            screenshot=screenshot,
         )
         assert_true(bool(guard.get("ok")), f"file-transfer blind fallback should pass when explicitly enabled: {guard}")
         assert_true(
@@ -3694,6 +4416,7 @@ def test_blind_target_confirmation_uses_sidebar_match_when_title_missing() -> No
             image_size=(980, 860),
             geometry={"width": 980, "height": 860},
             screenshot_path="",
+            screenshot=screenshot,
         )
         assert_true(bool(blocked.get("ok")) is False, f"non-file-transfer target should not use blind fallback: {blocked}")
     finally:
@@ -3703,12 +4426,13 @@ def test_blind_target_confirmation_uses_sidebar_match_when_title_missing() -> No
             os.environ["WECHAT_WIN32_OCR_ALLOW_BLIND_FILE_TRANSFER_SEND"] = old
 
 
-def test_active_chat_cutoff_extends_above_sidebar_cutoff() -> None:
-    height = 860
-    assert_true(
-        active_chat_title_cutoff_y(height) > chat_header_cutoff_y(height),
-        "active chat title cutoff should be looser than sidebar/message cutoff",
-    )
+def test_chat_regions_follow_structural_layout_boundaries() -> None:
+    current = _compat_layout_snapshot((980, 860))
+    chat_header = current["chat_header_bounds"]
+    viewport = current["message_viewport_bounds"]
+    sidebar_header = current["sidebar_header_bounds"]
+    assert_true(chat_header[3] <= viewport[1], f"chat header must end above message viewport: {(chat_header, viewport)}")
+    assert_true(chat_header[0] >= sidebar_header[2], f"chat header must start after dynamic sidebar: {(chat_header, sidebar_header)}")
 
 
 def test_file_transfer_simulated_inbound_fallback() -> None:
@@ -3789,17 +4513,29 @@ def test_fast_confirmation_still_enqueues_file_transfer_loopback() -> None:
             os.environ["WECHAT_WIN32_OCR_FAST_SEND_CONFIRMATION"] = previous
 
 
-def test_passive_probe_mode_toggle() -> None:
+def test_probe_modes_separate_passive_reads_from_active_business_actions() -> None:
     previous = os.environ.get("WECHAT_WIN32_OCR_PASSIVE_PROBE")
     try:
         os.environ["WECHAT_WIN32_OCR_PASSIVE_PROBE"] = "1"
         assert_true(use_passive_probe_mode("status"), "status should support passive probe mode")
         assert_true(use_passive_probe_mode("capabilities"), "capabilities should support passive probe mode")
+        assert_true(use_passive_probe_mode("calibration-status"), "calibration status must remain passive")
         assert_true(use_passive_probe_mode("sessions"), "sessions should support passive probe mode")
-        assert_true(use_passive_probe_mode("send") is False, "send action should never use passive probe mode")
-        assert_true(use_passive_probe_mode("add-friend-entry-click-plan-windows") is False, "Windows add_friend route should focus WeChat before clicks")
+        for action in (
+            "open-chat",
+            "messages",
+            "voice-transcribe",
+            "recover-render",
+            "send",
+            "add-friend-entry-click-plan-windows",
+        ):
+            assert_true(
+                not use_passive_probe_mode(action),
+                f"{action} must activate the calibrated WeChat HWND before its first UI action",
+            )
+        assert_true(not use_passive_probe_mode("normalize-window"), "startup normalization remains the only interactive window action")
         os.environ["WECHAT_WIN32_OCR_PASSIVE_PROBE"] = "0"
-        assert_true(use_passive_probe_mode("status") is False, "env override should disable passive probe mode")
+        assert_true(use_passive_probe_mode("status"), "status must remain passive even when a stale env override is present")
     finally:
         if previous is None:
             os.environ.pop("WECHAT_WIN32_OCR_PASSIVE_PROBE", None)
@@ -3846,8 +4582,9 @@ def test_rpa_action_pacing_covers_keyboard_mouse_and_window_image_clicks() -> No
     )
     image_click_body = source[source.find("def human_window_image_click") : source.find("def client_to_screen")]
     assert_true(
-        "jitter_window_image_click_surface_point" in image_click_body,
-        "window-image clicks should jitter fixed screenshot coordinates before clicking",
+        "_map_window_image_target" in image_click_body
+        and "layout_snapshot_id" in image_click_body,
+        "window-image clicks should pass through the current layout snapshot coordinate mapper",
     )
     key_body = source[source.find("def key_press") : source.find("def is_wechat_main_window")]
     hotkey_body = source[source.find("def hotkey") : source.find("def key_press")]
@@ -4166,11 +4903,12 @@ def test_auxiliary_wechat_shell_is_blocked() -> None:
     assert_true(chat.get("detected") is False, f"real chat surface should pass: {chat}")
 
 
-def test_normalize_wechat_window_clamps_offscreen_when_size_is_already_safe() -> None:
+def test_normalize_wechat_window_uses_current_monitor_work_area_and_dpi_bucket() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     if not hasattr(sidecar_mod.ctypes, "windll"):
         return
     original_get_window_geometry = sidecar_mod.get_window_geometry
+    original_get_window_client_geometry = sidecar_mod.get_window_client_geometry
     original_win32gui = sidecar_mod.win32gui
     if sidecar_mod.win32gui is None:
         sidecar_mod.win32gui = types.SimpleNamespace(MoveWindow=lambda *_args, **_kwargs: None)
@@ -4182,14 +4920,33 @@ def test_normalize_wechat_window_clamps_offscreen_when_size_is_already_safe() ->
 
     class FakeUser32:
         @staticmethod
-        def GetSystemMetrics(index: int) -> int:
-            return 1920 if index == 0 else 1200
+        def MonitorFromWindow(_hwnd: int, _flags: int) -> int:
+            return 77
+
+        @staticmethod
+        def GetMonitorInfoW(_monitor: int, info_pointer: Any) -> int:
+            info = info_pointer._obj
+            info.rcWork.left = 0
+            info.rcWork.top = 0
+            info.rcWork.right = 1920
+            info.rcWork.bottom = 1200
+            return 1
 
     class FakeWindll:
         user32 = FakeUser32()
 
     def fake_get_window_geometry(_hwnd: int) -> dict[str, int]:
         return dict(geometry_state)
+
+    def fake_get_window_client_geometry(_hwnd: int) -> dict[str, int]:
+        return {
+            "left": int(geometry_state["left"]),
+            "top": int(geometry_state["top"]),
+            "right": int(geometry_state["right"]),
+            "bottom": int(geometry_state["bottom"]),
+            "width": int(geometry_state["width"]),
+            "height": int(geometry_state["height"]),
+        }
 
     def fake_move_window(_hwnd: int, left: int, top: int, width: int, height: int, _repaint: bool) -> None:
         calls.append((left, top, width, height))
@@ -4207,20 +4964,23 @@ def test_normalize_wechat_window_clamps_offscreen_when_size_is_already_safe() ->
     try:
         os.environ.pop("WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN", None)
         sidecar_mod.get_window_geometry = fake_get_window_geometry
+        sidecar_mod.get_window_client_geometry = fake_get_window_client_geometry
         sidecar_mod.win32gui.MoveWindow = fake_move_window
         sidecar_mod.ctypes.windll = FakeWindll()
         result = normalize_wechat_window(1001)
         assert_true(result.get("ok") is True, f"normalization should pass: {result}")
         assert_true(result.get("applied") is True, f"offscreen same-size window must be moved: {result}")
-        assert_true(calls == [(0, 80, 980, 860)], f"unexpected move call: {calls}")
-        assert_true((result.get("after") or {}).get("left") == 0, f"window should be clamped on-screen: {result}")
-        assert_true((result.get("after") or {}).get("top") == 80, f"window should preserve an already safe top: {result}")
+        assert_true(calls == [(12, 12, 800, 852)], f"unexpected move call: {calls}")
+        assert_true((result.get("after") or {}).get("left") == 12, f"window should use monitor-safe left margin: {result}")
+        assert_true((result.get("after") or {}).get("top") == 12, f"window should use monitor-safe top margin: {result}")
+        assert_true((result.get("work_area") or {}).get("source") == "MonitorFromWindow_GetMonitorInfoW", f"window must use its current monitor work area: {result}")
     finally:
         if previous_fixed_origin is None:
             os.environ.pop("WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN", None)
         else:
             os.environ["WECHAT_WIN32_OCR_WINDOW_FIXED_ORIGIN"] = previous_fixed_origin
         sidecar_mod.get_window_geometry = original_get_window_geometry
+        sidecar_mod.get_window_client_geometry = original_get_window_client_geometry
         sidecar_mod.win32gui.MoveWindow = original_move_window
         sidecar_mod.win32gui = original_win32gui
         sidecar_mod.ctypes.windll = original_windll
@@ -4239,7 +4999,6 @@ def test_capabilities_success_exposes_top_level_geometry() -> None:
         "detect_blank_render": sidecar_mod.detect_blank_render,
         "blocking_screen_reason": sidecar_mod.blocking_screen_reason,
         "validate_send_geometry": sidecar_mod.validate_send_geometry,
-        "calculate_send_points": sidecar_mod.calculate_send_points,
         "inspect_uia_send_capability": sidecar_mod.inspect_uia_send_capability,
     }
     try:
@@ -4251,12 +5010,6 @@ def test_capabilities_success_exposes_top_level_geometry() -> None:
         sidecar_mod.detect_blank_render = lambda image, items, geometry=None: {"detected": False}
         sidecar_mod.blocking_screen_reason = lambda items: ""
         sidecar_mod.validate_send_geometry = lambda current: {"ok": True, "reason": "geometry_ok", "geometry": current}
-        sidecar_mod.calculate_send_points = lambda current: {
-            "ok": True,
-            "input_point": [637, 715],
-            "send_point": [918, 816],
-            "geometry": current,
-        }
         sidecar_mod.inspect_uia_send_capability = lambda hwnd, current: {"ok": False, "reason": "uia_unavailable"}
         payload = capabilities_payload(1001, {"passive_probe": True}, artifact_dir=None)
         assert_true(payload.get("ok") is True, f"capabilities should pass: {payload}")
@@ -4757,7 +5510,7 @@ def test_non_retryable_input_failure_detects_focus_loss() -> None:
     assert_true(non_retryable_input_failure(result), f"focus loss must not be retried: {result}")
 
 
-def test_foreground_guard_zero_hwnd_can_degrade_when_enabled() -> None:
+def test_foreground_guard_zero_hwnd_cannot_be_bypassed_by_legacy_env() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     previous = os.environ.get("WECHAT_WIN32_OCR_ALLOW_UNKNOWN_FOREGROUND")
     win32gui_mod = sidecar_mod.win32gui
@@ -4772,8 +5525,8 @@ def test_foreground_guard_zero_hwnd_can_degrade_when_enabled() -> None:
         setattr(win32gui_mod, "GetForegroundWindow", lambda: 0)
         setattr(win32gui_mod, "GetAncestor", lambda _hwnd, _flag: 0)
         result = sidecar_mod.foreground_window_matches_target(1001)
-        assert_true(result.get("ok") is True, f"foreground=0 should degrade to guarded-pass when enabled: {result}")
-        assert_true(str(result.get("reason") or "") == "foreground_unknown_guard_degraded", f"unexpected reason: {result}")
+        assert_true(result.get("ok") is False, f"foreground=0 must never authorize a click: {result}")
+        assert_true(str(result.get("reason") or "") == "foreground_not_wechat_target", f"unexpected reason: {result}")
     finally:
         setattr(win32gui_mod, "GetForegroundWindow", originals["GetForegroundWindow"])
         setattr(win32gui_mod, "GetAncestor", originals["GetAncestor"])
@@ -4816,7 +5569,7 @@ def test_recover_send_window_guard_recovers_foreground_mismatch() -> None:
         "activate_window": sidecar_mod.activate_window,
         "sleep": sidecar_mod.time.sleep,
     }
-    calls = {"guard": 0, "activate": 0, "sleeps": []}
+    calls = {"guard": 0, "activate": 0, "activate_modes": [], "sleeps": []}
     try:
         def fake_guard(_hwnd: int) -> dict[str, object]:
             calls["guard"] += 1
@@ -4824,18 +5577,20 @@ def test_recover_send_window_guard_recovers_foreground_mismatch() -> None:
                 return {"ok": False, "reason": "foreground_not_wechat_target"}
             return {"ok": True, "reason": "window_valid"}
 
-        def fake_activate(_hwnd: int) -> None:
+        def fake_activate(_hwnd: int, *, foreground_only: bool = False) -> None:
             calls["activate"] += 1
+            calls["activate_modes"].append(foreground_only)
 
         sidecar_mod.basic_send_window_guard = fake_guard
         sidecar_mod.activate_window = fake_activate
         sidecar_mod.time.sleep = lambda seconds: calls["sleeps"].append(seconds)
         result = sidecar_mod.recover_send_window_guard(1001, max_attempts=2)
-        assert_true(result.get("ok") is True, f"expected focus recovery success: {result}")
-        assert_true(result.get("focus_recovered") is True, f"expected focus_recovered flag: {result}")
-        assert_true(int(result.get("focus_recovery_attempts") or 0) == 2, f"expected two recovery attempts: {result}")
-        assert_true(calls["activate"] == 2, f"expected two activate calls: {calls}")
-        assert_true(calls["sleeps"] == [0.30, 0.70], f"unexpected bounded recovery delays: {calls}")
+        assert_true(result.get("ok") is True, f"foreground mismatch should recover: {result}")
+        assert_true(calls["guard"] == 3, f"guard must recheck after each recovery attempt: {calls}")
+        assert_true(calls["activate"] == 2, f"focus recovery must be bounded to two attempts: {calls}")
+        assert_true(calls["activate_modes"] == [True, True], f"recovery must stay foreground-only: {calls}")
+        assert_true(len(calls["sleeps"]) == 2, f"each recovery attempt must settle before recheck: {calls}")
+        assert_true(result.get("focus_recovery_attempts") == 2, f"recovery count must be recorded: {result}")
     finally:
         sidecar_mod.basic_send_window_guard = originals["basic_send_window_guard"]
         sidecar_mod.activate_window = originals["activate_window"]
@@ -4860,17 +5615,19 @@ def test_recover_send_window_guard_stops_after_two_failed_attempts() -> None:
             }
 
         sidecar_mod.basic_send_window_guard = fake_guard
-        sidecar_mod.activate_window = lambda _hwnd: calls.__setitem__("activate", calls["activate"] + 1)
+        def fake_activate(_hwnd: int, *, foreground_only: bool = False) -> None:
+            calls["activate"] += 1
+
+        sidecar_mod.activate_window = fake_activate
         sidecar_mod.time.sleep = lambda seconds: calls["sleeps"].append(seconds)
         result = sidecar_mod.recover_send_window_guard(1001, max_attempts=2)
         assert_true(result.get("ok") is False, f"focus recovery must fail closed: {result}")
-        assert_true(result.get("focus_recovered") is False, f"failed recovery must be explicit: {result}")
-        assert_true(int(result.get("focus_recovery_attempts") or 0) == 2, f"recovery must be bounded: {result}")
-        assert_true(calls["guard"] == 3, f"expected initial guard plus two retries: {calls}")
-        assert_true(calls["activate"] == 2, f"expected exactly two activation attempts: {calls}")
-        assert_true(calls["sleeps"] == [0.30, 0.70], f"unexpected bounded recovery delays: {calls}")
+        assert_true(calls["guard"] == 3, f"recovery must stop after two failed attempts: {calls}")
+        assert_true(calls["activate"] == 2, f"focus recovery must be bounded to two attempts: {calls}")
+        assert_true(len(calls["sleeps"]) == 2, f"recovery waits must be bounded: {calls}")
+        assert_true(result.get("focus_recovery_attempts") == 2, f"recovery count must be recorded: {result}")
         foreground = result.get("foreground_window") if isinstance(result.get("foreground_window"), dict) else {}
-        assert_true(foreground.get("title") == "other-3", f"final foreground evidence must be preserved: {result}")
+        assert_true(foreground.get("title") == "other-3", f"latest foreground evidence must be preserved: {result}")
     finally:
         sidecar_mod.basic_send_window_guard = originals["basic_send_window_guard"]
         sidecar_mod.activate_window = originals["activate_window"]
@@ -5009,6 +5766,7 @@ def test_validate_active_send_target_exposes_internal_timing() -> None:
     }
     try:
         os.environ["WECHAT_WIN32_OCR_ACTIVE_SEND_TARGET_ROI_OCR"] = "0"
+        _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
         sidecar_mod.get_window_geometry = lambda _hwnd: dict(geometry)
         sidecar_mod.validate_send_geometry = lambda _geometry: {"ok": True}
         sidecar_mod.capture_wechat = lambda _hwnd, artifact_dir=None, label="": (image, "send_guard.png")
@@ -5016,8 +5774,8 @@ def test_validate_active_send_target_exposes_internal_timing() -> None:
         sidecar_mod.quick_login_like = lambda _items, geometry=None: False
         sidecar_mod.auxiliary_wechat_shell_like = lambda _items, geometry=None: {"detected": False}
         sidecar_mod.blocking_screen_reason = lambda _items: ""
-        sidecar_mod.active_chat_matches = lambda _items, _size, *, target, exact: True
-        sidecar_mod.active_chat_title_evidence = lambda _items, _size, *, target, exact: {
+        sidecar_mod.active_chat_matches = lambda _items, _size, *, target, exact, **_kwargs: True
+        sidecar_mod.active_chat_title_evidence = lambda _items, _size, *, target, exact, **_kwargs: {
             "matched": True,
             "conversation_type": "private",
             "reason": "private_title_confirmed",
@@ -5062,6 +5820,11 @@ def test_validate_active_send_target_accepts_right_panel_roi_without_full_ocr() 
     previous_env = os.environ.get("WECHAT_WIN32_OCR_ACTIVE_SEND_TARGET_ROI_OCR")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    layout_snapshot = _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
+    expected_roi_size = (
+        int(layout_snapshot["input_bounds"][2]) - int(layout_snapshot["chat_header_bounds"][0]),
+        int(layout_snapshot["input_bounds"][3]) - int(layout_snapshot["chat_header_bounds"][1]),
+    )
     calls = {"ocr": []}
     roi_items = [
         {"text": "新数据测试", "left": 172, "top": 58, "right": 260, "bottom": 78, "center_x": 216, "center_y": 68, "confidence": 0.99},
@@ -5088,7 +5851,7 @@ def test_validate_active_send_target_accepts_right_panel_roi_without_full_ocr() 
         sidecar_mod.run_ocr = fake_run_ocr
         result = sidecar_mod.validate_active_send_target(1001, "新数据测试", exact=True)
         assert_true(result.get("ok") is True, f"ROI target confirmation should pass: {result}")
-        assert_true(calls["ocr"] == [(651, 860)], f"ROI path should avoid full screenshot OCR: {calls}")
+        assert_true(calls["ocr"] == [expected_roi_size], f"ROI path should use the dynamic chat panel: {calls}")
         timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
         assert_true(timing.get("validate_active_send_target_ocr_source") == "roi", f"ROI source should be explicit: {timing}")
         assert_true(timing.get("validate_active_send_target_roi_decision") == "accepted", f"ROI decision missing: {timing}")
@@ -5108,6 +5871,11 @@ def test_validate_active_send_target_roi_falls_back_when_surface_is_weak() -> No
     previous_env = os.environ.get("WECHAT_WIN32_OCR_ACTIVE_SEND_TARGET_ROI_OCR")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    layout_snapshot = _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
+    expected_roi_size = (
+        int(layout_snapshot["input_bounds"][2]) - int(layout_snapshot["chat_header_bounds"][0]),
+        int(layout_snapshot["input_bounds"][3]) - int(layout_snapshot["chat_header_bounds"][1]),
+    )
     calls = {"ocr": []}
     roi_items = [
         {"text": "新数据测试", "left": 172, "top": 58, "right": 260, "bottom": 78, "center_x": 216, "center_y": 68, "confidence": 0.99},
@@ -5136,7 +5904,7 @@ def test_validate_active_send_target_roi_falls_back_when_surface_is_weak() -> No
         sidecar_mod.run_ocr = fake_run_ocr
         result = sidecar_mod.validate_active_send_target(1001, "新数据测试", exact=True)
         assert_true(result.get("ok") is True, f"fallback full OCR should confirm target: {result}")
-        assert_true(calls["ocr"] == [(651, 860), (981, 860)], f"weak ROI should fall back to full OCR: {calls}")
+        assert_true(calls["ocr"] == [expected_roi_size, (981, 860)], f"weak dynamic ROI should fall back to full OCR: {calls}")
         timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
         assert_true(timing.get("validate_active_send_target_ocr_source") == "full_fallback", f"fallback source missing: {timing}")
         assert_true(timing.get("validate_active_send_target_roi_decision") == "fallback_uncertain", f"fallback decision missing: {timing}")
@@ -5155,6 +5923,11 @@ def test_validate_active_send_target_roi_rejects_visible_wrong_chat_without_full
     previous_seed = dict(sidecar_mod._TARGET_READY_PREVALIDATION_OCR_SEED)
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    layout_snapshot = _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
+    expected_roi_size = (
+        int(layout_snapshot["input_bounds"][2]) - int(layout_snapshot["chat_header_bounds"][0]),
+        int(layout_snapshot["input_bounds"][3]) - int(layout_snapshot["chat_header_bounds"][1]),
+    )
     calls = {"ocr": []}
     roi_items = [
         {"text": "许聪", "left": 172, "top": 58, "right": 220, "bottom": 78, "center_x": 196, "center_y": 68, "confidence": 0.99},
@@ -5181,7 +5954,7 @@ def test_validate_active_send_target_roi_rejects_visible_wrong_chat_without_full
         result = sidecar_mod.validate_active_send_target(1001, "新数据测试", exact=True)
         assert_true(result.get("ok") is False, f"wrong active chat should stay blocked: {result}")
         assert_true(result.get("reason") == "target_title_not_confirmed", f"wrong target reason should be explicit: {result}")
-        assert_true(calls["ocr"] == [(651, 860)], f"visible wrong chat should not need full OCR fallback: {calls}")
+        assert_true(calls["ocr"] == [expected_roi_size], f"visible wrong chat should not need full OCR fallback: {calls}")
         timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
         assert_true(timing.get("validate_active_send_target_ocr_source") == "roi_rejected", f"ROI reject source missing: {timing}")
         assert_true(timing.get("validate_active_send_target_roi_decision") == "rejected_without_full_fallback", f"ROI reject decision missing: {timing}")
@@ -5205,6 +5978,11 @@ def test_validate_active_send_target_roi_falls_back_on_soft_blocking_text() -> N
     previous_env = os.environ.get("WECHAT_WIN32_OCR_ACTIVE_SEND_TARGET_ROI_OCR")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    layout_snapshot = _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
+    expected_roi_size = (
+        int(layout_snapshot["input_bounds"][2]) - int(layout_snapshot["chat_header_bounds"][0]),
+        int(layout_snapshot["input_bounds"][3]) - int(layout_snapshot["chat_header_bounds"][1]),
+    )
     calls = {"ocr": []}
     roi_items = [
         {"text": "新数据测试", "left": 172, "top": 58, "right": 260, "bottom": 78, "center_x": 216, "center_y": 68, "confidence": 0.99},
@@ -5235,7 +6013,7 @@ def test_validate_active_send_target_roi_falls_back_on_soft_blocking_text() -> N
         sidecar_mod.run_ocr = fake_run_ocr
         result = sidecar_mod.validate_active_send_target(1001, "新数据测试", exact=True)
         assert_true(result.get("ok") is True, f"soft-blocking ROI should require full OCR confirmation: {result}")
-        assert_true(calls["ocr"] == [(651, 860), (981, 860)], f"soft-blocking ROI must not be accepted directly: {calls}")
+        assert_true(calls["ocr"] == [expected_roi_size, (981, 860)], f"soft-blocking ROI must not be accepted directly: {calls}")
         timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
         assert_true(timing.get("validate_active_send_target_roi_soft_blocking_text") is True, f"soft blocking should be auditable: {timing}")
         assert_true(timing.get("validate_active_send_target_ocr_source") == "full_fallback", f"fallback source missing: {timing}")
@@ -5252,6 +6030,7 @@ def test_validate_active_send_target_seeds_only_safe_surface_ocr() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
     ocr_items = [
         {
             "text": "安全验证",
@@ -5303,6 +6082,7 @@ def test_open_chat_reuses_prevalidation_ocr_seed_for_initial_main_list() -> None
     previous_ttl = os.environ.get("WECHAT_WIN32_OCR_TARGET_READY_PREVALIDATION_OCR_SEED_SECONDS")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
     seeded_items = [
         {
             "text": "新数据测试",
@@ -5377,6 +6157,7 @@ def test_prevalidation_ocr_seed_respects_target_and_geometry() -> None:
     previous_ttl = os.environ.get("WECHAT_WIN32_OCR_TARGET_READY_PREVALIDATION_OCR_SEED_SECONDS")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
     ocr_items = [{"text": "新数据测试", "left": 80, "right": 160, "top": 140, "bottom": 166, "center_x": 120, "center_y": 153}]
     previous_state = dict(sidecar_mod._LAST_RPA_ACTION_STATE)
     previous_seed = dict(sidecar_mod._TARGET_READY_PREVALIDATION_OCR_SEED)
@@ -5434,6 +6215,7 @@ def test_open_chat_discards_prevalidation_ocr_seed_for_session_subview() -> None
     previous_ttl = os.environ.get("WECHAT_WIN32_OCR_TARGET_READY_PREVALIDATION_OCR_SEED_SECONDS")
     geometry = {"left": 0, "top": 0, "right": 981, "bottom": 860, "width": 981, "height": 860}
     image = Image.new("RGB", (981, 860), "white")
+    _register_compat_image_layout(sidecar_mod, image, hwnd=1001)
     fallback_items = [{"text": "新数据测试", "left": 80, "right": 160, "top": 140, "bottom": 166, "center_x": 120, "center_y": 153}]
     originals = {
         "get_window_geometry": sidecar_mod.get_window_geometry,
@@ -5566,6 +6348,7 @@ def test_target_ready_switch_validation_cache_respects_target_and_geometry() -> 
 def test_send_payload_uses_single_fresh_baseline_before_typing() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
+    empty_context_guard = _empty_send_context_guard(sidecar_mod)
     originals = {
         "validate_active_send_target": sidecar_mod.validate_active_send_target,
         "recover_send_window_guard": sidecar_mod.recover_send_window_guard,
@@ -5606,12 +6389,8 @@ def test_send_payload_uses_single_fresh_baseline_before_typing() -> None:
                 "validation": pass_validate(),
                 "input_region": {"has_visible_text": False},
                 "matching_self_message_count": 0,
-                "send_context_guard": {
-                    "schema_version": 1,
-                    "sequence": [],
-                    "message_count": 0,
-                    "bottom": None,
-                },
+                "observations": [],
+                "send_context_guard": dict(empty_context_guard),
             }
 
         sidecar_mod.capture_send_fact_snapshot = capture_snapshot
@@ -5641,12 +6420,7 @@ def test_send_payload_uses_single_fresh_baseline_before_typing() -> None:
             target="新数据测试",
             text="您好",
             exact=True,
-            expected_context_guard={
-                "schema_version": 1,
-                "sequence": [],
-                "message_count": 0,
-                "bottom": None,
-            },
+            expected_context_guard=dict(empty_context_guard),
             validated_guard={
                 "ok": True,
                 "online": True,
@@ -5673,6 +6447,7 @@ def test_send_payload_uses_single_fresh_baseline_before_typing() -> None:
 def test_send_payload_exposes_optional_timing_without_contract_changes() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
+    empty_context_guard = _empty_send_context_guard(sidecar_mod)
     originals = {
         "validate_active_send_target": sidecar_mod.validate_active_send_target,
         "recover_send_window_guard": sidecar_mod.recover_send_window_guard,
@@ -5708,12 +6483,8 @@ def test_send_payload_exposes_optional_timing_without_contract_changes() -> None
             },
             "input_region": {"has_visible_text": False},
             "matching_self_message_count": 0,
-            "send_context_guard": {
-                "schema_version": 1,
-                "sequence": [],
-                "message_count": 0,
-                "bottom": None,
-            },
+            "observations": [],
+            "send_context_guard": dict(empty_context_guard),
         }
         sidecar_mod.reserve_send_rate = lambda **_kwargs: {"ok": True, "reason": "rate_ok"}
         sidecar_mod.send_with_visual_input = lambda *_args, **_kwargs: {
@@ -5752,12 +6523,7 @@ def test_send_payload_exposes_optional_timing_without_contract_changes() -> None
             target="新数据测试",
             text="您好",
             exact=True,
-            expected_context_guard={
-                "schema_version": 1,
-                "sequence": [],
-                "message_count": 0,
-                "bottom": None,
-            },
+            expected_context_guard=dict(empty_context_guard),
         )
         assert_true(payload.get("ok") is True, f"send payload should still succeed: {payload}")
         timing = payload.get("timing") if isinstance(payload.get("timing"), dict) else {}
@@ -5790,6 +6556,7 @@ def test_send_payload_exposes_optional_timing_without_contract_changes() -> None
 def test_send_payload_reuses_strict_guard_input_region_seed_for_before_check() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
+    empty_context_guard = _empty_send_context_guard(sidecar_mod)
     originals = {
         "validate_active_send_target": sidecar_mod.validate_active_send_target,
         "recover_send_window_guard": sidecar_mod.recover_send_window_guard,
@@ -5842,12 +6609,8 @@ def test_send_payload_reuses_strict_guard_input_region_seed_for_before_check() -
             },
             "input_region": {"has_visible_text": False, "reason": "input_region_blank"},
             "matching_self_message_count": 0,
-            "send_context_guard": {
-                "schema_version": 1,
-                "sequence": [],
-                "message_count": 0,
-                "bottom": None,
-            },
+            "observations": [],
+            "send_context_guard": dict(empty_context_guard),
         }
         sidecar_mod.reserve_send_rate = lambda **_kwargs: {"ok": True, "reason": "rate_ok"}
 
@@ -5884,12 +6647,7 @@ def test_send_payload_reuses_strict_guard_input_region_seed_for_before_check() -
             target="新数据测试",
             text="您好",
             exact=True,
-            expected_context_guard={
-                "schema_version": 1,
-                "sequence": [],
-                "message_count": 0,
-                "bottom": None,
-            },
+            expected_context_guard=dict(empty_context_guard),
         )
         assert_true(payload.get("ok") is True, f"send payload should pass: {payload}")
         seed = calls["seed"]
@@ -5914,7 +6672,6 @@ def test_send_payload_blocks_stale_single_frame_baseline_when_active_target_chan
         "get_window_geometry": sidecar_mod.get_window_geometry,
         "validate_send_geometry": sidecar_mod.validate_send_geometry,
         "capture_send_fact_snapshot": sidecar_mod.capture_send_fact_snapshot,
-        "calculate_send_points": sidecar_mod.calculate_send_points,
         "reserve_send_rate": sidecar_mod.reserve_send_rate,
         "send_with_visual_input": sidecar_mod.send_with_visual_input,
         "humanized_action_sleep": sidecar_mod.humanized_action_sleep,
@@ -5938,7 +6695,6 @@ def test_send_payload_blocks_stale_single_frame_baseline_when_active_target_chan
         sidecar_mod.recover_send_window_guard = lambda _hwnd, max_attempts=1: {"ok": True, "reason": "window_valid"}
         sidecar_mod.get_window_geometry = lambda _hwnd: dict(geometry)
         sidecar_mod.validate_send_geometry = lambda _g: {"ok": True}
-        sidecar_mod.calculate_send_points = lambda _g: {"ok": True, "input_point": [640, 715], "send_point": [915, 816]}
         sidecar_mod.reserve_send_rate = lambda **_kwargs: {"ok": True, "reason": "rate_ok"}
         sidecar_mod.send_with_visual_input = lambda *_args, **_kwargs: calls.__setitem__("send", calls["send"] + 1) or {"ok": True}
         sidecar_mod.humanized_action_sleep = lambda *_args, **_kwargs: 0.0
@@ -5966,7 +6722,10 @@ def test_send_payload_blocks_stale_single_frame_baseline_when_active_target_chan
 def test_activate_session_candidate_single_click_on_unconfirmed_target() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    session = {"name": "新数据测试", "center_y": 188, "left": 95, "right": 190, "top": 166, "bottom": 210}
+    session = _compat_session_click_contract(
+        sidecar_mod,
+        {"name": "新数据测试", "center_y": 188, "left": 95, "right": 190, "top": 166, "bottom": 210},
+    )
     originals = {
         "choose_session_row_click_point": sidecar_mod.choose_session_row_click_point,
         "humanized_action_sleep": sidecar_mod.humanized_action_sleep,
@@ -5978,7 +6737,7 @@ def test_activate_session_candidate_single_click_on_unconfirmed_target() -> None
     try:
         sidecar_mod.choose_session_row_click_point = lambda *args, **kwargs: (180, 188, {"candidate_count": 10})
         sidecar_mod.humanized_action_sleep = lambda *_args, **_kwargs: 0.0
-        sidecar_mod.human_window_image_click = lambda *_args, **_kwargs: calls.__setitem__("click", calls["click"] + 1)
+        sidecar_mod.human_window_image_click = lambda *_args, **_kwargs: (calls.__setitem__("click", calls["click"] + 1) or {"ok": True})
 
         def fake_validate(*_args, **_kwargs):
             calls["validate"] += 1
@@ -6022,7 +6781,10 @@ def test_activate_session_candidate_single_click_on_unconfirmed_target() -> None
 def test_activate_session_candidate_passive_confirm_without_second_click() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    session = {"name": "新数据测试", "center_y": 188, "left": 95, "right": 190, "top": 166, "bottom": 210}
+    session = _compat_session_click_contract(
+        sidecar_mod,
+        {"name": "新数据测试", "center_y": 188, "left": 95, "right": 190, "top": 166, "bottom": 210},
+    )
     originals = {
         "choose_session_row_click_point": sidecar_mod.choose_session_row_click_point,
         "humanized_action_sleep": sidecar_mod.humanized_action_sleep,
@@ -6036,7 +6798,7 @@ def test_activate_session_candidate_passive_confirm_without_second_click() -> No
         os.environ["WECHAT_WIN32_OCR_TARGET_SWITCH_PASSIVE_CONFIRM_ATTEMPTS"] = "2"
         sidecar_mod.choose_session_row_click_point = lambda *args, **kwargs: (180, 188, {"candidate_count": 10})
         sidecar_mod.humanized_action_sleep = lambda *_args, **_kwargs: 0.0
-        sidecar_mod.human_window_image_click = lambda *_args, **_kwargs: calls.__setitem__("click", calls["click"] + 1)
+        sidecar_mod.human_window_image_click = lambda *_args, **_kwargs: (calls.__setitem__("click", calls["click"] + 1) or {"ok": True})
 
         def fake_validate(*_args, **_kwargs):
             calls["validate"] += 1
@@ -6215,7 +6977,10 @@ def test_open_chat_does_not_search_after_visible_candidate_unconfirmed() -> None
 def test_activate_session_candidate_accepts_selected_session_confirmation() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
-    session = {"name": "CJR8S5K3 虾丸子大人", "center_y": 142, "left": 120, "right": 260, "session_key": "wx:rpa:v1:cjr8"}
+    session = _compat_session_click_contract(
+        sidecar_mod,
+        {"name": "CJR8S5K3 虾丸子大人", "center_y": 142, "left": 120, "right": 260, "session_key": "wx:rpa:v1:cjr8"},
+    )
     originals = {
         "humanized_action_sleep": sidecar_mod.humanized_action_sleep,
         "human_window_image_click": sidecar_mod.human_window_image_click,
@@ -6227,8 +6992,8 @@ def test_activate_session_candidate_accepts_selected_session_confirmation() -> N
     clicks: list[tuple[str, int, int]] = []
     try:
         sidecar_mod.humanized_action_sleep = lambda *_args, **_kwargs: None
-        sidecar_mod.human_window_image_click = lambda _hwnd, x, y: clicks.append(("window_image", x, y))
-        sidecar_mod.human_client_click = lambda _hwnd, x, y: clicks.append(("client", x, y))
+        sidecar_mod.human_window_image_click = lambda _hwnd, x, y, **_kwargs: (clicks.append(("window_image", x, y)) or {"ok": True})
+        sidecar_mod.human_client_click = lambda _hwnd, x, y, **_kwargs: clicks.append(("client", x, y))
         sidecar_mod.validate_active_send_target = lambda *_args, **_kwargs: {
             "ok": False,
             "online": True,
@@ -6349,6 +7114,7 @@ def test_open_chat_blocks_search_when_initial_ocr_unavailable() -> None:
 def test_open_chat_search_fallback_disabled_by_default() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     screenshot = Image.new("RGB", (980, 860), "white")
+    _register_compat_image_layout(sidecar_mod, screenshot, hwnd=1001)
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
     previous_search_fallback = os.environ.get("WECHAT_WIN32_OCR_TARGET_SEARCH_FALLBACK")
     originals = {
@@ -6365,7 +7131,10 @@ def test_open_chat_search_fallback_disabled_by_default() -> None:
         os.environ.pop("WECHAT_WIN32_OCR_TARGET_SEARCH_FALLBACK", None)
         sidecar_mod.ensure_main_session_list = lambda hwnd, artifact_dir=None: (
             screenshot,
-            [{"text": "文件传输助手", "left": 86, "top": 120, "right": 210, "bottom": 150, "center_y": 135}],
+            [
+                {"text": "搜索", "left": 150, "top": 34, "right": 210, "bottom": 66, "center_x": 180, "center_y": 50},
+                {"text": "文件传输助手", "left": 130, "top": 120, "right": 260, "bottom": 150, "center_y": 135},
+            ],
         )
         sidecar_mod.get_window_geometry = lambda hwnd: geometry
         sidecar_mod.target_switch_surface_state = lambda *args, **kwargs: {"ok": True, "reason": "surface_ready"}
@@ -6392,6 +7161,7 @@ def test_open_chat_search_fallback_disabled_by_default() -> None:
 def test_open_chat_search_fallback_clicks_visible_result_without_enter_when_enabled() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     screenshot = Image.new("RGB", (980, 860), "white")
+    _register_compat_image_layout(sidecar_mod, screenshot, hwnd=1001)
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
     previous_search_fallback = os.environ.get("WECHAT_WIN32_OCR_TARGET_SEARCH_FALLBACK")
     previous_enter_fallback = os.environ.get("WECHAT_WIN32_OCR_TARGET_SEARCH_ENTER_FALLBACK")
@@ -6416,7 +7186,10 @@ def test_open_chat_search_fallback_clicks_visible_result_without_enter_when_enab
         os.environ["WECHAT_WIN32_OCR_TARGET_SEARCH_ENTER_FALLBACK"] = "0"
         sidecar_mod.ensure_main_session_list = lambda hwnd, artifact_dir=None: (
             screenshot,
-            [{"text": "文件传输助手", "left": 86, "top": 120, "right": 210, "bottom": 150, "center_y": 135}],
+            [
+                {"text": "搜索", "left": 150, "top": 34, "right": 210, "bottom": 66, "center_x": 180, "center_y": 50},
+                {"text": "文件传输助手", "left": 130, "top": 120, "right": 260, "bottom": 150, "center_y": 135},
+            ],
         )
         sidecar_mod.get_window_geometry = lambda hwnd: geometry
         sidecar_mod.target_switch_surface_state = lambda *args, **kwargs: {"ok": True, "reason": "surface_ready"}
@@ -6474,6 +7247,7 @@ def test_open_chat_search_fallback_clicks_visible_result_without_enter_when_enab
 def test_open_chat_search_fallback_stops_after_single_search_attempt_by_default() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     screenshot = Image.new("RGB", (980, 860), "white")
+    _register_compat_image_layout(sidecar_mod, screenshot, hwnd=1001)
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
     previous_search_fallback = os.environ.get("WECHAT_WIN32_OCR_TARGET_SEARCH_FALLBACK")
     previous_enter_fallback = os.environ.get("WECHAT_WIN32_OCR_TARGET_SEARCH_ENTER_FALLBACK")
@@ -6500,7 +7274,10 @@ def test_open_chat_search_fallback_stops_after_single_search_attempt_by_default(
         os.environ.pop("WECHAT_WIN32_OCR_TARGET_SEARCH_RETRY_AFTER_SEARCH", None)
         sidecar_mod.ensure_main_session_list = lambda hwnd, artifact_dir=None: (
             screenshot,
-            [{"text": "文件传输助手", "left": 86, "top": 120, "right": 210, "bottom": 150, "center_y": 135}],
+            [
+                {"text": "搜索", "left": 150, "top": 34, "right": 210, "bottom": 66, "center_x": 180, "center_y": 50},
+                {"text": "文件传输助手", "left": 130, "top": 120, "right": 260, "bottom": 150, "center_y": 135},
+            ],
         )
         sidecar_mod.get_window_geometry = lambda hwnd: geometry
         sidecar_mod.target_switch_surface_state = lambda *args, **kwargs: {"ok": True, "reason": "surface_ready"}
@@ -6574,6 +7351,7 @@ def test_open_chat_search_fallback_stops_after_single_search_attempt_by_default(
 def test_open_chat_blocks_search_when_surface_is_blank() -> None:
     sidecar_mod = sys.modules["apps.wechat_ai_customer_service.adapters.wechat_win32_ocr_sidecar"]
     screenshot = Image.new("RGB", (980, 860), "white")
+    _register_compat_image_layout(sidecar_mod, screenshot, hwnd=1001)
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
     originals = {
         "ensure_main_session_list": sidecar_mod.ensure_main_session_list,
@@ -6624,7 +7402,12 @@ def test_sidebar_search_clear_uses_window_image_click() -> None:
     try:
         os.environ.pop("WECHAT_WIN32_OCR_TARGET_SEARCH_CLEAR_ESCAPE", None)
         sidecar_mod.basic_send_window_guard = lambda hwnd: {"ok": True, "reason": "foreground_ok"}
-        sidecar_mod.capture_wechat = lambda *_args, **_kwargs: (Image.new("RGB", (980, 860), "white"), "search.png")
+        def fake_capture(hwnd, *_args, **_kwargs):
+            image = Image.new("RGB", (980, 860), "white")
+            _register_compat_image_layout(sidecar_mod, image, hwnd=int(hwnd))
+            return image, "search.png"
+
+        sidecar_mod.capture_wechat = fake_capture
         sidecar_mod.get_window_geometry = lambda hwnd: {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
         sidecar_mod.hotkey = lambda *_keys: None
         sidecar_mod.human_window_image_click = (
@@ -6635,17 +7418,17 @@ def test_sidebar_search_clear_uses_window_image_click() -> None:
             or {"ok": True, "x": x, "y": y, "bounds": kwargs.get("bounds")}
         )
         sidecar_mod.human_client_click = (
-            lambda hwnd, x, y: calls.__setitem__("client_click", int(calls["client_click"]) + 1)
+            lambda hwnd, x, y, **_kwargs: calls.__setitem__("client_click", int(calls["client_click"]) + 1)
         )
         sidecar_mod.key_press = lambda key: calls["keys"].append(key)  # type: ignore[union-attr]
         sidecar_mod.run_ocr_traced = lambda *_args, **_kwargs: [
             {
                 "text": "搜索",
-                "left": 92,
-                "right": 154,
+                "left": 150,
+                "right": 212,
                 "top": 50,
                 "bottom": 80,
-                "center_x": 123,
+                "center_x": 181,
                 "center_y": 65,
             }
         ]
@@ -6659,7 +7442,7 @@ def test_sidebar_search_clear_uses_window_image_click() -> None:
             "state": "chat_surface",
         }
         sidecar_mod.time.sleep = lambda seconds: None
-        result = sidecar_mod.clear_sidebar_search_box_without_select_all(1001, 122, 64, target_hint="新数据测试")
+        result = sidecar_mod.clear_sidebar_search_box_without_select_all(1001, 181, 64, target_hint="新数据测试")
         assert_true(result.get("ok") is True, f"search clear should report ok: {result}")
         assert_true(calls["window_click"] == 1, f"search box should use screenshot/window coordinates: {calls}")
         assert_true(calls["client_click"] == 0, f"search box should avoid client-coordinate click drift: {calls}")
@@ -6690,7 +7473,7 @@ def test_sidebar_search_clear_checks_window_guard_before_keyboard() -> None:
     calls = {"click": 0, "keys": 0}
     try:
         sidecar_mod.basic_send_window_guard = lambda hwnd: {"ok": False, "reason": "foreground_not_wechat_target"}
-        sidecar_mod.human_window_image_click = lambda hwnd, x, y: calls.__setitem__("click", calls["click"] + 1)
+        sidecar_mod.human_window_image_click = lambda hwnd, x, y: (calls.__setitem__("click", calls["click"] + 1) or {"ok": True})
         sidecar_mod.key_press = lambda key: calls.__setitem__("keys", calls["keys"] + 1)
         sidecar_mod.time.sleep = lambda seconds: None
         result = sidecar_mod.clear_sidebar_search_box_without_select_all(1001, 122, 64, target_hint="新数据测试")
@@ -6745,8 +7528,10 @@ def test_sidebar_search_state_detection_uses_focus_indicator_and_global_search_t
     geometry = {"left": 0, "top": 0, "right": 980, "bottom": 860, "width": 980, "height": 860}
     focused = Image.new("RGB", (980, 860), (32, 32, 32))
     draw = ImageDraw.Draw(focused)
-    draw.rectangle([98, 53, 274, 86], outline=(12, 134, 85), width=2)
+    draw.rectangle([150, 53, 300, 86], outline=(12, 134, 85), width=2)
     normal = Image.new("RGB", (980, 860), (32, 32, 32))
+    _register_compat_image_layout(sidecar_mod, focused, hwnd=1001)
+    _register_compat_image_layout(sidecar_mod, normal, hwnd=1001)
     assert_true(
         sidecar_mod.sidebar_search_focus_indicator_detected(focused, geometry),
         "green focused search border should be detected",
@@ -6793,10 +7578,26 @@ def test_dismiss_sidebar_search_state_retries_until_search_focus_is_gone() -> No
 
         def fake_capture(hwnd, artifact_dir=None, label="open_chat"):
             calls["captures"] += 1
-            return (focused if calls["captures"] == 1 else normal), f"{label}_{calls['captures']}.png"
+            image = focused if calls["captures"] == 1 else normal
+            _register_compat_image_layout(sidecar_mod, image, hwnd=int(hwnd))
+            return image, f"{label}_{calls['captures']}.png"
 
         sidecar_mod.capture_wechat = fake_capture
-        sidecar_mod.run_ocr_traced = lambda image, purpose, region="full", source="": []
+        sidecar_mod.run_ocr_traced = lambda image, purpose, region="full", source="": (
+            [
+                {
+                    "text": "搜索",
+                    "left": 150,
+                    "right": 212,
+                    "top": 50,
+                    "bottom": 80,
+                    "center_x": 181,
+                    "center_y": 65,
+                }
+            ]
+            if image is focused
+            else []
+        )
         sidecar_mod.target_switch_surface_state = lambda *args, **kwargs: {"ok": True, "reason": "surface_ready"}
         sidecar_mod.time.sleep = lambda seconds: None
         result = sidecar_mod.dismiss_sidebar_search_state(
@@ -6827,8 +7628,6 @@ def test_rpa_action_layer_avoids_fixed_sleep_cadence() -> None:
     sidecar_action_functions = {
         "activate_session_candidate",
         "clear_sidebar_search_box_without_select_all",
-        "client_click",
-        "click",
         "confirm_input_token_via_clipboard",
         "ensure_left_button_released",
         "ensure_visible_wechat_window",
@@ -6910,8 +7709,14 @@ def test_scroll_actions_randomize_wheel_and_cursor_cadence() -> None:
     capture_start = source.find("def capture_wechat")
     history_source = source[history_start:latest_start]
     latest_source = source[latest_start:capture_start]
-    assert_true("random.randint(-12, 12)" in history_source, "history scroll should jitter cursor X")
-    assert_true("random.randint(-10, 10)" in history_source, "history scroll should jitter cursor Y")
+    assert_true(
+        "_current_message_viewport_scroll_point(hwnd)" in history_source,
+        "history scroll must derive its cursor from the current message viewport snapshot",
+    )
+    assert_true(
+        'invalidate_layout_snapshot(hwnd, reason="scroll_started")' in history_source,
+        "scroll must invalidate the frame whose message coordinates it changes",
+    )
     assert_true("random.choice([-1, 0, 1])" in history_source, "history scroll should vary wheel units")
     assert_true('"cursor"' in history_source, "history scroll audit should record final cursor point")
     assert_true("actual_attempts" in latest_source, "scroll-to-latest should vary actual attempt count")
@@ -6926,8 +7731,12 @@ def main() -> int:
         test_sidecar_contract_validation_failure_is_json_without_window_probe,
         test_sidecar_facade_exports_contract_surface,
         test_run_sidecar_cli_accepts_visible_session_candidate,
+        test_run_sidecar_cli_accepts_chat_fact_roi_ocr,
+        test_run_sidecar_cli_accepts_same_frame_full_ocr_evidence,
         test_voice_daemon_request_preserves_formal_action_identity,
+        test_messages_daemon_request_preserves_chat_fact_roi_ocr_mode,
         test_parse_sessions_from_ocr,
+        test_sessions_payload_reports_unresolved_layout_instead_of_empty_success,
         test_sidebar_visible_list_enhanced_ocr_recovers_pinned_gray_sessions,
         test_parse_sessions_detects_visual_unread_red_dot,
         test_parse_sessions_normalizes_truncated_file_transfer,
@@ -6936,12 +7745,11 @@ def main() -> int:
         test_parse_sessions_keeps_truncated_remark_code_title_with_time_suffix,
         test_parse_sessions_preserves_duplicate_display_names_with_session_keys,
         test_add_friend_query_normalization_prefers_phone_digits,
-        test_add_friend_windows_plus_entry_uses_windows_sidebar_geometry,
         test_add_friend_search_result_detection_from_ocr,
         test_add_friend_surface_classification,
         test_add_friend_surface_readiness_blocks_blank_or_empty_ocr,
         test_connector_add_friend_builds_win32_ocr_request,
-        test_add_friend_rpa_env_is_non_recovery_by_default,
+        test_add_friend_rpa_env_does_not_create_a_second_window_policy,
         test_add_friend_entry_click_script_keeps_render_recovery_opt_in,
         test_add_friend_menu_click_handles_stale_dialog_hwnd,
         test_add_friend_uses_serialized_human_pacing,
@@ -6964,6 +7772,8 @@ def main() -> int:
         test_parse_messages_outputs_message_envelope_fields,
         test_c2_observations_are_standalone_without_business_contract_file,
         test_messages_frame_reuses_screenshot_and_falls_back_to_same_frame_title_roi,
+        test_send_fact_roi_message_miss_falls_back_on_same_frame,
+        test_input_text_detection_bounds_excludes_toolbar_from_click_surface,
         test_reused_frame_skips_title_roi_when_full_ocr_already_matches,
         test_reused_frame_title_roi_still_blocks_wrong_target,
         test_voice_prepare_frame_blocks_action_when_target_is_wrong,
@@ -6972,7 +7782,7 @@ def main() -> int:
         test_message_noise_filters_relative_timestamps,
         test_connector_helpers,
         test_send_geometry_guard,
-        test_send_and_input_points_use_candidate_pools,
+        test_send_and_input_regions_come_from_current_layout_snapshot,
         test_client_click_surface_jitter_has_enough_entropy,
         test_voice_transcribe_target_prefers_visible_convert_button,
         test_voice_transcribe_target_processes_unconverted_voice_bottom_up,
@@ -7016,10 +7826,10 @@ def main() -> int:
         test_active_chat_matches_rejects_other_chat_body_sender_as_title,
         test_active_chat_matches_unread_badge_and_roi_edge,
         test_active_chat_matches_real_981_title_left_edge,
-        test_active_chat_cutoff_extends_above_sidebar_cutoff,
+        test_chat_regions_follow_structural_layout_boundaries,
         test_file_transfer_simulated_inbound_fallback,
         test_fast_confirmation_still_enqueues_file_transfer_loopback,
-        test_passive_probe_mode_toggle,
+        test_probe_modes_separate_passive_reads_from_active_business_actions,
         test_low_disturbance_read_and_action_budget_defaults,
         test_rpa_action_pacing_covers_keyboard_mouse_and_window_image_clicks,
         test_passive_probe_window_discovery_is_non_interactive,
@@ -7030,7 +7840,7 @@ def main() -> int:
         test_window_selection_prefers_readable_window_over_larger_blank_window,
         test_dismiss_blank_foreground_minimizes_only_blank_wechat_window,
         test_auxiliary_wechat_shell_is_blocked,
-        test_normalize_wechat_window_clamps_offscreen_when_size_is_already_safe,
+        test_normalize_wechat_window_uses_current_monitor_work_area_and_dpi_bucket,
         test_capabilities_success_exposes_top_level_geometry,
         test_blank_render_detection_for_empty_white_capture,
         test_blank_render_detection_for_bordered_white_capture,
@@ -7070,11 +7880,11 @@ def main() -> int:
         test_input_after_roi_confirmation_uses_input_region_ocr_without_full_ocr,
         test_input_after_roi_confirmation_falls_back_to_full_ocr_when_token_missing,
         test_input_region_soft_blank_noise_allows_post_clear_progress,
-        test_input_area_token_confirmation_excludes_recent_chat_bubble,
+        test_dynamic_input_region_excludes_message_viewport,
         test_send_rpa_env_enables_strict_focus_single_confirm_and_blank_retry,
         test_activate_window_debounces_aggressive_refocus,
         test_non_retryable_input_failure_detects_focus_loss,
-        test_foreground_guard_zero_hwnd_can_degrade_when_enabled,
+        test_foreground_guard_zero_hwnd_cannot_be_bypassed_by_legacy_env,
         test_foreground_guard_zero_hwnd_blocks_when_disabled,
         test_recover_send_window_guard_recovers_foreground_mismatch,
         test_recover_send_window_guard_stops_after_two_failed_attempts,

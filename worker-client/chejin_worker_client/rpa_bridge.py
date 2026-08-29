@@ -28,6 +28,42 @@ OMNIAUTO_ADD_FRIEND_ACTION = "add-friend-entry-click-plan-windows"
 CancellationCheck = Callable[[], bool | str]
 
 
+def startup_probe_geometry(payload: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
+    """Expose the authoritative post-normalization WeChat rectangle to the UI.
+
+    ``status`` historically returned ``geometry`` at the top level.  The
+    v0.9.35 startup path intentionally reuses the successful
+    ``normalize-window`` observation, whose final rectangle is nested under
+    ``window_normalization.after``.  Keep one stable Worker-facing contract
+    without taking another screenshot or running OCR.
+    """
+
+    source = payload if isinstance(payload, dict) else {}
+    candidates = (
+        (source.get("geometry"), "status.geometry"),
+        (
+            (
+                source.get("window_normalization", {}).get("after")
+                if isinstance(source.get("window_normalization"), dict)
+                else None
+            ),
+            "window_normalization.after",
+        ),
+    )
+    required = ("left", "top", "right", "bottom", "width", "height")
+    for candidate, origin in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            geometry = {key: int(candidate[key]) for key in required}
+        except (KeyError, TypeError, ValueError):
+            continue
+        if geometry["width"] <= 0 or geometry["height"] <= 0:
+            continue
+        return geometry, origin
+    return {}, ""
+
+
 def default_sidecar_script() -> Path:
     configured = os.environ.get("CHEJIN_OMNIAUTO_SIDECAR")
     if configured:
@@ -50,6 +86,8 @@ class RpaBridge:
         self._active_artifact_dirs: set[Path] = set()
         self._active_artifact_dirs_lock = threading.Lock()
         self.last_probe_payload: dict[str, Any] = {}
+        self._startup_window_normalization_state = "pending"
+        self.last_startup_window_normalization: dict[str, Any] = {}
 
     def probe(self) -> tuple[str, str]:
         if self.mode == "mock":
@@ -58,8 +96,61 @@ class RpaBridge:
         if sys.platform != "win32":
             self.last_probe_payload = {}
             return "unavailable", "unknown"
-        payload = self._call_omniauto(["status"], timeout=30)
+        startup_normalization: dict[str, Any] = {}
+        if self._startup_window_normalization_state == "pending":
+            startup_normalization = dict(
+                self._call_omniauto(["normalize-window"], timeout=60)
+            )
+            self.last_startup_window_normalization = startup_normalization
+            if startup_normalization.get("ok"):
+                self._startup_window_normalization_state = "completed"
+            elif (
+                str(startup_normalization.get("error_code") or "")
+                != "WECHAT_WINDOW_NOT_FOUND"
+            ):
+                # A failed post-move verification may mean the window was
+                # already changed. Do not move it again on every heartbeat.
+                self._startup_window_normalization_state = "failed_locked"
+        # The successful startup calibration frame already proves the main
+        # shell and login state. Reuse that observation instead of capturing
+        # the unchanged window again through status.
+        payload = (
+            dict(startup_normalization)
+            if startup_normalization.get("ok")
+            else self._call_omniauto(["status"], timeout=30)
+        )
+        if startup_normalization:
+            payload = {
+                **dict(payload),
+                "startup_window_normalization": startup_normalization,
+            }
+        elif self._startup_window_normalization_state == "failed_locked":
+            payload = {
+                **dict(payload),
+                "startup_window_normalization": dict(
+                    self.last_startup_window_normalization
+                ),
+            }
+        payload = {
+            **dict(payload),
+            "startup_window_normalization_state": (
+                self._startup_window_normalization_state
+            ),
+        }
+        geometry, geometry_source = startup_probe_geometry(payload)
+        if geometry:
+            payload = {
+                **payload,
+                "geometry": geometry,
+                "geometry_source": geometry_source,
+            }
         self.last_probe_payload = dict(payload)
+        if startup_normalization and not startup_normalization.get("ok"):
+            if str(startup_normalization.get("error_code") or "") == "WECHAT_WINDOW_NOT_FOUND":
+                return "ready", "not_found"
+            return "unavailable", "unknown"
+        if self._startup_window_normalization_state == "failed_locked":
+            return "unavailable", "unknown"
         if payload.get("ok"):
             return "ready", "logged_in"
         error_code = str(payload.get("error_code") or "")
@@ -71,6 +162,38 @@ class RpaBridge:
         if self.mode == "mock":
             return {"ok": True, "mode": "mock", "message": "mock RPA 模式不探测真实微信。"}
         return self._call_omniauto(["status"], timeout=60)
+
+    def prepare_startup_layout_for_new_transaction(self) -> dict[str, Any]:
+        """Leave startup-map ownership checks to the real Sidecar entry.
+
+        The active Sidecar action selects the current visible WeChat HWND and
+        compares only that identity with the persisted map immediately before
+        consuming coordinates.  Worker must not add a second geometry/DPI
+        state machine in front of every C0-C4 transaction.
+        """
+        if self.mode == "mock":
+            return {"ok": True, "mode": "mock", "state": "mock_calibration_current"}
+        return {
+            "ok": True,
+            "state": "startup_layout_binding_deferred_to_business_entry",
+            "calibration_status_checked": False,
+            "geometry_gate_added": False,
+            "automatic_window_move_attempted": False,
+            "automatic_recalibration_attempted": False,
+        }
+
+    def verify_startup_layout_for_inflight_transaction(self) -> dict[str, Any]:
+        """Do not add a geometry/DPI gate to a recovered in-flight flow."""
+        if self.mode == "mock":
+            return {"ok": True, "mode": "mock", "state": "mock_calibration_current"}
+        return {
+            "ok": True,
+            "state": "startup_layout_binding_deferred_to_business_entry",
+            "calibration_status_checked": False,
+            "geometry_gate_added": False,
+            "automatic_window_move_attempted": False,
+            "automatic_recalibration_attempted": False,
+        }
 
     def list_sessions(
         self,
@@ -126,6 +249,15 @@ class RpaBridge:
         remark_code: str = "",
         target_mode: str = "",
         expected_confirmed_self_text: str = "",
+        chat_fact_roi_ocr: bool = False,
+        same_frame_full_ocr_evidence: dict[str, Any] | None = None,
+        history_mode: str = "",
+        anchor_ids: list[str] | None = None,
+        anchor_content_keys: list[str] | None = None,
+        reply_content_keys: list[str] | None = None,
+        max_scroll_steps: int = 0,
+        max_snapshots: int = 1,
+        restore_to_latest: bool = True,
         max_duration_seconds: int = 12,
         cancel_check: CancellationCheck | None = None,
     ) -> dict[str, Any]:
@@ -142,7 +274,22 @@ class RpaBridge:
             }
         timestamp = time.strftime("%Y%m%d_%H%M%S")
         sidecar_run_id = f"message-{timestamp}-{uuid.uuid4().hex[:8]}"
-        artifact_dir = CONFIG.app_dir / "artifacts" / "wechat_c2" / "messages" / f"{timestamp}_{sidecar_run_id}"
+        replay_evidence = (
+            dict(same_frame_full_ocr_evidence)
+            if isinstance(same_frame_full_ocr_evidence, dict)
+            and CONFIG.c3_pre_send_roi_reuse_enabled
+            else {}
+        )
+        replay_path = Path(str(replay_evidence.get("screenshot_path") or ""))
+        artifact_dir = (
+            replay_path.parent
+            if replay_evidence
+            else CONFIG.app_dir
+            / "artifacts"
+            / "wechat_c2"
+            / "messages"
+            / f"{timestamp}_{sidecar_run_id}"
+        )
         artifact_dir.mkdir(parents=True, exist_ok=True)
         normalized_target_mode = str(target_mode or "").strip()
         effective_max_duration_seconds = max(1, int(max_duration_seconds))
@@ -151,37 +298,64 @@ class RpaBridge:
             # test machines.  Search-by-remark-code needs several passes before
             # messages are read, so the default visible-read budget is too short.
             effective_max_duration_seconds = max(effective_max_duration_seconds, 75)
+        normalized_history_mode = str(history_mode or "").strip()
         args = [
             "messages",
             "--sidecar-run-id",
             sidecar_run_id,
             "--history-load-times",
-            "0",
+            str(max(0, int(max_scroll_steps or 0))),
             "--max-scroll-steps",
             "0",
             "--max-duration-seconds",
             str(effective_max_duration_seconds),
             "--max-snapshots",
-            "1",
+            str(max(1, int(max_snapshots or 1))),
             "--artifact-dir",
             str(artifact_dir),
         ]
+        if normalized_history_mode:
+            args[1:1] = ["--history-mode", normalized_history_mode]
+        for values, flag in (
+            (anchor_ids, "--anchor-id"),
+            (anchor_content_keys, "--anchor-content-key"),
+            (reply_content_keys, "--reply-content-key"),
+        ):
+            for value in values or []:
+                clean_value = str(value or "").strip()
+                if clean_value:
+                    args.extend([flag, clean_value])
+        args.append(
+            "--restore-to-latest"
+            if restore_to_latest
+            else "--no-restore-to-latest"
+        )
         if str(display_name or "").strip():
-            args[3:3] = ["--target", display_name]
+            args[1:1] = ["--target", display_name]
         if str(rpa_session_key or "").strip():
-            args[3:3] = ["--session-key", rpa_session_key]
+            args[1:1] = ["--session-key", rpa_session_key]
         if str(remark_code or "").strip():
-            args[3:3] = ["--remark-code", remark_code]
+            args[1:1] = ["--remark-code", remark_code]
         if normalized_target_mode:
-            args[3:3] = ["--target-mode", normalized_target_mode]
+            args[1:1] = ["--target-mode", normalized_target_mode]
         if str(expected_confirmed_self_text or "").strip():
-            args[3:3] = [
+            args[1:1] = [
                 "--expected-confirmed-self-text",
                 str(expected_confirmed_self_text),
             ]
+        if chat_fact_roi_ocr and CONFIG.c3_pre_send_roi_reuse_enabled:
+            args.append("--chat-fact-roi-ocr")
+        if replay_evidence:
+            args.extend(
+                [
+                    "--same-frame-full-ocr-evidence",
+                    json.dumps(replay_evidence, ensure_ascii=True, default=str),
+                ]
+            )
         sidecar_timeout = (
             max(30, min(240, effective_max_duration_seconds + 75))
             if normalized_target_mode == "search_by_remark_code"
+            or normalized_history_mode
             else max(30, min(90, effective_max_duration_seconds + 30))
         )
         call_options: dict[str, Any] = {"timeout": sidecar_timeout}
@@ -204,6 +378,7 @@ class RpaBridge:
         visible_session_candidate: dict[str, Any] | None = None,
         capture_initial_messages: bool = True,
         expected_confirmed_self_text: str = "",
+        chat_fact_roi_ocr: bool = False,
         max_duration_seconds: int = 75,
         cancel_check: CancellationCheck | None = None,
     ) -> dict[str, Any]:
@@ -233,18 +408,20 @@ class RpaBridge:
             str(artifact_dir),
         ]
         if str(rpa_session_key or "").strip():
-            args[3:3] = ["--session-key", rpa_session_key]
+            args[1:1] = ["--session-key", rpa_session_key]
         if str(remark_code or "").strip():
-            args[3:3] = ["--remark-code", remark_code]
+            args[1:1] = ["--remark-code", remark_code]
         if normalized_target_mode:
-            args[3:3] = ["--target-mode", normalized_target_mode]
+            args[1:1] = ["--target-mode", normalized_target_mode]
         if str(expected_confirmed_self_text or "").strip():
-            args[3:3] = [
+            args[1:1] = [
                 "--expected-confirmed-self-text",
                 str(expected_confirmed_self_text),
             ]
         if capture_initial_messages:
             args.append("--capture-initial-messages")
+        if chat_fact_roi_ocr and CONFIG.c3_pre_send_roi_reuse_enabled:
+            args.append("--chat-fact-roi-ocr")
         if normalized_target_mode == "visible" and isinstance(visible_session_candidate, dict) and visible_session_candidate:
             args.extend(["--visible-session-candidate", json.dumps(visible_session_candidate, ensure_ascii=True, default=str)])
         sidecar_timeout = max(30, min(240, int(max_duration_seconds) + 75))
@@ -270,6 +447,7 @@ class RpaBridge:
         selected_pre_observation_id: str = "",
         selected_action_token: str = "",
         selected_target_fingerprint: str = "",
+        message_viewport_change_digest: str = "",
         remark_code: str = "",
         target_mode: str = "",
         expected_confirmed_self_text: str = "",
@@ -290,6 +468,7 @@ class RpaBridge:
                 selected_pre_observation_id,
                 selected_action_token,
                 selected_target_fingerprint,
+                message_viewport_change_digest,
             )
         ):
             raise ValueError("C2_VOICE_EXECUTE_CONTRACT_INCOMPLETE")
@@ -328,7 +507,7 @@ class RpaBridge:
             str(artifact_dir),
         ]
         if normalized_stage == "execute":
-            args[3:3] = [
+            args[1:1] = [
                 "--canonical-voice-action-id",
                 str(canonical_voice_action_id).strip(),
                 "--reserved-worker-stable-id",
@@ -341,17 +520,19 @@ class RpaBridge:
                 str(selected_action_token).strip(),
                 "--selected-target-fingerprint",
                 str(selected_target_fingerprint).strip(),
+                "--message-viewport-change-digest",
+                str(message_viewport_change_digest).strip(),
             ]
         if str(display_name or "").strip():
-            args[3:3] = ["--target", display_name]
+            args[1:1] = ["--target", display_name]
         if str(rpa_session_key or "").strip():
-            args[3:3] = ["--session-key", rpa_session_key]
+            args[1:1] = ["--session-key", rpa_session_key]
         if str(remark_code or "").strip():
-            args[3:3] = ["--remark-code", remark_code]
+            args[1:1] = ["--remark-code", remark_code]
         if normalized_target_mode:
-            args[3:3] = ["--target-mode", normalized_target_mode]
+            args[1:1] = ["--target-mode", normalized_target_mode]
         if str(expected_confirmed_self_text or "").strip():
-            args[3:3] = [
+            args[1:1] = [
                 "--expected-confirmed-self-text",
                 str(expected_confirmed_self_text),
             ]
@@ -359,9 +540,9 @@ class RpaBridge:
             {str(value).strip() for value in (excluded_voice_anchor_keys or []) if str(value).strip()}
         )
         if clean_excluded_anchor_keys:
-            args[3:3] = ["--excluded-voice-anchor-keys", json.dumps(clean_excluded_anchor_keys, ensure_ascii=True)]
+            args[1:1] = ["--excluded-voice-anchor-keys", json.dumps(clean_excluded_anchor_keys, ensure_ascii=True)]
         if action_journal is not None:
-            args[3:3] = ["--action-journal", str(action_journal)]
+            args[1:1] = ["--action-journal", str(action_journal)]
         payload = self._call_omniauto(
             args,
             timeout=max(900, min(1800, int(max_duration_seconds) * 4 + 120)),
@@ -810,6 +991,12 @@ class RpaBridge:
         if not self.sidecar_script.exists():
             return {"ok": False, "error_code": "RPA_COMPONENT_NOT_READY", "message": f"sidecar 不存在：{self.sidecar_script}"}
         command = self._sidecar_command(args)
+        sidecar_env = os.environ.copy()
+        # OmniAuto owns the map. Worker supplies only a durable location so
+        # independent Sidecar processes use the same calibration_id.
+        sidecar_env["CHEJIN_WECHAT_STARTUP_CALIBRATION_PATH"] = str(
+            CONFIG.app_dir / "wechat_startup_layout_calibration_v0.9.35.json"
+        )
         try:
             if cancel_check is None:
                 completed = subprocess.run(
@@ -820,6 +1007,7 @@ class RpaBridge:
                     timeout=timeout,
                     encoding="utf-8",
                     errors="replace",
+                    env=sidecar_env,
                 )
             else:
                 process = subprocess.Popen(
@@ -830,6 +1018,7 @@ class RpaBridge:
                     stderr=subprocess.PIPE,
                     encoding="utf-8",
                     errors="replace",
+                    env=sidecar_env,
                 )
                 deadline = time.monotonic() + max(1, int(timeout))
                 while True:
@@ -971,17 +1160,79 @@ class RpaBridge:
         return str(artifact_dir)
 
     def _evidence_metadata(self, payload: dict[str, Any], artifact_dir: Path) -> dict[str, Any]:
-        return {
+        metadata = {
             "artifact_dir": str(artifact_dir),
             "review_path": payload.get("review_path"),
             "plan_path": payload.get("plan_path"),
             "error_code": payload.get("error_code"),
             "result_code": payload.get("result_code"),
             "current_step": payload.get("current_step"),
+            "state": payload.get("state"),
+            "reason": payload.get("reason"),
+            "error": payload.get("error"),
             "sidecar_run_id": payload.get("sidecar_run_id"),
             "stdout_tail": payload.get("stdout_tail") or payload.get("stdout"),
             "stderr_tail": payload.get("stderr_tail") or payload.get("stderr"),
         }
+        diagnostics = self._failure_diagnostics(payload)
+        if diagnostics:
+            metadata["rpa_failure_diagnostics"] = diagnostics
+        return metadata
+
+    @classmethod
+    def _failure_diagnostics(
+        cls,
+        value: Any,
+        *,
+        path: str = "",
+        depth: int = 0,
+        output: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        collected = output if output is not None else []
+        if depth > 7 or len(collected) >= 80:
+            return collected
+        diagnostic_keys = {
+            "state",
+            "reason",
+            "error",
+            "error_code",
+            "failure_step",
+            "current_step",
+            "blocking_reason",
+            "ocr_reason",
+            "ocr_error",
+            "ocr_count",
+            "layout_snapshot_id",
+            "layout_confidence",
+            "layout_conflicts",
+            "conflicts",
+            "no_clicks_performed",
+        }
+        if isinstance(value, dict):
+            for key, item in value.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                if key in diagnostic_keys and item not in (None, "", [], {}):
+                    clean_item = str(item)[-1200:] if isinstance(item, str) else item
+                    collected.append({"path": child_path, "value": clean_item})
+                    if len(collected) >= 80:
+                        break
+                if isinstance(item, (dict, list)):
+                    cls._failure_diagnostics(
+                        item,
+                        path=child_path,
+                        depth=depth + 1,
+                        output=collected,
+                    )
+        elif isinstance(value, list):
+            for index, item in enumerate(value[:20]):
+                if isinstance(item, (dict, list)):
+                    cls._failure_diagnostics(
+                        item,
+                        path=f"{path}[{index}]",
+                        depth=depth + 1,
+                        output=collected,
+                    )
+        return collected
 
     def _tail(self, value: Any, limit: int = 4000) -> str:
         text = str(value or "")
